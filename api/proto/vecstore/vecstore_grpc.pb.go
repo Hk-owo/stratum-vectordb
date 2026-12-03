@@ -46,13 +46,13 @@ type ChunkStorageServiceClient interface {
 	DeleteByPrefix(ctx context.Context, in *DeleteByPrefixRequest, opts ...grpc.CallOption) (*DeleteByPrefixResponse, error)
 	DiskUsage(ctx context.Context, in *DiskUsageRequest, opts ...grpc.CallOption) (*DiskUsageResponse, error)
 	// FlushWAL makes every Write/Delete acknowledged before this call durable on
-	// stable storage. The Go side calls it once per write/delete transaction,
-	// immediately BEFORE the WAL record that says "this version's data has
-	// landed" (COMMIT / VERSION_DELETE_COMPLETE / DELETE_COMPLETE). Those records
-	// are fsynced themselves, so without this barrier a power loss could leave
-	// the record durable and the chunk vectors it vouches for gone — and recovery
-	// never replays a version whose COMMIT is present. See
-	// internal/plane/local_data_plane.go and docs/参考/Stratum_设计文档v14.md §3.3.
+	// stable storage. The Go side calls it once per transaction, immediately
+	// BEFORE the fsynced WAL record that vouches for those writes: COMMIT on the
+	// write path, DELETE_COMPLETE on the knowledge-base delete path. Without this
+	// barrier a power loss could leave the record durable and the chunk vectors it
+	// vouches for gone — and recovery never replays a version whose COMMIT is
+	// present. See internal/plane/local_data_plane.go and docs/参考/Stratum_设计文档v14.md
+	// §3.3.
 	FlushWAL(ctx context.Context, in *FlushWALRequest, opts ...grpc.CallOption) (*FlushWALResponse, error)
 }
 
@@ -145,13 +145,13 @@ type ChunkStorageServiceServer interface {
 	DeleteByPrefix(context.Context, *DeleteByPrefixRequest) (*DeleteByPrefixResponse, error)
 	DiskUsage(context.Context, *DiskUsageRequest) (*DiskUsageResponse, error)
 	// FlushWAL makes every Write/Delete acknowledged before this call durable on
-	// stable storage. The Go side calls it once per write/delete transaction,
-	// immediately BEFORE the WAL record that says "this version's data has
-	// landed" (COMMIT / VERSION_DELETE_COMPLETE / DELETE_COMPLETE). Those records
-	// are fsynced themselves, so without this barrier a power loss could leave
-	// the record durable and the chunk vectors it vouches for gone — and recovery
-	// never replays a version whose COMMIT is present. See
-	// internal/plane/local_data_plane.go and docs/参考/Stratum_设计文档v14.md §3.3.
+	// stable storage. The Go side calls it once per transaction, immediately
+	// BEFORE the fsynced WAL record that vouches for those writes: COMMIT on the
+	// write path, DELETE_COMPLETE on the knowledge-base delete path. Without this
+	// barrier a power loss could leave the record durable and the chunk vectors it
+	// vouches for gone — and recovery never replays a version whose COMMIT is
+	// present. See internal/plane/local_data_plane.go and docs/参考/Stratum_设计文档v14.md
+	// §3.3.
 	FlushWAL(context.Context, *FlushWALRequest) (*FlushWALResponse, error)
 	mustEmbedUnimplementedChunkStorageServiceServer()
 }

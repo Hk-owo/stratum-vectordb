@@ -81,24 +81,16 @@ func Forward[T any](r *Router, ctx context.Context, fullMethod, kbID string, fn 
 		// R1 of docs/code-review-2026-10-14.md: when the caller PINNED a version, that
 		// version is the credential — not the active one. Routing a pinned read by the
 		// active version would pick the owners of the wrong version.
-		expected, _ := r.ExpectedVersion(kbID)
+		expected, ok := r.ExpectedVersion(kbID)
+		isActive := ok && expected > 0
 		if fo.pinnedVersion != 0 {
+			isActive = ok && expected == fo.pinnedVersion
 			expected = fo.pinnedVersion
 		}
-		// Sampling happens HERE, on the read being served, rather than on a ticker:
-		// the versions worth counting are exactly the ones somebody asks for, and a
-		// table a timer walked would keep decaying entries nobody is looking at
-		// (docs/已实施/index-owner-sharding-plan.md §4).
-		if r.priority != nil && expected != 0 {
-			r.priority.Observe(kbID, expected)
-		}
-		// P2C within each tier: send the call to the less busy of two randomly chosen
-		// nodes. It reorders only — a node that is merely slow is still tried, just not
-		// first.
+		r.observeQueryPriority(kbID, expected, isActive)
+		// routeTiers already applies P2C leastLoadedFirst to primary and behind
+		// while preserving deterministic Rendezvous rank order in the other tier.
 		tiers := r.routeTiers(kbID, expected, n, time.Now())
-		for i, tier := range tiers {
-			tiers[i] = leastLoadedFirst(tier, r.storageInflight)
-		}
 		return forwardTiers(r, ctx, readTrace{kbID: kbID, layer: "storage", admission: time.Since(stationStart)},
 			tiers, r.storageBreakers, r.storageInflight, func(idx int, ctx context.Context) (T, error) {
 				resp, err := fn(idx, ctx)

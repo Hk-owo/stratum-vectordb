@@ -23,6 +23,11 @@ const (
 
 	// DefaultKeepaliveTimeout is the wait window for a keepalive ping ack.
 	DefaultKeepaliveTimeout = 3 * time.Second
+
+	// DefaultMinConnectTimeout bounds how long a dial attempt waits for TCP/DNS
+	// before transitioning a dead peer to TRANSIENT_FAILURE so callers fail over
+	// quickly rather than waiting out gRPC's 20 s default.
+	DefaultMinConnectTimeout = 2 * time.Second
 )
 
 var (
@@ -40,6 +45,10 @@ type DialConfig struct {
 	// DefaultKeepaliveTimeout.
 	KeepaliveInterval time.Duration
 	KeepaliveTimeout  time.Duration
+
+	// MinConnectTimeout bounds TCP/DNS connect attempts per dial; non-positive
+	// defaults to DefaultMinConnectTimeout.
+	MinConnectTimeout time.Duration
 
 	// PermitWithoutStream defaults to false so idle channels do not trigger
 	// C++ vecstore's too_many_pings GoAway.
@@ -74,9 +83,15 @@ func NewDialer(cfg DialConfig) *Dialer {
 	if cfg.KeepaliveTimeout <= 0 {
 		cfg.KeepaliveTimeout = DefaultKeepaliveTimeout
 	}
+	if cfg.MinConnectTimeout <= 0 {
+		cfg.MinConnectTimeout = DefaultMinConnectTimeout
+	}
 
 	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithConnectParams(grpc.ConnectParams{
+			MinConnectTimeout: cfg.MinConnectTimeout,
+		}),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
 			Time:                cfg.KeepaliveInterval,
 			Timeout:             cfg.KeepaliveTimeout,

@@ -29,12 +29,14 @@ func encodeView(v *View) ([]byte, error) {
 	}
 
 	size := codecHeaderSize + 2 + len(v.DocIDSetHash) + 4 + 4 + codecTrailerSize
-	for _, docID := range v.DocIDs {
-		size += 4 + len(docID)
+	docCount := v.DocCount()
+	for i := 0; i < docCount; i++ {
+		size += 4 + len(v.DocID(uint32(i)))
 	}
-	for chunkID, docs := range v.ChunkToDocs {
+	v.ForEachChunk(func(chunkID string, docs []uint32) bool {
 		size += 4 + len(chunkID) + 4 + 4*len(docs)
-	}
+		return true
+	})
 
 	buf := make([]byte, 0, size)
 	buf = append(buf, codecMagic...)
@@ -43,21 +45,23 @@ func encodeView(v *View) ([]byte, error) {
 	buf = binary.LittleEndian.AppendUint16(buf, uint16(len(v.DocIDSetHash)))
 	buf = append(buf, v.DocIDSetHash...)
 
-	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v.DocIDs)))
-	for _, docID := range v.DocIDs {
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(docCount))
+	for i := 0; i < docCount; i++ {
+		docID := v.DocID(uint32(i))
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(docID)))
 		buf = append(buf, docID...)
 	}
 
-	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v.ChunkToDocs)))
-	for chunkID, docs := range v.ChunkToDocs {
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(v.ChunkCount()))
+	v.ForEachChunk(func(chunkID string, docs []uint32) bool {
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(chunkID)))
 		buf = append(buf, chunkID...)
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(docs)))
 		for _, idx := range docs {
 			buf = binary.LittleEndian.AppendUint32(buf, idx)
 		}
-	}
+		return true
+	})
 
 	crc := crc32.Checksum(buf, castagnoliTable)
 	buf = binary.LittleEndian.AppendUint32(buf, crc)
@@ -148,10 +152,6 @@ func decodeView(data []byte) (*View, error) {
 		return nil, fmt.Errorf("versionview: corrupt vview: implausible chunk count %d", chunkCount)
 	}
 	chunkToDocs := make(map[string][]uint32, chunkCount)
-	var mem int64 = 64
-	for _, id := range docIDs {
-		mem += int64(len(id) + 16)
-	}
 	for i := uint32(0); i < chunkCount; i++ {
 		cn, err := readU32()
 		if err != nil {
@@ -183,7 +183,6 @@ func decodeView(data []byte) (*View, error) {
 			docs[j] = idx
 		}
 		chunkToDocs[chunkID] = docs
-		mem += int64(len(chunkID) + 32 + 4*len(docs))
 	}
 
 	if len(p) != 0 {
@@ -193,10 +192,5 @@ func decodeView(data []byte) (*View, error) {
 		return nil, fmt.Errorf("versionview: corrupt vview: internal digest mismatch")
 	}
 
-	return &View{
-		DocIDSetHash: digest,
-		DocIDs:       docIDs,
-		ChunkToDocs:  chunkToDocs,
-		MemBytes:     mem,
-	}, nil
+	return newView(digest, docIDs, chunkToDocs), nil
 }

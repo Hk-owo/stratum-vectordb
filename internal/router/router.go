@@ -52,6 +52,21 @@ type Config struct {
 	// k = everyone for that one version.
 	OwnerInactiveK int
 
+	// OwnerActiveK is how many replicas should hold the ACTIVE version's index
+	// in L0 memory (default 0 preserves all-replicas behavior for legacy/test callers;
+	// production sets 1 for disk k=2 / memory k=1).
+	OwnerActiveK int
+
+	// OwnerActivePriorityHalfLife and OwnerActivePriorityTable govern Strategy A
+	// scale-up for sustained single-KB hotspots on the active version.
+	OwnerActivePriorityHalfLife time.Duration
+	OwnerActivePriorityTable    []float64
+
+	// OwnerActiveOverflowInflight governs Strategy B node-level overload spillover:
+	// when rank-0 inflight >= threshold and rank-1 has lower inflight, the request
+	// spills over to rank-1. <= 0 disables Strategy B.
+	OwnerActiveOverflowInflight int
+
 	// OwnerPriorityHalfLife is how long it takes a version's query score to decay
 	// by half, and it is also the switch: <= 0 leaves every non-active version at
 	// exactly OwnerInactiveK, which is the behaviour before priorities existed.
@@ -180,6 +195,10 @@ type Router struct {
 	// back for versions it stopped querying. Nil means "every non-active version
 	// gets exactly OwnerInactiveK", which is the pre-priority behaviour.
 	priority *indexPriority
+
+	ownerActiveK                int
+	activePriority              *indexPriority
+	ownerActiveOverflowInflight int
 }
 
 // NewRouter dials every node address (non-blocking, like the HTTP
@@ -193,17 +212,24 @@ func NewRouter(cfg Config) (*Router, error) {
 		// All-in-one: every node serves both layers.
 		storage = cfg.Addrs
 	}
+	activeTable := cfg.OwnerActivePriorityTable
+	if len(activeTable) == 0 {
+		activeTable = DefaultActivePriorityTable
+	}
 	r := &Router{
-		requireDirectory: cfg.RequireDirectory,
-		controlAddrs:     append([]string(nil), cfg.Addrs...),
-		storageAddrs:     append([]string(nil), storage...),
-		auth:             cfg.Auth,
-		mark:             cfg.Mark,
-		logger:           cfg.Logger,
-		ownerInactiveK:   cfg.OwnerInactiveK,
-		priority:         newIndexPriority(cfg.OwnerPriorityHalfLife, nil),
-		controlInflight:  newInflight(len(cfg.Addrs)),
-		storageInflight:  newInflight(len(storage)),
+		requireDirectory:            cfg.RequireDirectory,
+		controlAddrs:                append([]string(nil), cfg.Addrs...),
+		storageAddrs:                append([]string(nil), storage...),
+		auth:                        cfg.Auth,
+		mark:                        cfg.Mark,
+		logger:                      cfg.Logger,
+		ownerInactiveK:              cfg.OwnerInactiveK,
+		priority:                    newIndexPriority(cfg.OwnerPriorityHalfLife, nil),
+		ownerActiveK:                cfg.OwnerActiveK,
+		activePriority:              newIndexPriorityWithTable(cfg.OwnerActivePriorityHalfLife, activeTable, nil),
+		ownerActiveOverflowInflight: cfg.OwnerActiveOverflowInflight,
+		controlInflight:             newInflight(len(cfg.Addrs)),
+		storageInflight:             newInflight(len(storage)),
 	}
 	if cfg.RequireDirectory {
 		r.storagePool = newStoragePool()

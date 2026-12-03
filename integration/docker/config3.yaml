@@ -19,6 +19,7 @@ raft:
 
 storage:
   data_dir: "/var/lib/stratum/node3"
+  pebble_cache_mb: 128
 
 vecstore:
   grpc_addr: "host.docker.internal:7100"
@@ -28,10 +29,15 @@ embed:
 
 index_manager:
   lru_capacity: 16
-  memory_threshold_mb: 4096
+  memory_threshold_mb: 2048
+  version_view_memory_mb: 256
+  cold_threshold_ms: 86400000
   load_wait_timeout_ms: 5000
   callback_max_retries: 3
   callback_retry_base_interval_ms: 200
+
+gc:
+  version_retention_count: 50
 
 write_coordinator:
   max_retries: 3

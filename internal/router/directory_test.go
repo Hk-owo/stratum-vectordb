@@ -171,3 +171,140 @@ func TestDirectoryPinnedVersionUsesItsOwnOwnerWithinKB(t *testing.T) {
 		t.Fatalf("pinned version owner=%s want=%s err=%v", got, want, err)
 	}
 }
+
+func TestDirectoryActiveK1DeterministicOtherAndABOverflow(t *testing.T) {
+	d := testRouteDirectory(t)
+	snap, err := d.Resolve("A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.ActiveVersion = d.ActiveVersions["A"]
+
+	r := &Router{
+		requireDirectory:            true,
+		storageAddrs:                []string{"s1", "s2", "s3", "s4", "s5"},
+		ownerInactiveK:              1,
+		ownerActiveK:                1,
+		ownerActiveOverflowInflight: 24,
+		storageInflight:             newInflight(5),
+		activePriority:              newIndexPriorityWithTable(time.Minute, []float64{0, 5, 10}, nil),
+	}
+	r.routes = NewRouteTable(func(context.Context) (routeSnapshot, error) {
+		return routeSnapshot{directory: &d, expected: d.ActiveVersions}, nil
+	}, time.Minute, nil)
+	r.routes.Refresh(context.Background())
+
+	ranked := owner.Owners("A", snap.ActiveVersion, []string{"s1", "s2", "s3"}, 3)
+	idxFor := map[string]int{"s1": 0, "s2": 1, "s3": 2}
+	r0, r1, r2 := idxFor[ranked[0]], idxFor[ranked[1]], idxFor[ranked[2]]
+
+	// 1. Steady-state k=1: primary=[rank0], other=[rank1, rank2] in exact Rendezvous order.
+	for i := 0; i < 10; i++ {
+		tiers, err := r.directoryTiers(snap, snap.ActiveVersion, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(tiers) != 2 || !reflect.DeepEqual(tiers[0], []int{r0}) || !reflect.DeepEqual(tiers[1], []int{r1, r2}) {
+			t.Fatalf("steady tiers = %v, want [[%d] [%d %d]]", tiers, r0, r1, r2)
+		}
+	}
+
+	// 2. Strategy B overflow suppressed when rank-1 is at least as busy as rank-0.
+	r.storageInflight[r0].n.Store(24)
+	r.storageInflight[r1].n.Store(24)
+	tiers, err := r.directoryTiers(snap, snap.ActiveVersion, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tiers) != 2 || !reflect.DeepEqual(tiers[0], []int{r0}) {
+		t.Fatalf("equal-load tiers = %v, must NOT wake rank-1", tiers)
+	}
+
+	// 3. Strategy B overflow triggers when inflight(rank0) >= 24 && inflight(rank1) < inflight(rank0).
+	r.storageInflight[r1].n.Store(2)
+	tiers, err = r.directoryTiers(snap, snap.ActiveVersion, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tiers) != 2 || !reflect.DeepEqual(sortedInts(tiers[0]), sortedInts([]int{r0, r1})) || !reflect.DeepEqual(tiers[1], []int{r2}) {
+		t.Fatalf("overflow tiers = %v, want primary={%d,%d} other=[%d]", tiers, r0, r1, r2)
+	}
+
+	// Verify forwardPeers path applies identical Strategy B overflow and deterministic other order.
+	r.storageInflight[r0].n.Store(0)
+	r.storageInflight[r1].n.Store(0)
+	peers := []*storagePeer{
+		{key: endpointKey{addr: "s1"}, breaker: newBreaker(defaultBreakerConfig), load: newInflight(1)[0], lag: newLagRecords(time.Minute)},
+		{key: endpointKey{addr: "s2"}, breaker: newBreaker(defaultBreakerConfig), load: newInflight(1)[0], lag: newLagRecords(time.Minute)},
+		{key: endpointKey{addr: "s3"}, breaker: newBreaker(defaultBreakerConfig), load: newInflight(1)[0], lag: newLagRecords(time.Minute)},
+	}
+	peers[r0].load.n.Store(25)
+	peers[r1].load.n.Store(1)
+	var called []int
+	got, err := forwardPeers(r, context.Background(), "A", snap.ActiveVersion, &snap, peers, func(idx int, _ context.Context) (int, error) {
+		called = append(called, idx)
+		return idx, nil
+	}, time.Now())
+	if err != nil {
+		t.Fatalf("forwardPeers: %v", err)
+	}
+	if got != r1 || len(called) != 1 {
+		t.Fatalf("forwardPeers with overflow chose idx=%d (called=%v), want least-loaded rank-1=%d", got, called, r1)
+	}
+
+	// 4. Strategy A scale-up: sustained active observations raise k=1 -> k=2 -> k=3.
+	for i := 0; i < 6; i++ {
+		r.observeQueryPriority("A", snap.ActiveVersion, true)
+	}
+	if gotK := r.effectiveOwnerK("A", snap.ActiveVersion, true, 3); gotK != 2 {
+		t.Fatalf("after Strategy A tier 1, k = %d, want 2", gotK)
+	}
+	for i := 0; i < 6; i++ {
+		r.observeQueryPriority("A", snap.ActiveVersion, true)
+	}
+	if gotK := r.effectiveOwnerK("A", snap.ActiveVersion, true, 3); gotK != 3 {
+		t.Fatalf("after Strategy A tier 2, k = %d, want 3", gotK)
+	}
+}
+
+func TestForwardTiers_RetriesAttemptTimeoutToRank1(t *testing.T) {
+	addrs := []string{"s1", "s2", "s3"}
+	ranked := owner.Owners("kb-failover", 2, addrs, len(addrs))
+	idxOf := map[string]int{"s1": 0, "s2": 1, "s3": 2}
+	r0, r1 := idxOf[ranked[0]], idxOf[ranked[1]]
+
+	r := &Router{
+		storageInflight: newInflight(3),
+		activePriority:  newIndexPriorityWithTable(time.Minute, DefaultActivePriorityTable, nil),
+		ownerActiveK:    1,
+	}
+	snap := storage.Snapshot{
+		Placement:     storage.Placement{KBID: "kb-failover", Epoch: 1, ReplicaIDs: []int64{1, 2, 3}},
+		Nodes:         []storage.Node{{ID: 1, Addr: "s1"}, {ID: 2, Addr: "s2"}, {ID: 3, Addr: "s3"}},
+		ActiveVersion: 2,
+	}
+	peers := []*storagePeer{
+		{key: endpointKey{addr: "s1"}, breaker: newBreaker(defaultBreakerConfig), load: newInflight(1)[0], lag: newLagRecords(time.Minute)},
+		{key: endpointKey{addr: "s2"}, breaker: newBreaker(defaultBreakerConfig), load: newInflight(1)[0], lag: newLagRecords(time.Minute)},
+		{key: endpointKey{addr: "s3"}, breaker: newBreaker(defaultBreakerConfig), load: newInflight(1)[0], lag: newLagRecords(time.Minute)},
+	}
+
+	parentCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var called []int
+	got, err := forwardPeers(r, parentCtx, "kb-failover", 2, &snap, peers, func(idx int, attemptCtx context.Context) (int, error) {
+		called = append(called, idx)
+		if idx == r0 {
+			<-attemptCtx.Done()
+			return 0, attemptCtx.Err()
+		}
+		return idx, nil
+	}, time.Now())
+	if err != nil {
+		t.Fatalf("forwardPeers failed to fail over past rank-0 attempt timeout: %v (called=%v)", err, called)
+	}
+	if got != r1 || !reflect.DeepEqual(called, []int{r0, r1}) {
+		t.Fatalf("failover path = %v (winner=%d), want [%d %d] (winner=%d)", called, got, r0, r1, r1)
+	}
+}

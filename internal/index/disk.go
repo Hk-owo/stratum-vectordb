@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	vecstorepb "stratum/api/proto/vecstore"
+	"stratum/internal/fsutil"
 	"strconv"
 	"strings"
 	"time"
@@ -93,10 +94,18 @@ func (im *IndexManagerImpl) loadFromDisk(ctx context.Context, kbID string, versi
 	}
 	im.mu.Unlock()
 
-	if _, err := im.vectorIndexClient.Load(ctx, &vecstorepb.LoadIndexRequest{
+	resp, err := im.vectorIndexClient.Load(ctx, &vecstorepb.LoadIndexRequest{
 		KbId: kbID, VersionId: versionID, Path: im.indexPath(kbID, versionID),
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("index: Load RPC: %w", err)
+	}
+
+	size := resp.GetMemBytes()
+	if size > 0 {
+		// Persist .index.mem for peer-installed artifacts that lacked a local
+		// size sidecar so later restarts/fallback reads also have the estimate.
+		im.persistSizeSidecar(kbID, versionID, size)
 	}
 
 	im.mu.Lock()
@@ -118,7 +127,9 @@ func (im *IndexManagerImpl) loadFromDisk(ctx context.Context, kbID string, versi
 	// have been replaced since this process recorded one — so it is dropped and
 	// re-derived on demand.
 	delete(im.builtGraphFree, key)
-	size := im.readSizeSidecar(kbID, versionID)
+	if size <= 0 {
+		size = im.readSizeSidecar(kbID, versionID)
+	}
 	im.sizeByKey[key] = size
 	im.loadedBytes += size
 	return nil
@@ -337,4 +348,40 @@ func (im *IndexManagerImpl) Discard(ctx context.Context, kbID string, versionID 
 		_ = im.cfg.VersionView.DeleteVersion(kbID, versionID)
 	}
 	return nil
+}
+
+// RemoveDiskArtifact deletes only the on-disk index files (.index, .ids,
+// .mem, .used) for (kbID, versionID) when the version is neither resident
+// in L0 memory nor currently loading/building. Data stores and .vview are
+// untouched. Returns (true, nil) if at least one file was removed.
+func (im *IndexManagerImpl) RemoveDiskArtifact(_ context.Context, kbID string, versionID int64) (bool, error) {
+	if im.cfg.IndexDataDir == "" {
+		return false, nil
+	}
+	if err := fsutil.ValidatePathSegment(kbID); err != nil {
+		return false, err
+	}
+	key := indexKey{kbID, versionID}
+	removed := false
+	err := im.withInstallShard(kbID, versionID, func() error {
+		im.mu.Lock()
+		_, isLoaded := im.loaded[key]
+		isLoading := im.loading[key]
+		im.mu.Unlock()
+		if isLoaded || isLoading {
+			return nil
+		}
+		for _, suffix := range []string{"", ".ids", ".mem", ".used"} {
+			path := im.indexPath(kbID, versionID) + suffix
+			if err := os.Remove(path); err != nil {
+				if !os.IsNotExist(err) {
+					return fmt.Errorf("index: RemoveDiskArtifact(%s,%d): remove %q: %w", kbID, versionID, filepath.Base(path), err)
+				}
+				continue
+			}
+			removed = true
+		}
+		return nil
+	})
+	return removed, err
 }

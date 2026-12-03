@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/cockroachdb/pebble"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
@@ -78,22 +79,32 @@ func buildStorageStack(
 	serviceLease *storage.ServiceLease,
 	chainTailVersions func(ctx context.Context) (map[string]int64, error),
 ) (*storageStack, error) {
-	ds, err := docstore.NewPebbleDocStore(dataDir + "/docstore")
+	var sharedCache *pebble.Cache
+	if cfg.PebbleCacheMB >= 0 {
+		cacheMB := cfg.PebbleCacheMB
+		if cacheMB == 0 {
+			cacheMB = 128
+		}
+		sharedCache = pebble.NewCache(cacheMB << 20)
+		defer sharedCache.Unref()
+	}
+
+	ds, err := docstore.NewPebbleDocStoreWithCache(dataDir+"/docstore", sharedCache)
 	if err != nil {
 		return nil, fmt.Errorf("open DocStore: %w", err)
 	}
 
-	cdm, err := chunkdoc.NewPebbleChunkDocMapper(dataDir + "/chunkdoc")
+	cdm, err := chunkdoc.NewPebbleChunkDocMapperWithCache(dataDir+"/chunkdoc", sharedCache)
 	if err != nil {
 		return nil, fmt.Errorf("open ChunkDocMapper: %w", err)
 	}
 
-	vd, err := versiondoc.NewPebbleVersionDocList(dataDir + "/versiondoc")
+	vd, err := versiondoc.NewPebbleVersionDocListWithCache(dataDir+"/versiondoc", sharedCache)
 	if err != nil {
 		return nil, fmt.Errorf("open VersionDocList: %w", err)
 	}
 
-	tombstones, err := tombstone.NewPebbleStore(dataDir + "/tombstone")
+	tombstones, err := tombstone.NewPebbleStoreWithCache(dataDir+"/tombstone", sharedCache)
 	if err != nil {
 		return nil, fmt.Errorf("open Tombstones: %w", err)
 	}
@@ -130,9 +141,16 @@ func buildStorageStack(
 	if maxViews < 8 {
 		maxViews = 8
 	}
+	var versionViewMaxBytes int64
+	if cfg.IndexVersionViewMemoryMB < 0 {
+		versionViewMaxBytes = -1
+	} else if cfg.IndexVersionViewMemoryMB > 0 {
+		versionViewMaxBytes = cfg.IndexVersionViewMemoryMB << 20
+	}
 	stack.VersionViews = versionview.NewStore(versionview.Config{
 		DataDir:        dataDir,
 		MaxEntries:     maxViews,
+		MaxBytes:       versionViewMaxBytes,
 		VersionDocList: vd,
 		ChunkDocMapper: cdm,
 	})

@@ -33,7 +33,17 @@ const (
 // NewPebbleChunkDocMapper opens (creating if necessary) a PebbleDB
 // database at path and wraps it as a ChunkDocMapper.
 func NewPebbleChunkDocMapper(path string) (*PebbleChunkDocMapper, error) {
-	db, err := pebble.Open(path, &pebble.Options{})
+	return NewPebbleChunkDocMapperWithCache(path, nil)
+}
+
+// NewPebbleChunkDocMapperWithCache opens a PebbleDB database at path sharing
+// cache when non-nil.
+func NewPebbleChunkDocMapperWithCache(path string, cache *pebble.Cache) (*PebbleChunkDocMapper, error) {
+	opts := &pebble.Options{}
+	if cache != nil {
+		opts.Cache = cache
+	}
+	db, err := pebble.Open(path, opts)
 	if err != nil {
 		return nil, fmt.Errorf("chunkdoc: open PebbleDB at %s: %w", path, err)
 	}

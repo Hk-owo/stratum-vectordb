@@ -47,7 +47,17 @@ type PebbleStore struct {
 // NewPebbleStore opens (creating if necessary) a PebbleDB at path and uses it for
 // the table alone.
 func NewPebbleStore(path string) (*PebbleStore, error) {
-	db, err := pebble.Open(path, &pebble.Options{})
+	return NewPebbleStoreWithCache(path, nil)
+}
+
+// NewPebbleStoreWithCache opens a PebbleDB database at path sharing cache when
+// non-nil.
+func NewPebbleStoreWithCache(path string, cache *pebble.Cache) (*PebbleStore, error) {
+	opts := &pebble.Options{}
+	if cache != nil {
+		opts.Cache = cache
+	}
+	db, err := pebble.Open(path, opts)
 	if err != nil {
 		return nil, fmt.Errorf("tombstone: open PebbleDB at %s: %w", path, err)
 	}

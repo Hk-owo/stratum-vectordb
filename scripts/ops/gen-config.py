@@ -108,6 +108,7 @@ DEFAULT_TEMPLATE = {
     },
     "storage": {
         "data_dir": "/var/lib/stratum/node1",
+        "pebble_cache_mb": 128,
         # 存储组（两层拓扑）。留空 = 每个 Raft 成员都存数据（all 角色）。
         # 控制节点用它决定把写入派发给谁；存储节点从它解析自己的地址，
         # 所以存储节点的 node_id 必须出现在这张表里。
@@ -120,15 +121,19 @@ DEFAULT_TEMPLATE = {
     },
     "index_manager": {
         "lru_capacity": 16,
-        # 内存字节阈值；0 = 不换出（记账口径见 configs/config1.yaml 的注释）。
-        "memory_threshold_mb": 4096,
+        # 内存字节阈值；0 = 不换出（建议按节点 RAM 40%–50% 核算）。
+        "memory_threshold_mb": 2048,
+        "version_view_memory_mb": 256,
+        "default_quantizer": "SQ8",
+        "standby_failover_grace_ms": 60000,
+        "standby_recovery_gc_grace_ms": 120000,
         # 量化粗筛候选数（§2.2）。0 = 由 vecstore 用 clamp(top_k × 8, 16, 4096)。
         "candidate_n": 0,
         "load_wait_timeout_ms": 5000,
         "callback_max_retries": 3,
         "callback_retry_base_interval_ms": 200,
         # §8.6a 冷版本免图分层。0 = 关闭（每个版本都建完整 HNSW 图）。
-        "cold_threshold_ms": 0,
+        "cold_threshold_ms": 86400000,
         "cold_sweep_interval_ms": 0,
         # 磁盘保留的"访问保护"：0 = 默认 24h，负数 = 关闭（只按版本号保新）。
         "retention_protect_window_ms": 0,

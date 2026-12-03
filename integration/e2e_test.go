@@ -882,7 +882,7 @@ func describeLocalState(n *realNode, kbID string, versionID int64, queryDoc stri
 	if v, err := n.versionViews.Get(ctx, kbID, versionID, ""); err != nil {
 		viewErr = err
 	} else {
-		viewDocs = len(v.DocIDs)
+		viewDocs = v.DocCount()
 	}
 
 	base := fmt.Sprintf("cursor=%d, pull_failure=%q, ", cursor, pullFailure)

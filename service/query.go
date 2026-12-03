@@ -664,12 +664,12 @@ func (s *QueryServiceImpl) Query(ctx context.Context, req *pb.QueryRequest) (*pb
 	if viewErr != nil && errors.Is(viewErr, stratumerrors.ErrIndexNotReady) {
 		return nil, stratumerrors.ToGRPCStatus(viewErr)
 	}
-	if viewErr == nil && len(view.DocIDs) == 0 && targetVersion.DocIDSetHash != types.EmptyDocIDSetHash {
+	if viewErr == nil && view.DocCount() == 0 && targetVersion.DocIDSetHash != types.EmptyDocIDSetHash {
 		return nil, stratumerrors.ToGRPCStatus(fmt.Errorf(
 			"%w: %s: version %d's document set is not on this replica yet (its committed digest is not the empty set's)",
 			stratumerrors.ErrIndexNotReady, kbID, versionID))
 	}
-	if viewErr == nil && len(view.DocIDs) == 0 {
+	if viewErr == nil && view.DocCount() == 0 {
 		return &pb.QueryResponse{Results: nil, VersionId: versionID}, nil
 	}
 
@@ -691,7 +691,7 @@ func (s *QueryServiceImpl) Query(ctx context.Context, req *pb.QueryRequest) (*pb
 			if len(results) >= topK {
 				break
 			}
-			docID := view.DocIDs[cand.docIdx]
+			docID := view.DocID(cand.docIdx)
 			readCalls++
 			content, err := s.docStore.ReadAt(ctx, kbID, docID, versionID)
 			if err != nil {
@@ -761,7 +761,7 @@ func filterAndAggregateFromView(
 	view *versionview.View,
 ) ([]scoredIdx, time.Duration, time.Duration) {
 	filterStart := time.Now()
-	numDocs := len(view.DocIDs)
+	numDocs := view.DocCount()
 	hits := make([]docHit, 0, min(len(searchResults)*2, numDocs))
 
 	if numDocs <= denseDocIndexThreshold {
@@ -771,7 +771,7 @@ func filterAndAggregateFromView(
 			if r.Score < threshold {
 				continue
 			}
-			for _, docIdx := range view.ChunkToDocs[r.ChunkID] {
+			for _, docIdx := range view.LookupChunk(r.ChunkID) {
 				if int(docIdx) >= numDocs {
 					continue
 				}
@@ -791,7 +791,7 @@ func filterAndAggregateFromView(
 			if r.Score < threshold {
 				continue
 			}
-			for _, docIdx := range view.ChunkToDocs[r.ChunkID] {
+			for _, docIdx := range view.LookupChunk(r.ChunkID) {
 				if int(docIdx) >= numDocs {
 					continue
 				}

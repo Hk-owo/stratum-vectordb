@@ -786,3 +786,44 @@ func createKBForTest(t *testing.T, h *kbSvcTestHarness) string {
 	}
 	return resp.GetKnowledgeBaseId()
 }
+
+func TestKnowledgeBaseService_WithDefaultQuantizer(t *testing.T) {
+	h := newKBSvcTestHarness(WithDefaultQuantizer("SQ8"))
+
+	// Unspecified Quantizer (proto3 zero = QUANTIZER_OFF) picks up defaultQuantizer.
+	respDefault, err := h.svc.CreateKnowledgeBase(context.Background(), &pb.CreateKnowledgeBaseRequest{
+		Name:             "default-sq8",
+		ChunkWindowSize:  512,
+		ChunkOverlapSize: 64,
+		EmbedConfig:      &pb.EmbedConfig{ServiceAddr: "localhost:8080", ModelId: "test-model"},
+	})
+	if err != nil {
+		t.Fatalf("CreateKnowledgeBase default: %v", err)
+	}
+	kbDefault, err := h.raftNode.GetKB(context.Background(), respDefault.KnowledgeBaseId)
+	if err != nil {
+		t.Fatalf("GetKB: %v", err)
+	}
+	if kbDefault.QuantizerType != "SQ8" {
+		t.Fatalf("default QuantizerType = %q, want SQ8", kbDefault.QuantizerType)
+	}
+
+	// Explicit quantized choice wins over defaultQuantizer.
+	respExplicit, err := h.svc.CreateKnowledgeBase(context.Background(), &pb.CreateKnowledgeBaseRequest{
+		Name:             "explicit-fp16",
+		ChunkWindowSize:  512,
+		ChunkOverlapSize: 64,
+		Quantizer:        pb.QuantizerType_QUANTIZER_SQ_FP16,
+		EmbedConfig:      &pb.EmbedConfig{ServiceAddr: "localhost:8080", ModelId: "test-model"},
+	})
+	if err != nil {
+		t.Fatalf("CreateKnowledgeBase explicit: %v", err)
+	}
+	kbExplicit, err := h.raftNode.GetKB(context.Background(), respExplicit.KnowledgeBaseId)
+	if err != nil {
+		t.Fatalf("GetKB: %v", err)
+	}
+	if kbExplicit.QuantizerType != "SQ_FP16" {
+		t.Fatalf("explicit QuantizerType = %q, want SQ_FP16", kbExplicit.QuantizerType)
+	}
+}

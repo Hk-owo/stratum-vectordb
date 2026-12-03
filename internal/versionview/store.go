@@ -18,6 +18,7 @@ import (
 
 const (
 	defaultMaxEntries = 8
+	defaultMaxBytes   = int64(256 << 20)
 	diskShardCount    = 64
 )
 
@@ -29,6 +30,10 @@ type Config struct {
 
 	// MaxEntries bounds the L0 in-memory LRU cache. Non-positive defaults to 8.
 	MaxEntries int
+
+	// MaxBytes bounds the total estimated bytes resident in the L0 in-memory
+	// LRU cache. Zero defaults to 256 MiB; negative disables the byte cap.
+	MaxBytes int64
 
 	// VersionDocList and ChunkDocMapper supply L2 derivation on cache misses.
 	VersionDocList versiondoc.VersionDocList
@@ -50,6 +55,7 @@ type lruEntry struct {
 type Store struct {
 	dataDir    string
 	maxEntries int
+	maxBytes   int64
 	vdl        versiondoc.VersionDocList
 	cdm        chunkdoc.ChunkDocMapper
 
@@ -71,9 +77,14 @@ func NewStore(cfg Config) *Store {
 	if maxEntries <= 0 {
 		maxEntries = defaultMaxEntries
 	}
+	maxBytes := cfg.MaxBytes
+	if maxBytes == 0 {
+		maxBytes = defaultMaxBytes
+	}
 	return &Store{
 		dataDir:    cfg.DataDir,
 		maxEntries: maxEntries,
+		maxBytes:   maxBytes,
 		vdl:        cfg.VersionDocList,
 		cdm:        cfg.ChunkDocMapper,
 		items:      make(map[viewKey]*list.Element),
@@ -286,6 +297,7 @@ func (s *Store) putL0(kbID string, versionID int64, v *View) {
 		entry.view = v
 		s.memBytes += v.MemBytes
 		s.order.MoveToFront(elem)
+		s.evictOverBudgetLocked(elem)
 		return
 	}
 	for len(s.items) >= s.maxEntries {
@@ -299,6 +311,21 @@ func (s *Store) putL0(kbID string, versionID int64, v *View) {
 	elem := s.order.PushFront(&lruEntry{key: key, view: v})
 	s.items[key] = elem
 	s.memBytes += v.MemBytes
+	s.evictOverBudgetLocked(elem)
+}
+
+func (s *Store) evictOverBudgetLocked(keep *list.Element) {
+	if s.maxBytes <= 0 {
+		return
+	}
+	for s.memBytes > s.maxBytes && s.order.Len() > 1 {
+		back := s.order.Back()
+		if back == nil || back == keep {
+			break
+		}
+		s.removeElementLocked(back)
+		s.evictions++
+	}
 }
 
 func (s *Store) removeElementLocked(elem *list.Element) {

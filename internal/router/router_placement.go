@@ -52,53 +52,149 @@ func (r *Router) routeTiers(kbID string, versionID int64, n int, now time.Time) 
 	if r.routes == nil {
 		return [][]int{allIndexes(n)}
 	}
-	var owners map[string]bool
-	if r.ownerInactiveK > 0 && len(r.storageAddrs) > 0 {
-		owners = r.ownersOf(kbID, versionID)
+	isActive := false
+	if expected, ok := r.ExpectedVersion(kbID); ok && expected == versionID {
+		isActive = true
 	}
-	var primary, others, behind []int
-	for _, idx := range allIndexes(n) {
+	if len(r.storageAddrs) == 0 || (r.ownerInactiveK <= 0 && r.ownerActiveK <= 0) {
+		var primary, behind []int
+		for _, idx := range allIndexes(n) {
+			if versionID > 0 && r.lag.behind(kbID, idx, versionID, now) {
+				behind = append(behind, idx)
+			} else {
+				primary = append(primary, idx)
+			}
+		}
+		var tiers [][]int
+		if len(primary) > 0 {
+			tiers = append(tiers, leastLoadedFirst(primary, r.storageInflight))
+		}
+		if len(behind) > 0 {
+			tiers = append(tiers, leastLoadedFirst(behind, r.storageInflight))
+		}
+		return tiers
+	}
+	idxByAddr := make(map[string]int, n)
+	addrs := make([]string, 0, n)
+	for i := 0; i < n && i < len(r.storageAddrs); i++ {
+		idxByAddr[r.storageAddrs[i]] = i
+		addrs = append(addrs, r.storageAddrs[i])
+	}
+	return r.buildRankedTiers(kbID, versionID, isActive, addrs, idxByAddr, func(idx int) bool {
+		return versionID > 0 && r.lag.behind(kbID, idx, versionID, now)
+	}, r.storageInflight)
+}
+
+func (r *Router) observeQueryPriority(kbID string, versionID int64, isActive bool) {
+	if versionID <= 0 {
+		return
+	}
+	if isActive {
+		if r.activePriority != nil {
+			r.activePriority.Observe(kbID, versionID)
+		}
+		return
+	}
+	if r.priority != nil {
+		r.priority.Observe(kbID, versionID)
+	}
+}
+
+func (r *Router) effectiveOwnerK(kbID string, versionID int64, isActive bool, replicaCount int) int {
+	var k int
+	if isActive {
+		if r.ownerActiveK <= 0 {
+			return 0
+		}
+		k = r.ownerActiveK
+		if r.activePriority != nil {
+			k += r.activePriority.Tier(kbID, versionID)
+		}
+	} else {
+		if r.ownerInactiveK <= 0 {
+			return 0
+		}
+		k = r.ownerInactiveK
+		if r.priority != nil {
+			k += r.priority.Tier(kbID, versionID)
+		}
+	}
+	if replicaCount > 0 && k > replicaCount {
+		k = replicaCount
+	}
+	return k
+}
+
+// buildRankedTiers partitions nodes into [primary, other, behind] using
+// Rendezvous order. Strategy B overflows rank-0 into rank-1 when rank-0's
+// inflight meets the threshold and rank-1 is strictly less busy. The other tier
+// preserves deterministic Rendezvous rank order (rank-1 before rank-2) instead of
+// shuffling, so failovers concentrate on the hot-standby disk replica.
+func (r *Router) buildRankedTiers(
+	kbID string,
+	versionID int64,
+	isActive bool,
+	addrs []string,
+	idxByAddr map[string]int,
+	behindFn func(idx int) bool,
+	loads []*inflight,
+) [][]int {
+	ranked := owner.Owners(kbID, versionID, addrs, len(addrs))
+	k := r.effectiveOwnerK(kbID, versionID, isActive, len(addrs))
+	effectiveK := len(ranked)
+	if k > 0 && k < effectiveK {
+		effectiveK = k
+	}
+
+	if isActive && effectiveK == 1 && len(ranked) > 1 && r.ownerActiveOverflowInflight > 0 && len(loads) > 0 {
+		idx0, ok0 := idxByAddr[ranked[0]]
+		idx1, ok1 := idxByAddr[ranked[1]]
+		if ok0 && ok1 && idx0 >= 0 && idx1 >= 0 && idx0 < len(loads) && idx1 < len(loads) &&
+			!behindFn(idx0) && !behindFn(idx1) {
+			load0 := loads[idx0].n.Load()
+			load1 := loads[idx1].n.Load()
+			if load0 >= int64(r.ownerActiveOverflowInflight) && load1 < load0 {
+				effectiveK = 2
+			}
+		}
+	}
+
+	var primary, other, behind []int
+	for pos, addr := range ranked {
+		idx, ok := idxByAddr[addr]
+		if !ok {
+			continue
+		}
 		switch {
-		case versionID > 0 && r.lag.behind(kbID, idx, versionID, now):
+		case behindFn(idx):
 			behind = append(behind, idx)
-		case owners == nil || (idx < len(r.storageAddrs) && owners[r.storageAddrs[idx]]):
+		case pos < effectiveK:
 			primary = append(primary, idx)
 		default:
-			others = append(others, idx)
+			other = append(other, idx)
 		}
 	}
-	tiers := make([][]int, 0, 3)
-	for _, tier := range [][]int{primary, others, behind} {
-		if len(tier) > 0 {
-			tiers = append(tiers, tier)
-		}
+
+	var tiers [][]int
+	if len(primary) > 0 {
+		tiers = append(tiers, leastLoadedFirst(primary, loads))
+	}
+	if len(other) > 0 {
+		tiers = append(tiers, other)
+	}
+	if len(behind) > 0 {
+		tiers = append(tiers, leastLoadedFirst(behind, loads))
 	}
 	return tiers
 }
 
 // ownerKFor decides how many replicas should hold this version's index.
-//
-// Two rules, in order:
-//
-//   - The ACTIVE version — the one the routing table says this knowledge base
-//     serves — keeps the whole replica set (k = 0, "every member"). Any node may
-//     be asked for it, so all of them are expected to hold its index.
-//   - Everything else starts at OwnerInactiveK and climbs one rung per priority
-//     tier, capped at the replica count. A version the cluster keeps querying earns
-//     more owners; one it stops querying lets them go. With no half-life
-//     configured the ladder is not consulted at all and k is simply the base.
 func (r *Router) ownerKFor(kbID string, versionID int64) int {
+	isActive := false
 	if expected, ok := r.ExpectedVersion(kbID); ok && expected == versionID {
-		return 0
+		isActive = true
 	}
-	k := r.ownerInactiveK
-	if r.priority != nil {
-		k += r.priority.Tier(kbID, versionID)
-		if k > len(r.storageAddrs) {
-			k = len(r.storageAddrs)
-		}
-	}
-	return k
+	return r.effectiveOwnerK(kbID, versionID, isActive, len(r.storageAddrs))
 }
 
 // ownersOf computes the index owner set for one version, as the set of addresses

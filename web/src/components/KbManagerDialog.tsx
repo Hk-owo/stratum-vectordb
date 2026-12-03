@@ -44,7 +44,7 @@ export function KbManagerDialog({
   const [overlapSize, setOverlapSize] = useState('64')
   const [indexType, setIndexType] = useState<IndexType>(IndexType.INDEX_TYPE_HNSW)
   const [similarity, setSimilarity] = useState<Similarity>(Similarity.SIMILARITY_COSINE)
-  const [quantizer, setQuantizer] = useState<QuantizerType>(QuantizerType.QUANTIZER_OFF)
+  const [quantizer, setQuantizer] = useState<QuantizerType>(QuantizerType.QUANTIZER_SQ8)
   const [pqM, setPqM] = useState('96')
   const [pqNbits, setPqNbits] = useState('8')
   const [embedAddr, setEmbedAddr] = useState('http://localhost:8080')

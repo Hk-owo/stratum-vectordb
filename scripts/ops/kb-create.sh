@@ -13,7 +13,7 @@
 #     --embed-addr http://localhost:8080 --model-id mock-embed-v1
 #
 # 可选参数都有默认值：分块窗口 512 / 重叠 64，索引 HNSW，相似度 COSINE，
-# 量化器 OFF（都不给就是这三样）。切块算法的常量在 internal/types，不在这里。
+# 量化器 SQ8（都不给就是这四样）。切块算法的常量在 internal/types，不在这里。
 #
 # 索引类型 / 相似度 / 量化器只认下表的值（也可以直接写 proto 全名，
 # 如 INDEX_TYPE_IVF）：
@@ -29,7 +29,7 @@ WINDOW=512
 OVERLAP=64
 INDEX_TYPE="HNSW"
 SIMILARITY="COSINE"
-QUANTIZER="OFF"
+QUANTIZER="SQ8"
 PQ_M=""
 PQ_NBITS=""
 EMBED_ADDR="http://localhost:8080"

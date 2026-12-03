@@ -189,7 +189,112 @@ void NormalizeInPlace(std::vector<float>* vec) {
   for (float& x : *vec) x = static_cast<float>(x / norm);
 }
 
+int HexVal(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  return -1;
+}
+
+bool TryDecodeHex32(absl::string_view id, uint8_t* out) {
+  if (id.size() != HNSWVectorIndex::ChunkIDTable::kHexLen) {
+    return false;
+  }
+  for (size_t i = 0; i < HNSWVectorIndex::ChunkIDTable::kRawLen; ++i) {
+    const int hi = HexVal(id[2 * i]);
+    const int lo = HexVal(id[2 * i + 1]);
+    if (hi < 0 || lo < 0) {
+      return false;
+    }
+    out[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return true;
+}
+
+std::string EncodeHex32(const uint8_t* raw) {
+  static constexpr char kHexDigits[] = "0123456789abcdef";
+  std::string out(HNSWVectorIndex::ChunkIDTable::kHexLen, '\0');
+  for (size_t i = 0; i < HNSWVectorIndex::ChunkIDTable::kRawLen; ++i) {
+    out[2 * i] = kHexDigits[(raw[i] >> 4) & 0x0F];
+    out[2 * i + 1] = kHexDigits[raw[i] & 0x0F];
+  }
+  return out;
+}
+
 }  // namespace
+
+void HNSWVectorIndex::ChunkIDTable::Reserve(size_t total_expected) {
+  if (hex_mode_) {
+    hex_bytes_.reserve(total_expected * kRawLen);
+  } else {
+    offsets_.reserve(total_expected + 1);
+  }
+}
+
+void HNSWVectorIndex::ChunkIDTable::PromoteToArena() {
+  if (!hex_mode_) {
+    return;
+  }
+  const size_t count = hex_bytes_.size() / kRawLen;
+  arena_.clear();
+  arena_.reserve(count * kHexLen);
+  offsets_.clear();
+  offsets_.reserve(count + 1);
+  offsets_.push_back(0);
+  for (size_t i = 0; i < count; ++i) {
+    const std::string hex = EncodeHex32(&hex_bytes_[i * kRawLen]);
+    arena_.append(hex);
+    offsets_.push_back(static_cast<uint32_t>(arena_.size()));
+  }
+  hex_mode_ = false;
+  std::vector<uint8_t>().swap(hex_bytes_);
+}
+
+void HNSWVectorIndex::ChunkIDTable::PushBack(absl::string_view id) {
+  if (hex_mode_) {
+    uint8_t decoded[kRawLen];
+    if (TryDecodeHex32(id, decoded)) {
+      hex_bytes_.insert(hex_bytes_.end(), decoded, decoded + kRawLen);
+      return;
+    }
+    PromoteToArena();
+  }
+  if (offsets_.empty()) {
+    offsets_.push_back(0);
+  }
+  arena_.append(id.data(), id.size());
+  offsets_.push_back(static_cast<uint32_t>(arena_.size()));
+}
+
+std::string HNSWVectorIndex::ChunkIDTable::Get(size_t idx) const {
+  if (hex_mode_) {
+    return EncodeHex32(&hex_bytes_[idx * kRawLen]);
+  }
+  const uint32_t start = offsets_[idx];
+  const uint32_t end = offsets_[idx + 1];
+  return arena_.substr(start, end - start);
+}
+
+size_t HNSWVectorIndex::ChunkIDTable::Size() const {
+  if (hex_mode_) {
+    return hex_bytes_.size() / kRawLen;
+  }
+  return offsets_.empty() ? 0 : offsets_.size() - 1;
+}
+
+void HNSWVectorIndex::ChunkIDTable::Clear() {
+  hex_mode_ = true;
+  std::vector<uint8_t>().swap(hex_bytes_);
+  std::string().swap(arena_);
+  std::vector<uint32_t>().swap(offsets_);
+}
+
+int64_t HNSWVectorIndex::ChunkIDTable::MemoryBytes() const {
+  if (hex_mode_) {
+    return static_cast<int64_t>(hex_bytes_.capacity());
+  }
+  return static_cast<int64_t>(arena_.capacity() +
+                              offsets_.capacity() * sizeof(uint32_t));
+}
 
 HNSWVectorIndex::HNSWVectorIndex() = default;
 
@@ -331,7 +436,7 @@ absl::Status HNSWVectorIndex::AddChunksLocked(
         "hnsw_index: AddChunks: dimension mismatch with existing index");
   }
 
-  id_to_chunk_id_.reserve(id_to_chunk_id_.size() + chunks.size());
+  chunk_id_table_.Reserve(chunk_id_table_.Size() + chunks.size());
 
   std::vector<float> flat;
   flat.reserve(chunks.size() * static_cast<size_t>(dim));
@@ -353,7 +458,7 @@ absl::Status HNSWVectorIndex::AddChunksLocked(
       NormalizeInPlace(&v);
     }
     flat.insert(flat.end(), v.begin(), v.end());
-    id_to_chunk_id_.push_back(c.chunk_id);
+    chunk_id_table_.PushBack(c.chunk_id);
   }
 
   const faiss::idx_t n = static_cast<faiss::idx_t>(flat.size() / static_cast<size_t>(dim));
@@ -463,7 +568,8 @@ absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::SearchTopN(
       // the convention documented on HNSWVectorIndex.
       score = -score;
     }
-    results.push_back(SearchResult{id_to_chunk_id_[labels[i]], score});
+    results.push_back(
+        SearchResult{chunk_id_table_.Get(static_cast<size_t>(labels[i])), score});
   }
   return results;
 }
@@ -700,8 +806,8 @@ absl::Status HNSWVectorIndex::Save(const std::string& path) {
     // out_ntotal == 0（未知）时如实写成未知，**不**回填成 index_->ntotal：
     // 回填等于宣称"刚训过"，会让整个机制静默失效。
     sidecar << kTrainedPrefix << out_ntotal << " " << out_appends << "\n";
-    for (const auto& id : id_to_chunk_id_) {
-      sidecar << id << "\n";
+    for (size_t i = 0; i < chunk_id_table_.Size(); ++i) {
+      sidecar << chunk_id_table_.Get(i) << "\n";
     }
     if (!sidecar.good()) {
       sidecar.close();
@@ -737,7 +843,10 @@ absl::Status HNSWVectorIndex::Save(const std::string& path) {
   }
 
   // Save seals the build: BUILDING -> READY (docs/参考/历史/Stratum_设计文档v12.md 2.6).
+  // Release build-only deduplication hash table so steady-state read-only
+  // indexes do not retain ~150 B/chunk of unused heap buckets.
   state_ = LifecycleState::kReady;
+  std::unordered_set<std::string>().swap(known_chunk_ids_);
   return absl::OkStatus();
 }
 
@@ -917,7 +1026,7 @@ absl::Status HNSWVectorIndex::LoadLocked(const std::string& path, const char* op
   index_.reset(raw);
   dim_ = dim;
   metric_ = static_cast<MetricType>(metric_int);
-  SetChunkIDTable(std::move(ids));
+  SetChunkIDTable(std::move(ids), final_state == LifecycleState::kBuilding);
   // The on-disk file is self-describing: restore the runtime retrieval
   // mode from the actual stored type rather than from config_, so legacy
   // Flat files keep working and quantized files behave as coarse
@@ -957,20 +1066,38 @@ absl::Status HNSWVectorIndex::ResetLocked() {
 }
 
 void HNSWVectorIndex::ResetChunkIDTable() {
-  id_to_chunk_id_.clear();
-  known_chunk_ids_.clear();
+  chunk_id_table_.Clear();
+  std::unordered_set<std::string>().swap(known_chunk_ids_);
 }
 
-void HNSWVectorIndex::SetChunkIDTable(std::vector<std::string> chunk_ids) {
-  id_to_chunk_id_ = std::move(chunk_ids);
-  known_chunk_ids_.clear();
-  known_chunk_ids_.reserve(id_to_chunk_id_.size());
+void HNSWVectorIndex::SetChunkIDTable(std::vector<std::string> chunk_ids,
+                                      bool build_known_set) {
+  chunk_id_table_.Clear();
+  chunk_id_table_.Reserve(chunk_ids.size());
+  for (const auto& chunk_id : chunk_ids) {
+    chunk_id_table_.PushBack(chunk_id);
+  }
+  std::unordered_set<std::string>().swap(known_chunk_ids_);
+  if (!build_known_set) {
+    return;
+  }
+  known_chunk_ids_.reserve(chunk_ids.size());
   // Deliberately plain inserts, not insert(begin, end): a legacy artifact can
   // list the same chunk twice, and the mirror must still answer "yes, present"
   // for it (the vector count and the id table keep those duplicates).
-  for (const auto& chunk_id : id_to_chunk_id_) {
+  for (const auto& chunk_id : chunk_ids) {
     known_chunk_ids_.insert(chunk_id);
   }
+}
+
+int64_t HNSWVectorIndex::SideTableMemoryBytes() const {
+  std::shared_lock<std::shared_mutex> read_lock(state_mu_);
+  return chunk_id_table_.MemoryBytes();
+}
+
+size_t HNSWVectorIndex::KnownChunkIDCount() const {
+  std::shared_lock<std::shared_mutex> read_lock(state_mu_);
+  return known_chunk_ids_.size();
 }
 
 int64_t HNSWVectorIndex::EstimatedMemoryBytes() const {
@@ -1011,6 +1138,8 @@ int64_t HNSWVectorIndex::EstimatedMemoryBytes() const {
     payload = static_cast<int64_t>(n) * dim_ * sizeof(float);
   }
 
+  const int64_t side_table = chunk_id_table_.MemoryBytes();
+
   // The graph exists only in the graphed shapes. A graph-free index (§8.6a's
   // *_FLAT) is the same quantizer without the graph, so charging it the
   // graph term would overstate exactly the cost the reshape removed — and
@@ -1018,7 +1147,7 @@ int64_t HNSWVectorIndex::EstimatedMemoryBytes() const {
   // evict. Decide from the resident object rather than from config_: after a
   // Load, the object's configuration and the file's shape need not agree.
   if (dynamic_cast<const faiss::IndexHNSW*>(index_.get()) == nullptr) {
-    return payload;
+    return payload + side_table;
   }
 
   // HNSW level-0 neighbor lists average ~2*M entries of storage_idx_t
@@ -1026,7 +1155,7 @@ int64_t HNSWVectorIndex::EstimatedMemoryBytes() const {
   // levels add a small, bounded share on top of the level-0 estimate.
   const int64_t graph =
       static_cast<int64_t>(n) * (2 * kM * static_cast<int64_t>(sizeof(int32_t)) + 16);
-  return payload + graph;
+  return payload + graph + side_table;
 }
 
 bool HNSWVectorIndex::MatchesConfig(const QuantizerConfig& config) const {
@@ -1079,12 +1208,14 @@ absl::StatusOr<size_t> HNSWVectorIndex::RemoveChunks(
   const std::unordered_set<std::string> wanted(chunk_ids.begin(), chunk_ids.end());
   std::vector<faiss::idx_t> ids;
   std::vector<std::string> kept;
-  kept.reserve(id_to_chunk_id_.size());
-  for (size_t i = 0; i < id_to_chunk_id_.size(); ++i) {
-    if (wanted.find(id_to_chunk_id_[i]) != wanted.end()) {
+  const size_t total = chunk_id_table_.Size();
+  kept.reserve(total);
+  for (size_t i = 0; i < total; ++i) {
+    std::string id = chunk_id_table_.Get(i);
+    if (wanted.find(id) != wanted.end()) {
       ids.push_back(static_cast<faiss::idx_t>(i));
     } else {
-      kept.push_back(id_to_chunk_id_[i]);
+      kept.push_back(std::move(id));
     }
   }
   if (ids.empty()) {
@@ -1098,7 +1229,7 @@ absl::StatusOr<size_t> HNSWVectorIndex::RemoveChunks(
   // positions are now 0..ntotal-1 in the original order — which is exactly the
   // order `kept` was built in, so the chunk-id table (and the set that mirrors
   // it) can simply be swapped in.
-  SetChunkIDTable(std::move(kept));
+  SetChunkIDTable(std::move(kept), true);
   return removed;
 }
 

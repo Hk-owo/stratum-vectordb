@@ -6,7 +6,6 @@ import (
 	"time"
 
 	serrors "stratum/internal/errors"
-	"stratum/internal/owner"
 	"stratum/internal/storage"
 )
 
@@ -21,9 +20,8 @@ func forwardDirectory[T any](r *Router, ctx context.Context, _ string, kbID stri
 		if fo.pinnedVersion > 0 {
 			version = fo.pinnedVersion
 		}
-		if r.priority != nil && version > 0 {
-			r.priority.Observe(kbID, version)
-		}
+		isActive := snap.ActiveVersion > 0 && version == snap.ActiveVersion
+		r.observeQueryPriority(kbID, version, isActive)
 
 		if r.storagePool != nil {
 			peers, release, err := r.storagePool.acquire(snap.Nodes)
@@ -106,42 +104,20 @@ func (r *Router) directoryTiers(s storage.Snapshot, versionID int64, now time.Ti
 	for i, addr := range r.storageAddrs {
 		indexes[addr] = i
 	}
-	addrs := s.Addresses(0)
-	k := r.ownerInactiveK
-	if s.ActiveVersion == versionID {
-		k = 0
-	} else if r.priority != nil {
-		k += r.priority.Tier(s.Placement.KBID, versionID)
-	}
-	if k > len(addrs) {
-		k = len(addrs)
-	}
-	owners := make(map[string]bool)
-	for _, addr := range owner.Owners(s.Placement.KBID, versionID, addrs, k) {
-		owners[addr] = true
-	}
-	var primary, other, behind []int
+	idxByAddr := make(map[string]int, len(s.Nodes))
+	addrs := make([]string, 0, len(s.Nodes))
 	for _, n := range s.Nodes {
 		i, ok := indexes[n.Addr]
 		if !ok {
 			return nil, serrors.ErrPlacementUnknown
 		}
-		switch {
-		case r.lag.behind(s.Placement.KBID, i, versionID, now):
-			behind = append(behind, i)
-		case owners[n.Addr]:
-			primary = append(primary, i)
-		default:
-			other = append(other, i)
-		}
+		idxByAddr[n.Addr] = i
+		addrs = append(addrs, n.Addr)
 	}
-	var tiers [][]int
-	for _, tier := range [][]int{primary, other, behind} {
-		if len(tier) > 0 {
-			tiers = append(tiers, leastLoadedFirst(tier, r.storageInflight))
-		}
-	}
-	return tiers, nil
+	isActive := s.ActiveVersion > 0 && s.ActiveVersion == versionID
+	return r.buildRankedTiers(s.Placement.KBID, versionID, isActive, addrs, idxByAddr, func(idx int) bool {
+		return r.lag.behind(s.Placement.KBID, idx, versionID, now)
+	}, r.storageInflight), nil
 }
 
 // Cluster-wide storage methods also discover nodes from the directory; startup

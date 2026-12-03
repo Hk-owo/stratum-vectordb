@@ -25,7 +25,17 @@ type PebbleVersionDocList struct {
 // NewPebbleVersionDocList opens (creating if necessary) a PebbleDB
 // database at path and wraps it as a VersionDocList.
 func NewPebbleVersionDocList(path string) (*PebbleVersionDocList, error) {
-	db, err := pebble.Open(path, &pebble.Options{})
+	return NewPebbleVersionDocListWithCache(path, nil)
+}
+
+// NewPebbleVersionDocListWithCache opens a PebbleDB database at path sharing
+// cache when non-nil.
+func NewPebbleVersionDocListWithCache(path string, cache *pebble.Cache) (*PebbleVersionDocList, error) {
+	opts := &pebble.Options{}
+	if cache != nil {
+		opts.Cache = cache
+	}
+	db, err := pebble.Open(path, opts)
 	if err != nil {
 		return nil, fmt.Errorf("versiondoc: open PebbleDB at %s: %w", path, err)
 	}

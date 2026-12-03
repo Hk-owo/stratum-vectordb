@@ -23,11 +23,11 @@ func TestEncodeAndDecodeViewErrorPaths(t *testing.T) {
 		t.Fatal("expected error encoding oversized digest")
 	}
 
-	valid := &View{
-		DocIDSetHash: ComputeDocIDSetHash([]string{"d1", "d2"}),
-		DocIDs:       []string{"d1", "d2"},
-		ChunkToDocs:  map[string][]uint32{"c1": {0, 1}},
-	}
+	valid := newView(
+		ComputeDocIDSetHash([]string{"d1", "d2"}),
+		[]string{"d1", "d2"},
+		map[string][]uint32{"c1": {0, 1}},
+	)
 	raw, err := encodeView(valid)
 	if err != nil {
 		t.Fatalf("encodeView: %v", err)

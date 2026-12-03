@@ -9,7 +9,6 @@ import (
 	"google.golang.org/grpc"
 	pb "stratum/api/proto/stratum"
 	serrors "stratum/internal/errors"
-	"stratum/internal/owner"
 	"stratum/internal/rpcpool"
 	"stratum/internal/storage"
 )
@@ -145,38 +144,34 @@ func (r *Router) adminClient(ctx context.Context, idx int) pb.AdminServiceClient
 func forwardPeers[T any](r *Router, ctx context.Context, kb string, version int64, snap *storage.Snapshot, peers []*storagePeer, fn func(int, context.Context) (T, error), started time.Time) (T, error) {
 	breakers := make([]*breaker, len(peers))
 	loads := make([]*inflight, len(peers))
-	var primary, other, behind []int
-	owners := map[string]bool{}
-	if snap != nil {
-		k := r.ownerInactiveK
-		if snap.ActiveVersion == version {
-			k = 0
-		} else if r.priority != nil {
-			k += r.priority.Tier(kb, version)
-		}
-		if k > len(peers) {
-			k = len(peers)
-		}
-		for _, addr := range owner.Owners(kb, version, snap.Addresses(0), k) {
-			owners[addr] = true
-		}
-	}
-	now := time.Now()
+	idxByAddr := make(map[string]int, len(peers))
+	addrs := make([]string, 0, len(peers))
 	for i, p := range peers {
 		breakers[i], loads[i] = p.breaker, p.load
-		switch {
-		case kb != "" && p.lag.behind(kb, 0, version, now):
-			behind = append(behind, i)
-		case owners[p.key.addr]:
-			primary = append(primary, i)
-		default:
-			other = append(other, i)
-		}
+		idxByAddr[p.key.addr] = i
+		addrs = append(addrs, p.key.addr)
 	}
 	var tiers [][]int
-	for _, tier := range [][]int{primary, other, behind} {
-		if len(tier) > 0 {
-			tiers = append(tiers, leastLoadedFirst(tier, loads))
+	if snap != nil && len(addrs) > 0 {
+		isActive := snap.ActiveVersion > 0 && snap.ActiveVersion == version
+		tiers = r.buildRankedTiers(kb, version, isActive, addrs, idxByAddr, func(idx int) bool {
+			return kb != "" && peers[idx].lag.behind(kb, 0, version, time.Now())
+		}, loads)
+	} else {
+		var primary, behind []int
+		now := time.Now()
+		for i, p := range peers {
+			if kb != "" && p.lag.behind(kb, 0, version, now) {
+				behind = append(behind, i)
+			} else {
+				primary = append(primary, i)
+			}
+		}
+		if len(primary) > 0 {
+			tiers = append(tiers, leastLoadedFirst(primary, loads))
+		}
+		if len(behind) > 0 {
+			tiers = append(tiers, leastLoadedFirst(behind, loads))
 		}
 	}
 	ctx = context.WithValue(ctx, storagePeersKey{}, peers)

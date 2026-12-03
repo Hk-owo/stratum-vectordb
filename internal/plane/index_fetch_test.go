@@ -10,6 +10,8 @@ import (
 
 	"go.uber.org/zap"
 
+	"stratum/internal/owner"
+	"stratum/internal/storage"
 	stratuminternalsync "stratum/internal/sync"
 	"stratum/internal/types"
 )
@@ -454,5 +456,351 @@ func TestEnsureOwnIndex_AsksTheDiskBeforeTheCluster(t *testing.T) {
 	}
 	if builds != 0 {
 		t.Errorf("TriggerBuild ran %d times for a version that is already present", builds)
+	}
+}
+
+type stubActiveMeta struct {
+	kb      types.KnowledgeBaseMeta
+	version types.VersionMeta
+}
+
+func (s *stubActiveMeta) GetKB(_ context.Context, _ string) (types.KnowledgeBaseMeta, error) {
+	return s.kb, nil
+}
+
+func (s *stubActiveMeta) GetVersion(_ context.Context, _ string, _ int64) (types.VersionMeta, error) {
+	return s.version, nil
+}
+
+type syncActiveIndexStore struct {
+	mu       sync.Mutex
+	exists   bool
+	resident bool
+	builds   int
+	removes  int
+}
+
+func (s *syncActiveIndexStore) Search(context.Context, string, int64, []float32, int) ([]types.SearchResult, error) {
+	return nil, nil
+}
+func (s *syncActiveIndexStore) TriggerBuild(context.Context, string, int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.builds++
+	return nil
+}
+func (s *syncActiveIndexStore) TriggerBuildBackfill(context.Context, string, int64) error {
+	return nil
+}
+func (s *syncActiveIndexStore) IndexExists(context.Context, string, int64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.exists, nil
+}
+func (s *syncActiveIndexStore) Resident(string, int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resident
+}
+func (s *syncActiveIndexStore) RemoveDiskArtifact(context.Context, string, int64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.resident || !s.exists {
+		return false, nil
+	}
+	s.exists = false
+	s.removes++
+	return true, nil
+}
+func (s *syncActiveIndexStore) EnforceDiskRetention(context.Context, string, []int64) error {
+	return nil
+}
+
+func TestSyncActiveArtifactToDisk_Rank1PullsRank2SkipsPendingSkips(t *testing.T) {
+	const (
+		kbID      = "kb-active"
+		versionID = int64(5)
+	)
+	addrs := []string{"s1:7000", "s2:7000", "s3:7000"}
+	ranked := owner.Owners(kbID, versionID, addrs, len(addrs))
+	rank0Addr, rank1Addr, rank2Addr := ranked[0], ranked[1], ranked[2]
+	nodeIDFor := map[string]int64{"s1:7000": 11, "s2:7000": 12, "s3:7000": 13}
+
+	snap := storage.Snapshot{
+		Placement: storage.Placement{KBID: kbID, Epoch: 1, ReplicaIDs: []int64{11, 12, 13}, RequiredReplicas: 3},
+		Nodes: []storage.Node{
+			{ID: 11, Addr: "s1:7000", State: storage.NodeActive},
+			{ID: 12, Addr: "s2:7000", State: storage.NodeActive},
+			{ID: 13, Addr: "s3:7000", State: storage.NodeActive},
+		},
+	}
+
+	makePlane := func(selfAddr string, status types.IndexStatus) (*LocalDataPlane, *stubIndexFetcher, *stubIndexInstaller, *syncActiveIndexStore) {
+		fetcher := &stubIndexFetcher{fetchable: map[string][]byte{rank0Addr: []byte("index-payload")}}
+		installer := &stubIndexInstaller{}
+		idx := &syncActiveIndexStore{}
+		dp := NewLocalDataPlane(LocalDataPlaneConfig{
+			NodeID: nodeIDFor[selfAddr],
+			Placement: func(context.Context, string) (storage.Snapshot, error) {
+				return snap, nil
+			},
+			IndexManager:   idx,
+			IndexFetcher:   fetcher,
+			IndexInstaller: installer,
+			ActiveMeta: &stubActiveMeta{
+				kb:      types.KnowledgeBaseMeta{KBID: kbID, ActiveVersionID: versionID},
+				version: types.VersionMeta{KBID: kbID, VersionID: versionID, IndexStatus: status},
+			},
+			ResolveReplicas: func(context.Context) ([]string, error) {
+				var peers []string
+				for _, a := range addrs {
+					if a != selfAddr {
+						peers = append(peers, a)
+					}
+				}
+				return peers, nil
+			},
+			Logger: zap.NewNop(),
+		})
+		dp.advanceLocalVersion(kbID, versionID)
+		return dp, fetcher, installer, idx
+	}
+
+	// 1. rank-1 pulls READY active artifact from rank-0 onto disk without building.
+	dp1, f1, inst1, idx1 := makePlane(rank1Addr, types.IndexStatusReady)
+	if err := dp1.SyncActiveArtifactToDisk(context.Background(), kbID); err != nil {
+		t.Fatalf("rank-1 SyncActiveArtifactToDisk: %v", err)
+	}
+	if len(f1.fetchedTargets()) == 0 || len(inst1.installedEntries()) != 1 {
+		t.Fatalf("rank-1 should pull and install artifact: fetches=%v installed=%v", f1.fetchedTargets(), inst1.installedEntries())
+	}
+	if idx1.builds != 0 {
+		t.Fatalf("SyncActiveArtifactToDisk must never trigger build, got %d", idx1.builds)
+	}
+
+	// 2. rank-2 skips pulling (disk k=2).
+	dp2, f2, inst2, _ := makePlane(rank2Addr, types.IndexStatusReady)
+	if err := dp2.SyncActiveArtifactToDisk(context.Background(), kbID); err != nil {
+		t.Fatalf("rank-2 SyncActiveArtifactToDisk: %v", err)
+	}
+	if len(f2.fetchedTargets()) != 0 || len(inst2.installedEntries()) != 0 {
+		t.Fatalf("rank-2 must skip pulling, got fetches=%v installed=%v", f2.fetchedTargets(), inst2.installedEntries())
+	}
+
+	// 3. PENDING version is skipped on rank-1.
+	dpPending, fPending, instPending, _ := makePlane(rank1Addr, types.IndexStatusPending)
+	if err := dpPending.SyncActiveArtifactToDisk(context.Background(), kbID); err != nil {
+		t.Fatalf("pending SyncActiveArtifactToDisk: %v", err)
+	}
+	if len(fPending.fetchedTargets()) != 0 || len(instPending.installedEntries()) != 0 {
+		t.Fatalf("pending version must not be pulled, got fetches=%v installed=%v", fPending.fetchedTargets(), instPending.installedEntries())
+	}
+}
+
+type dataOnlyPuller struct {
+	mu    sync.Mutex
+	pulls int
+}
+
+func (p *dataOnlyPuller) PullVersionData(_ context.Context, _ string, _ string, _ int64) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pulls++
+	return nil
+}
+
+func TestEnsureData_DoesNotTriggerBuild(t *testing.T) {
+	puller := &dataOnlyPuller{}
+	fetcher := &stubIndexFetcher{fetchable: map[string][]byte{"peer:7000": []byte("idx")}}
+	installer := &stubIndexInstaller{}
+	idx := &syncActiveIndexStore{}
+
+	dp := NewLocalDataPlane(LocalDataPlaneConfig{
+		Puller:         puller,
+		Verify:         func(context.Context, string, int64) bool { return true },
+		Resolve:        func(context.Context, string, int64) (string, bool, error) { return "peer:7000", true, nil },
+		IndexManager:   idx,
+		IndexFetcher:   fetcher,
+		IndexInstaller: installer,
+		Logger:         zap.NewNop(),
+	})
+
+	if err := dp.EnsureData(context.Background(), "kb-data-only", 3); err != nil {
+		t.Fatalf("EnsureData: %v", err)
+	}
+	if puller.pulls != 1 {
+		t.Fatalf("pulls = %d, want 1", puller.pulls)
+	}
+	if got := dp.localVersionOf("kb-data-only"); got != 3 {
+		t.Fatalf("local cursor = %d, want 3", got)
+	}
+	if idx.builds != 0 || len(fetcher.fetchedTargets()) != 0 || len(installer.installedEntries()) != 0 {
+		t.Fatalf("EnsureData must not build or fetch index: builds=%d fetches=%v installs=%v",
+			idx.builds, fetcher.fetchedTargets(), installer.installedEntries())
+	}
+}
+
+type standbyPeerState struct {
+	cursor int64
+	err    error
+}
+
+type standbyCursorQuerier struct {
+	mu    sync.Mutex
+	peers map[string]standbyPeerState
+}
+
+func (q *standbyCursorQuerier) LocalVersionOf(_ context.Context, peerAddr, _ string) (int64, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	st, ok := q.peers[peerAddr]
+	if !ok {
+		return 0, errors.New("unknown peer")
+	}
+	return st.cursor, st.err
+}
+
+func TestSyncActiveArtifactToDisk_Rank2BackfillAndRecoveryGC(t *testing.T) {
+	const (
+		kbID      = "kb-standby-gc"
+		versionID = int64(5)
+	)
+	addrs := []string{"s1:7000", "s2:7000", "s3:7000"}
+	ranked := owner.Owners(kbID, versionID, addrs, len(addrs))
+	rank0Addr, rank1Addr, rank2Addr := ranked[0], ranked[1], ranked[2]
+	nodeIDFor := map[string]int64{"s1:7000": 11, "s2:7000": 12, "s3:7000": 13}
+	snap := storage.Snapshot{
+		Placement: storage.Placement{KBID: kbID, Epoch: 1, ReplicaIDs: []int64{11, 12, 13}, RequiredReplicas: 3},
+		Nodes: []storage.Node{
+			{ID: 11, Addr: "s1:7000", State: storage.NodeActive},
+			{ID: 12, Addr: "s2:7000", State: storage.NodeActive},
+			{ID: 13, Addr: "s3:7000", State: storage.NodeActive},
+		},
+	}
+
+	now := time.Unix(1000, 0)
+	var nowMu sync.Mutex
+	clock := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advanceClock := func(d time.Duration) {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		now = now.Add(d)
+	}
+
+	querier := &standbyCursorQuerier{
+		peers: map[string]standbyPeerState{
+			rank0Addr: {cursor: versionID},
+			rank1Addr: {cursor: versionID},
+		},
+	}
+	fetcher := &stubIndexFetcher{fetchable: map[string][]byte{rank1Addr: []byte("rank1-standby-payload")}}
+	installer := &stubIndexInstaller{}
+	idx := &syncActiveIndexStore{}
+
+	dp2 := NewLocalDataPlane(LocalDataPlaneConfig{
+		NodeID: nodeIDFor[rank2Addr],
+		Placement: func(context.Context, string) (storage.Snapshot, error) {
+			return snap, nil
+		},
+		IndexManager:   idx,
+		IndexFetcher:   fetcher,
+		IndexInstaller: installer,
+		CursorQuerier:  querier,
+		ActiveMeta: &stubActiveMeta{
+			kb:      types.KnowledgeBaseMeta{KBID: kbID, ActiveVersionID: versionID},
+			version: types.VersionMeta{KBID: kbID, VersionID: versionID, IndexStatus: types.IndexStatusReady},
+		},
+		ResolveReplicas: func(context.Context) ([]string, error) {
+			var peers []string
+			for _, a := range addrs {
+				if a != rank2Addr {
+					peers = append(peers, a)
+				}
+			}
+			return peers, nil
+		},
+		ActiveStandbyFailoverGrace:   10 * time.Second,
+		ActiveStandbyRecoveryGCGrace: 20 * time.Second,
+		Now:                          clock,
+		Logger:                       zap.NewNop(),
+	})
+	dp2.advanceLocalVersion(kbID, versionID)
+
+	// 1. Both Top-2 healthy: rank-2 skips pulling.
+	if err := dp2.SyncActiveArtifactToDisk(context.Background(), kbID); err != nil {
+		t.Fatalf("healthy SyncActiveArtifactToDisk: %v", err)
+	}
+	if len(installer.installedEntries()) != 0 {
+		t.Fatalf("expected 0 installs while Top-2 healthy, got %v", installer.installedEntries())
+	}
+
+	// 2. rank-0 goes down -> before failover grace expires, rank-2 still skips.
+	querier.mu.Lock()
+	querier.peers[rank0Addr] = standbyPeerState{err: errors.New("connection refused")}
+	querier.mu.Unlock()
+	if err := dp2.SyncActiveArtifactToDisk(context.Background(), kbID); err != nil {
+		t.Fatalf("pre-grace SyncActiveArtifactToDisk: %v", err)
+	}
+	if len(installer.installedEntries()) != 0 {
+		t.Fatalf("expected 0 installs before failover grace, got %v", installer.installedEntries())
+	}
+
+	// 3. Past failover grace -> rank-2 backfills active artifact to disk (not memory).
+	advanceClock(10 * time.Second)
+	if err := dp2.SyncActiveArtifactToDisk(context.Background(), kbID); err != nil {
+		t.Fatalf("post-grace SyncActiveArtifactToDisk: %v", err)
+	}
+	if len(installer.installedEntries()) != 1 {
+		t.Fatalf("expected 1 standby backfill install, got %v", installer.installedEntries())
+	}
+	idx.mu.Lock()
+	idx.exists = true
+	idx.resident = true // Simulate rank-2 temporarily serving during outage
+	idx.mu.Unlock()
+
+	// 4. rank-0 comes back and catches up: if rank-2 is still resident in memory, GC must NOT remove it.
+	querier.mu.Lock()
+	querier.peers[rank0Addr] = standbyPeerState{cursor: versionID}
+	querier.mu.Unlock()
+	advanceClock(30 * time.Second)
+	if err := dp2.SyncActiveArtifactToDisk(context.Background(), kbID); err != nil {
+		t.Fatalf("resident GC guard SyncActiveArtifactToDisk: %v", err)
+	}
+	idx.mu.Lock()
+	if !idx.exists || idx.removes != 0 {
+		idx.mu.Unlock()
+		t.Fatalf("resident rank-2 artifact must not be GC'd (exists=%v removes=%d)", idx.exists, idx.removes)
+	}
+	idx.resident = false // Evicted from L0 back to cold disk
+	idx.mu.Unlock()
+
+	// 5. Start recovery GC timer -> before grace expires, disk copy remains.
+	if err := dp2.SyncActiveArtifactToDisk(context.Background(), kbID); err != nil {
+		t.Fatalf("start recovery GC timer: %v", err)
+	}
+	advanceClock(10 * time.Second)
+	if err := dp2.SyncActiveArtifactToDisk(context.Background(), kbID); err != nil {
+		t.Fatalf("pre-GC-grace SyncActiveArtifactToDisk: %v", err)
+	}
+	idx.mu.Lock()
+	if !idx.exists || idx.removes != 0 {
+		idx.mu.Unlock()
+		t.Fatalf("must not GC before recovery GC grace (exists=%v removes=%d)", idx.exists, idx.removes)
+	}
+	idx.mu.Unlock()
+
+	// 6. Past recovery GC grace -> rank-2 removes temporary disk artifact.
+	advanceClock(10 * time.Second)
+	if err := dp2.SyncActiveArtifactToDisk(context.Background(), kbID); err != nil {
+		t.Fatalf("post-GC-grace SyncActiveArtifactToDisk: %v", err)
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if idx.exists || idx.removes != 1 {
+		t.Fatalf("expected rank-2 standby artifact auto-GC'd after grace (exists=%v removes=%d)", idx.exists, idx.removes)
 	}
 }

@@ -323,6 +323,7 @@ TEST_F(GrpcServiceTest, VectorIndexSaveLoadResetRoundTrip) {
   ::vecstore::LoadIndexResponse load_resp;
   auto status = index_stub_->Load(&load_ctx, load_req, &load_resp);
   ASSERT_TRUE(status.ok()) << status.error_message();
+  EXPECT_GT(load_resp.mem_bytes(), 0);
 
   grpc::ClientContext search_ctx;
   ::vecstore::SearchIndexRequest search_req;

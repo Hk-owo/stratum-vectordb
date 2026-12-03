@@ -119,11 +119,11 @@ func TestStore_L2L1L0LifecycleAndSelfHealing(t *testing.T) {
 	if src != versionview.HitL2 || cvdl.calls != 1 {
 		t.Fatalf("src=%s calls=%d, want l2 / 1", src, cvdl.calls)
 	}
-	if !reflect.DeepEqual(v.DocIDs, []string{"doc-a", "doc-b", "doc-c"}) {
-		t.Fatalf("DocIDs = %v", v.DocIDs)
+	if !reflect.DeepEqual(v.DocIDsSlice(), []string{"doc-a", "doc-b", "doc-c"}) {
+		t.Fatalf("DocIDs = %v", v.DocIDsSlice())
 	}
-	if !reflect.DeepEqual(v.ChunkToDocs["c-shared"], []uint32{0, 1}) {
-		t.Fatalf("c-shared postings = %v, want [0 1]", v.ChunkToDocs["c-shared"])
+	if !reflect.DeepEqual(v.LookupChunk("c-shared"), []uint32{0, 1}) {
+		t.Fatalf("c-shared postings = %v, want [0 1]", v.LookupChunk("c-shared"))
 	}
 	if v.MemBytes <= 0 {
 		t.Fatalf("MemBytes = %d, want > 0", v.MemBytes)
@@ -155,7 +155,7 @@ func TestStore_L2L1L0LifecycleAndSelfHealing(t *testing.T) {
 	if src != versionview.HitL1 || cvdl.calls != 1 {
 		t.Fatalf("src=%s calls=%d, want l1 / 1", src, cvdl.calls)
 	}
-	if !reflect.DeepEqual(v3.ChunkToDocs, v.ChunkToDocs) || !reflect.DeepEqual(v3.DocIDs, v.DocIDs) {
+	if !viewsEqual(v3, v) {
 		t.Fatalf("L1 decoded view disagrees with L2 original")
 	}
 
@@ -176,7 +176,7 @@ func TestStore_L2L1L0LifecycleAndSelfHealing(t *testing.T) {
 	if src != versionview.HitL2 || cvdl.calls != 2 {
 		t.Fatalf("expected L2 self-heal after CRC corruption: src=%s calls=%d", src, cvdl.calls)
 	}
-	if !reflect.DeepEqual(v4.ChunkToDocs, v.ChunkToDocs) {
+	if !viewsEqual(v4, v) {
 		t.Fatalf("self-healed view mismatch")
 	}
 
@@ -226,8 +226,8 @@ func TestStore_DigestRules(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Lookup empty digest: %v", err)
 		}
-		if src != versionview.HitL2 || len(v.DocIDs) != 1 {
-			t.Fatalf("Lookup empty digest = (%s, %v)", src, v.DocIDs)
+		if src != versionview.HitL2 || v.DocCount() != 1 {
+			t.Fatalf("Lookup empty digest = (%s, %v)", src, v.DocIDsSlice())
 		}
 	}
 	if cvdl.calls != 4 || store.Stats().Entries != 0 {
@@ -291,7 +291,7 @@ func TestStore_LRUEvictionAndLifecycleDeletes(t *testing.T) {
 	if err != nil || src != versionview.HitL0 {
 		t.Fatalf("Warm Lookup = (%s, %v)", src, err)
 	}
-	if !reflect.DeepEqual(vKB2.DocIDs, []string{"a", "z"}) || !reflect.DeepEqual(vKB2.ChunkToDocs["cz"], []uint32{1}) || !reflect.DeepEqual(vKB2.ChunkToDocs["ca"], []uint32{0}) {
+	if !reflect.DeepEqual(vKB2.DocIDsSlice(), []string{"a", "z"}) || !reflect.DeepEqual(vKB2.LookupChunk("cz"), []uint32{1}) || !reflect.DeepEqual(vKB2.LookupChunk("ca"), []uint32{0}) {
 		t.Fatalf("remapped warm view = %+v", vKB2)
 	}
 
@@ -347,8 +347,8 @@ func TestStore_LegacyChunkDocMapperFallbackAndConcurrency(t *testing.T) {
 				t.Errorf("concurrent Get: %v", err)
 				return
 			}
-			if !reflect.DeepEqual(v.ChunkToDocs["c2"], []uint32{0, 1}) {
-				t.Errorf("c2 postings = %v, want [0 1]", v.ChunkToDocs["c2"])
+			if !reflect.DeepEqual(v.LookupChunk("c2"), []uint32{0, 1}) {
+				t.Errorf("c2 postings = %v, want [0 1]", v.LookupChunk("c2"))
 			}
 		}()
 	}
@@ -375,13 +375,13 @@ func TestStore_WarmNormalizeAndNoDiskPaths(t *testing.T) {
 	if err != nil || src != versionview.HitL0 {
 		t.Fatalf("Lookup = (%s, %v)", src, err)
 	}
-	if !reflect.DeepEqual(v.DocIDs, []string{"a", "b"}) || !reflect.DeepEqual(v.ChunkToDocs["c1"], []uint32{0, 1}) {
+	if !reflect.DeepEqual(v.DocIDsSlice(), []string{"a", "b"}) || !reflect.DeepEqual(v.LookupChunk("c1"), []uint32{0, 1}) {
 		t.Fatalf("normalized view = %+v", v)
 	}
-	if _, ok := v.ChunkToDocs["empty"]; ok {
+	if v.LookupChunk("empty") != nil {
 		t.Fatal("expected empty chunk entry to be dropped")
 	}
-	if _, ok := v.ChunkToDocs["oob"]; ok {
+	if v.LookupChunk("oob") != nil {
 		t.Fatal("expected out-of-range chunk entry to be dropped")
 	}
 
@@ -402,5 +402,119 @@ func TestStore_WarmNormalizeAndNoDiskPaths(t *testing.T) {
 	}
 	if err := diskStore.Warm("../bad", 1, []string{"a"}, nil); err == nil {
 		t.Fatal("expected Warm invalid kbID error")
+	}
+}
+
+func viewsEqual(a, b *versionview.View) bool {
+	if a.DocIDSetHash != b.DocIDSetHash || !reflect.DeepEqual(a.DocIDsSlice(), b.DocIDsSlice()) || a.ChunkCount() != b.ChunkCount() {
+		return false
+	}
+	equal := true
+	a.ForEachChunk(func(cid string, docs []uint32) bool {
+		if !reflect.DeepEqual(docs, b.LookupChunk(cid)) {
+			equal = false
+			return false
+		}
+		return true
+	})
+	return equal
+}
+
+func TestStore_HexPackedLookupRoundTripAndSliceIsolation(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	c1 := fmt.Sprintf("%064x", 1)
+	c2 := fmt.Sprintf("%064x", 2)
+	cMissing := fmt.Sprintf("%064x", 99)
+
+	vdl, cdm, digest := seedStores(t, "kb-hex", 1, map[string][]string{
+		"doc-1": {c1, c2},
+		"doc-2": {c2},
+	})
+	store := versionview.NewStore(versionview.Config{
+		DataDir:        dataDir,
+		MaxEntries:     4,
+		VersionDocList: vdl,
+		ChunkDocMapper: cdm,
+	})
+
+	v, src, err := store.Lookup(ctx, "kb-hex", 1, digest)
+	if err != nil || src != versionview.HitL2 {
+		t.Fatalf("Lookup = (%s, %v)", src, err)
+	}
+	gotC2 := v.LookupChunk(c2)
+	if !reflect.DeepEqual(gotC2, []uint32{0, 1}) {
+		t.Fatalf("LookupChunk(c2) = %v, want [0 1]", gotC2)
+	}
+	if v.LookupChunk(cMissing) != nil || v.LookupChunk("not-hex") != nil {
+		t.Fatal("expected nil for missing/non-hex key in hex-packed view")
+	}
+	// 3-index slice must prevent append from overwriting adjacent postings.
+	_ = append(v.LookupChunk(c1), 999)
+	if !reflect.DeepEqual(v.LookupChunk(c2), []uint32{0, 1}) {
+		t.Fatalf("c2 postings mutated after append on c1 slice: %v", v.LookupChunk(c2))
+	}
+
+	// Evict L0 and verify L1 .vview round-trip preserves hex postings.
+	store.Evict("kb-hex", 1)
+	vL1, src, err := store.Lookup(ctx, "kb-hex", 1, digest)
+	if err != nil || src != versionview.HitL1 {
+		t.Fatalf("L1 Lookup = (%s, %v)", src, err)
+	}
+	if !viewsEqual(v, vL1) {
+		t.Fatal("hex-packed view mismatch after L1 round-trip")
+	}
+}
+
+func TestStore_MaxBytesLRUEviction(t *testing.T) {
+	ctx := context.Background()
+	vdl := versiondoc.NewMockVersionDocList()
+	cdm := chunkdoc.NewMockChunkDocMapper()
+	digests := make(map[int64]string)
+	for vid := int64(1); vid <= 3; vid++ {
+		var docs []string
+		for d := 0; d < 20; d++ {
+			doc := fmt.Sprintf("doc-%d-%02d", vid, d)
+			docs = append(docs, doc)
+			if err := vdl.Write(ctx, "kb-mem", vid, doc); err != nil {
+				t.Fatal(err)
+			}
+			cid := fmt.Sprintf("%064x", int(vid)*100+d)
+			if err := cdm.Write(ctx, "kb-mem", cid, doc); err != nil {
+				t.Fatal(err)
+			}
+		}
+		digests[vid] = stratinternalsync.ComputeDocIDSetHash(docs)
+	}
+
+	// Measure one view's MemBytes, then set MaxBytes to ~1.5x of one view
+	// so MaxEntries=16 cannot hold 2 views simultaneously.
+	probe := versionview.NewStore(versionview.Config{
+		MaxEntries:     16,
+		MaxBytes:       -1,
+		VersionDocList: vdl,
+		ChunkDocMapper: cdm,
+	})
+	v1, err := probe.Get(ctx, "kb-mem", 1, digests[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	budget := v1.MemBytes + v1.MemBytes/2
+	store := versionview.NewStore(versionview.Config{
+		MaxEntries:     16,
+		MaxBytes:       budget,
+		VersionDocList: vdl,
+		ChunkDocMapper: cdm,
+	})
+	if _, err := store.Get(ctx, "kb-mem", 1, digests[1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(ctx, "kb-mem", 2, digests[2]); err != nil {
+		t.Fatal(err)
+	}
+	st := store.Stats()
+	if st.Entries != 1 || st.Evictions != 1 || st.MemBytes > budget {
+		t.Fatalf("after 2nd view stats = %+v (budget=%d), want entries=1 evictions=1 mem<=budget", st, budget)
 	}
 }

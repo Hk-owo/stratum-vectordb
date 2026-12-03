@@ -70,6 +70,19 @@ type priorityEntry struct {
 // tier in either. To be calibrated against real traffic.
 var DefaultPriorityTable = []float64{0, 4, 16}
 
+// DefaultActivePriorityTable is the high-threshold ladder for active versions
+// under memory k=1 (Strategy A): at a 1-minute half-life, steady traffic of
+// ~10 QPS / ~50 QPS scales an active version from k=1 -> k=2 -> k=3.
+var DefaultActivePriorityTable = []float64{0, 600, 3000}
+
+// DefaultActivePriorityHalfLife is the decay half-life for active-version
+// hotspot detection.
+const DefaultActivePriorityHalfLife = 1 * time.Minute
+
+// DefaultActiveOverflowInflight is the per-node inflight threshold (Strategy B)
+// above which an overloaded rank-0 spills overflow requests to rank-1.
+const DefaultActiveOverflowInflight = 24
+
 // DefaultPriorityHalfLife is how long it takes a version's score to decay by
 // half. Ten minutes is long enough that an ordinary gap between queries does not
 // demote a version, and short enough that a version which genuinely stopped being
@@ -92,13 +105,20 @@ const defaultPriorityTTLMultiple = 3
 // newIndexPriority returns a table, or nil when halflife is not positive — nil
 // meaning "every version gets the base k", which is the pre-priority behaviour.
 func newIndexPriority(halfLife time.Duration, now func() time.Time) *indexPriority {
+	return newIndexPriorityWithTable(halfLife, DefaultPriorityTable, now)
+}
+
+func newIndexPriorityWithTable(halfLife time.Duration, table []float64, now func() time.Time) *indexPriority {
 	if halfLife <= 0 {
 		return nil
 	}
 	if now == nil {
 		now = time.Now
 	}
-	up := append([]float64(nil), DefaultPriorityTable...)
+	if len(table) == 0 {
+		table = DefaultPriorityTable
+	}
+	up := append([]float64(nil), table...)
 	down := make([]float64, len(up))
 	for i, bar := range up {
 		down[i] = bar * priorityHysteresis

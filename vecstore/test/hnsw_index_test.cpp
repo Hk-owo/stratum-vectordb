@@ -732,7 +732,12 @@ TEST_F(HNSWVectorIndexTest, GraphFreeEstimateOmitsTheGraph) {
 
   const int64_t graphed_bytes = with_graph.EstimatedMemoryBytes();
   const int64_t graphfree_bytes = without_graph.EstimatedMemoryBytes();
-  EXPECT_EQ(graphfree_bytes, static_cast<int64_t>(kChunks) * kDim * sizeof(float));
+  EXPECT_GT(without_graph.SideTableMemoryBytes(), 0);
+  EXPECT_EQ(with_graph.SideTableMemoryBytes(),
+            without_graph.SideTableMemoryBytes());
+  EXPECT_EQ(graphfree_bytes,
+            static_cast<int64_t>(kChunks) * kDim * sizeof(float) +
+                without_graph.SideTableMemoryBytes());
   EXPECT_GT(graphed_bytes, graphfree_bytes);
 
   // Quantized: the same SQ8 codes on both sides, so the gap is still only the
@@ -1379,6 +1384,79 @@ TEST_F(HNSWVectorIndexTest, CancelledRerankStopsAtTheNextSeam) {
       EXPECT_EQ((*r)[i].chunk_id, (*baseline)[i].chunk_id) << "rank=" << i;
     }
   }
+}
+
+TEST_F(HNSWVectorIndexTest, ChunkIDTableHexPackingAndArenaFallback) {
+  HNSWVectorIndex::ChunkIDTable table;
+  std::string h1(64, 'a');
+  std::string h2 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  table.Reserve(2);
+  table.PushBack(h1);
+  table.PushBack(h2);
+  EXPECT_TRUE(table.hex_mode());
+  EXPECT_EQ(table.Size(), 2u);
+  EXPECT_EQ(table.MemoryBytes(), 64);
+  EXPECT_EQ(table.Get(0), h1);
+  EXPECT_EQ(table.Get(1), h2);
+
+  // Pushing a non-hex id promotes packed entries cleanly into arena mode.
+  table.PushBack("chunk-custom-id");
+  EXPECT_FALSE(table.hex_mode());
+  EXPECT_EQ(table.Size(), 3u);
+  EXPECT_EQ(table.Get(0), h1);
+  EXPECT_EQ(table.Get(1), h2);
+  EXPECT_EQ(table.Get(2), "chunk-custom-id");
+
+  table.Clear();
+  EXPECT_EQ(table.Size(), 0u);
+  EXPECT_TRUE(table.hex_mode());
+  EXPECT_EQ(table.MemoryBytes(), 0);
+}
+
+TEST_F(HNSWVectorIndexTest, KnownChunkIDsReleasedOnSaveAndOmittedOnLoad) {
+  auto make_hex_id = [](int idx) {
+    char buf[65];
+    std::snprintf(buf, sizeof(buf), "%064x", idx + 1);
+    return std::string(buf);
+  };
+
+  std::mt19937 rng(77);
+  auto raw_chunks = MakeRandomChunks(12, rng);
+  for (size_t i = 0; i < raw_chunks.size(); ++i) {
+    raw_chunks[i].chunk_id = make_hex_id(static_cast<int>(i));
+  }
+
+  const std::string path = (test_dir_ / "side-table-lifecycle.bin").string();
+  HNSWVectorIndex idx;
+  ASSERT_TRUE(idx.Build(raw_chunks, MetricType::COSINE).ok());
+  EXPECT_EQ(idx.KnownChunkIDCount(), 12u);
+  ASSERT_TRUE(idx.Save(path).ok());
+  EXPECT_EQ(idx.KnownChunkIDCount(), 0u)
+      << "Save seals into kReady and must release build-only known_chunk_ids_";
+  EXPECT_EQ(idx.SideTableMemoryBytes(), 12 * 32);
+
+  // Load() enters kReady and must NOT rebuild known_chunk_ids_.
+  HNSWVectorIndex loaded;
+  ASSERT_TRUE(loaded.Load(path).ok());
+  EXPECT_EQ(loaded.KnownChunkIDCount(), 0u);
+  EXPECT_EQ(loaded.SideTableMemoryBytes(), 12 * 32);
+  EXPECT_EQ(loaded.EstimatedMemoryBytes(),
+            loaded.TotalVectors() * kDim * static_cast<int64_t>(sizeof(float)) +
+                loaded.TotalVectors() * (2 * 32 * static_cast<int64_t>(sizeof(int32_t)) + 16) +
+                loaded.SideTableMemoryBytes());
+
+  auto res = loaded.Search(raw_chunks[3].vector, 1);
+  ASSERT_TRUE(res.ok()) << res.status();
+  ASSERT_FALSE(res->empty());
+  EXPECT_EQ((*res)[0].chunk_id, raw_chunks[3].chunk_id);
+
+  // LoadForAppend() enters kBuilding and MUST populate known_chunk_ids_ for dedup.
+  HNSWVectorIndex reopened;
+  ASSERT_TRUE(reopened.LoadForAppend(path).ok());
+  EXPECT_EQ(reopened.KnownChunkIDCount(), 12u);
+  std::vector<ChunkVector> dup_batch = {raw_chunks[0]};
+  ASSERT_TRUE(reopened.AddChunks(dup_batch).ok());
+  EXPECT_EQ(reopened.TotalVectors(), 12);
 }
 
 }  // namespace

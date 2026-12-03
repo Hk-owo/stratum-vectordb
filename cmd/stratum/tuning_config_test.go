@@ -254,3 +254,25 @@ func TestDefaultConfig_ProcessLevelTuningDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadConfig_MemoryRatioOptions(t *testing.T) {
+	cfg, err := loadConfig(writeConfigFile(t, `
+storage:
+  pebble_cache_mb: 128
+index_manager:
+  version_view_memory_mb: 256
+  default_quantizer: "SQ8"
+`))
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.PebbleCacheMB != 128 {
+		t.Errorf("PebbleCacheMB = %d, want 128", cfg.PebbleCacheMB)
+	}
+	if cfg.IndexVersionViewMemoryMB != 256 {
+		t.Errorf("IndexVersionViewMemoryMB = %d, want 256", cfg.IndexVersionViewMemoryMB)
+	}
+	if cfg.IndexDefaultQuantizer != "SQ8" {
+		t.Errorf("IndexDefaultQuantizer = %q, want SQ8", cfg.IndexDefaultQuantizer)
+	}
+}

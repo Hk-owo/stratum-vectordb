@@ -8,9 +8,11 @@
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "rocksdb/cache.h"
 #include "rocksdb/db.h"
 #include "rocksdb/options.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/table.h"
 #include "rocksdb/write_batch.h"
 #include "vecstore/include/key_codec.h"
 
@@ -84,8 +86,14 @@ bool PrefixUpperBound(const std::string& prefix, std::string* out) {
 
 absl::StatusOr<std::unique_ptr<RocksDBChunkStorage>> RocksDBChunkStorage::Open(
     const std::string& path) {
+  rocksdb::BlockBasedTableOptions table_opts;
+  table_opts.block_cache = rocksdb::NewLRUCache(128ULL << 20);
+
   rocksdb::Options options;
   options.create_if_missing = true;
+  options.table_factory.reset(rocksdb::NewBlockBasedTableFactory(table_opts));
+  options.write_buffer_size = 32ULL << 20;
+  options.max_write_buffer_number = 2;
 
   rocksdb::DB* raw_db = nullptr;
   rocksdb::Status status = rocksdb::DB::Open(options, path, &raw_db);

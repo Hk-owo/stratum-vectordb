@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -168,6 +169,9 @@ func (m *mockVectorIndexClient) Load(_ context.Context, in *vecstorepb.LoadIndex
 	if _, ok := m.built[indexKey{kbID: in.KbId, versionID: in.VersionId}]; !ok {
 		// Mirrors the real vecstore: loading a never-built index fails.
 		return nil, status.Error(codes.NotFound, "no index built or loaded")
+	}
+	if m.memToReport > 0 {
+		return &vecstorepb.LoadIndexResponse{MemBytes: m.memToReport}, nil
 	}
 	return &vecstorepb.LoadIndexResponse{}, nil
 }
@@ -1192,8 +1196,10 @@ func TestIndexManager_InstallIndexRecordsShippedShape(t *testing.T) {
 	vc.built[indexKey{"kb-1", 7}] = nil
 	vc.mu.Unlock()
 
-	shapeSidecar := []byte("stratum-index-1\n2\n0\n0\ngraph_free 1\n")
-	if err := im.InstallIndex(context.Background(), "kb-1", 7, []byte("index-bytes"), shapeSidecar); err != nil {
+	payload := []byte("index-bytes")
+	crc := crc32.Checksum(payload, sidecarCastagnoliTable)
+	shapeSidecar := []byte(fmt.Sprintf("stratum-index-1\n2\n0\n%d\ngraph_free 1\n", crc))
+	if err := im.InstallIndex(context.Background(), "kb-1", 7, payload, shapeSidecar); err != nil {
 		t.Fatalf("InstallIndex failed: %v", err)
 	}
 	if graphFree, known := im.artifactGraphFree("kb-1", 7); !known || !graphFree {
@@ -3254,5 +3260,141 @@ func TestIndexManager_RebuildKeepsPinsAndAccounting(t *testing.T) {
 	}
 	if total != firstBytes {
 		t.Errorf("loadedBytes = %d after rebuilding the same version, want %d (unchanged): the old size was never subtracted", total, firstBytes)
+	}
+}
+
+func TestLoadFromDisk_UsesLoadResponseMemBytes(t *testing.T) {
+	vecClient := newMockVectorIndexClient()
+	vecClient.memToReport = 4 << 20
+	vecClient.built[indexKey{"kb-1", 3}] = []types.SearchResult{{ChunkID: "c1", Score: 0.9}}
+
+	dir := t.TempDir()
+	im := NewIndexManager(IndexManagerConfig{
+		LRUCapacity:  4,
+		IndexDataDir: dir,
+	})
+	im.vectorIndexClient = vecClient
+	t.Cleanup(func() { _ = im.Close() })
+
+	// No .index.mem sidecar exists initially; loadFromDisk must take MemBytes
+	// from LoadIndexResponse and persist .index.mem for subsequent reads.
+	if err := im.loadFromDisk(context.Background(), "kb-1", 3); err != nil {
+		t.Fatalf("loadFromDisk failed: %v", err)
+	}
+	im.mu.Lock()
+	gotLoaded := im.loadedBytes
+	gotSize := im.sizeByKey[indexKey{"kb-1", 3}]
+	im.mu.Unlock()
+	if gotLoaded != 4<<20 || gotSize != 4<<20 {
+		t.Fatalf("loadedBytes=%d size=%d, want %d", gotLoaded, gotSize, int64(4<<20))
+	}
+	if sidecar := im.readSizeSidecar("kb-1", 3); sidecar != 4<<20 {
+		t.Fatalf("persisted .index.mem = %d, want %d", sidecar, int64(4<<20))
+	}
+}
+
+func TestIndexManager_InstallIndexRejectsCorruptCRCAndLazyLoads(t *testing.T) {
+	vc := newMockVectorIndexClient()
+	vc.memToReport = 2 << 20
+	vc.built[indexKey{"kb-1", 7}] = []types.SearchResult{{ChunkID: "c1", Score: 0.9}}
+
+	dir := t.TempDir()
+	im := NewIndexManager(IndexManagerConfig{
+		LRUCapacity:     4,
+		LoadWaitTimeout: 5 * time.Second,
+		IndexDataDir:    dir,
+	})
+	im.vectorIndexClient = vc
+	t.Cleanup(func() { _ = im.Close() })
+
+	payload := []byte("valid-index-payload")
+	badSidecar := []byte("stratum-index-1\n2\n0\n12345\ngraph_free 0\n")
+	if err := im.InstallIndex(context.Background(), "kb-1", 7, payload, badSidecar); err == nil {
+		t.Fatal("expected InstallIndex to reject mismatched CRC-32C")
+	}
+	if _, err := os.Stat(im.indexPath("kb-1", 7)); !os.IsNotExist(err) {
+		t.Fatalf("corrupt artifact must not be written to disk, stat err=%v", err)
+	}
+
+	goodCRC := crc32.Checksum(payload, sidecarCastagnoliTable)
+	goodSidecar := []byte(fmt.Sprintf("stratum-index-1\n2\n0\n%d\ngraph_free 0\n", goodCRC))
+	if err := im.InstallIndex(context.Background(), "kb-1", 7, payload, goodSidecar); err != nil {
+		t.Fatalf("InstallIndex failed: %v", err)
+	}
+	// Disk hot-standby: installed to disk, zero L0 memory occupied until first Search.
+	if im.LoadedCount() != 0 {
+		t.Fatalf("LoadedCount after InstallIndex = %d, want 0 (lazy load)", im.LoadedCount())
+	}
+	vc.mu.Lock()
+	loadsBefore := vc.loadCalls
+	vc.mu.Unlock()
+	if loadsBefore != 0 {
+		t.Fatalf("Load RPC calls after InstallIndex = %d, want 0", loadsBefore)
+	}
+
+	// First Search lazily loads from disk via Load RPC and returns results.
+	res, err := im.Search(context.Background(), "kb-1", 7, []float32{1, 0}, 1)
+	if err != nil {
+		t.Fatalf("Search after InstallIndex failed: %v", err)
+	}
+	if len(res) != 1 || res[0].ChunkID != "c1" {
+		t.Fatalf("Search results = %+v, want [c1]", res)
+	}
+	if im.LoadedCount() != 1 {
+		t.Fatalf("LoadedCount after Search = %d, want 1", im.LoadedCount())
+	}
+	im.mu.Lock()
+	gotBytes := im.loadedBytes
+	im.mu.Unlock()
+	if gotBytes != 2<<20 {
+		t.Fatalf("loadedBytes after lazy Search = %d, want %d", gotBytes, int64(2<<20))
+	}
+}
+
+func TestIndexManager_RemoveDiskArtifact_SkipsResidentAndRemovesCold(t *testing.T) {
+	dir := t.TempDir()
+	vc := newMockVectorIndexClient()
+	im := NewIndexManager(IndexManagerConfig{
+		LRUCapacity:  4,
+		IndexDataDir: dir,
+	})
+	im.vectorIndexClient = vc
+	t.Cleanup(func() { _ = im.Close() })
+
+	payload := []byte("standby-index-payload")
+	sidecar := []byte(fmt.Sprintf("stratum-index-1\n2\n0\n%d\ngraph_free 0\n",
+		crc32.Checksum(payload, sidecarCastagnoliTable)))
+	if err := im.InstallIndex(context.Background(), "kb-rm", 4, payload, sidecar); err != nil {
+		t.Fatalf("InstallIndex: %v", err)
+	}
+
+	// Simulate an already-resident key: RemoveDiskArtifact must not delete files beneath L0.
+	im.mu.Lock()
+	im.loaded[indexKey{"kb-rm", 4}] = &loadedIndex{lastAccess: time.Now()}
+	im.mu.Unlock()
+	removed, err := im.RemoveDiskArtifact(context.Background(), "kb-rm", 4)
+	if err != nil {
+		t.Fatalf("RemoveDiskArtifact (resident): %v", err)
+	}
+	if removed {
+		t.Fatal("RemoveDiskArtifact must skip resident index")
+	}
+	if _, err := os.Stat(im.indexPath("kb-rm", 4)); err != nil {
+		t.Fatalf("resident .index missing: %v", err)
+	}
+
+	// Evict from L0: RemoveDiskArtifact now cleanly deletes disk sidecars without touching tombstones.
+	im.Evict(context.Background(), "kb-rm", 4)
+	removed, err = im.RemoveDiskArtifact(context.Background(), "kb-rm", 4)
+	if err != nil {
+		t.Fatalf("RemoveDiskArtifact (cold): %v", err)
+	}
+	if !removed {
+		t.Fatal("RemoveDiskArtifact should remove cold non-resident disk artifact")
+	}
+	for _, suffix := range []string{"", ".ids", ".mem", ".used"} {
+		if _, err := os.Stat(im.indexPath("kb-rm", 4) + suffix); !os.IsNotExist(err) {
+			t.Fatalf("file %s still exists after RemoveDiskArtifact: %v", suffix, err)
+		}
 	}
 }

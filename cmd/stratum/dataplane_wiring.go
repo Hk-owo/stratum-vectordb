@@ -107,6 +107,7 @@ func (d dataPlaneDeps) config() plane.LocalDataPlaneConfig {
 		CursorWAL:     walImpl,
 		Executor:      executor,
 		Control:       controlPlane,
+		ActiveMeta:    rn,
 		Pusher:        replicaPusher{pusher: syncPusher},
 		CursorQuerier: stratumsync.NewLocalVersionQuerier(peerCfg),
 		// §10.6: a permanently failed version's data is reclaimed locally and
@@ -142,7 +143,9 @@ func (d dataPlaneDeps) config() plane.LocalDataPlaneConfig {
 		// docs/已实施/index-owner-sharding-plan.md §7: where an artifact FETCHED from a
 		// peer lands. The same call the push direction ends in, so a fetched
 		// artifact and a shipped one are indistinguishable once installed.
-		IndexInstaller:  indexMgr,
+		IndexInstaller:               indexMgr,
+		ActiveStandbyFailoverGrace:   cfg.IndexStandbyFailoverGrace,
+		ActiveStandbyRecoveryGCGrace: cfg.IndexStandbyRecoveryGCGrace,
 		ResolveReplicas: topology.resolveReplicaAddrs,
 		// The same topology resolveReplicaAddrs walks, counted this time: how many
 		// replicas should hold a written version. fanOut reads it to recognise the

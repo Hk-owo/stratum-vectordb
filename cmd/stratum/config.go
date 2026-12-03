@@ -175,6 +175,25 @@ type appConfig struct {
 	// loaded indexes (index_manager.memory_threshold_mb); <= 0 disables.
 	IndexMemoryThresholdMB int64
 
+	// IndexVersionViewMemoryMB bounds estimated L0 in-memory footprint of
+	// versionview (index_manager.version_view_memory_mb); 0 defaults to 256 MiB,
+	// negative disables the byte cap.
+	IndexVersionViewMemoryMB int64
+
+	// IndexDefaultQuantizer overrides QUANTIZER_OFF on CreateKnowledgeBase when
+	// set (e.g. "SQ8"). Empty / "OFF" keeps proto zero-value behavior.
+	IndexDefaultQuantizer string
+
+	// IndexStandbyFailoverGrace and IndexStandbyRecoveryGCGrace govern rank-2
+	// hot-standby backfill and recovery auto-GC (0 uses plane defaults 60s/120s;
+	// negative disables).
+	IndexStandbyFailoverGrace   time.Duration
+	IndexStandbyRecoveryGCGrace time.Duration
+
+	// PebbleCacheMB sets the shared PebbleDB block cache size in MiB across
+	// local stores (0 defaults to 128 MiB, negative uses Pebble defaults).
+	PebbleCacheMB int64
+
 	// IndexCandidateN is the coarse-pass candidate budget sent to the vector
 	// store on every search (index_manager.candidate_n, §2.2); <= 0 leaves the
 	// field unset so the vector store applies clamp(top_k × 8, 16, 4096).
@@ -543,7 +562,8 @@ type fileConfig struct {
 	} `yaml:"control_plane"`
 
 	Storage struct {
-		DataDir string `yaml:"data_dir"`
+		DataDir       string `yaml:"data_dir"`
+		PebbleCacheMB int    `yaml:"pebble_cache_mb"`
 
 		// Nodes is the storage group: the members that hold data and build
 		// indexes. Omitted (the pre-split shape) means "every Raft member also
@@ -612,8 +632,12 @@ type fileConfig struct {
 	} `yaml:"reconcile"`
 
 	IndexManager struct {
-		LRUCapacity       int `yaml:"lru_capacity"`
-		MemoryThresholdMB int `yaml:"memory_threshold_mb"`
+		LRUCapacity                 int    `yaml:"lru_capacity"`
+		MemoryThresholdMB           int    `yaml:"memory_threshold_mb"`
+		VersionViewMemoryMB         int    `yaml:"version_view_memory_mb"`
+		DefaultQuantizer            string `yaml:"default_quantizer"`
+		StandbyFailoverGraceMS      int    `yaml:"standby_failover_grace_ms"`
+		StandbyRecoveryGCGraceMS    int    `yaml:"standby_recovery_gc_grace_ms"`
 		// CandidateN is the coarse-pass budget for quantized search (§2.2).
 		// 0 leaves it to the vector store's own clamp(top_k × 8, 16, 4096).
 		CandidateN          int `yaml:"candidate_n"`
@@ -890,6 +914,9 @@ func loadConfig(path string) (appConfig, error) {
 	if fc.Storage.DataDir != "" {
 		cfg.DataDir = fc.Storage.DataDir
 	}
+	if fc.Storage.PebbleCacheMB != 0 {
+		cfg.PebbleCacheMB = int64(fc.Storage.PebbleCacheMB)
+	}
 	if len(fc.Storage.Nodes) > 0 {
 		nodes := make([]NodeRef, 0, len(fc.Storage.Nodes))
 		for _, n := range fc.Storage.Nodes {
@@ -911,6 +938,22 @@ func loadConfig(path string) (appConfig, error) {
 	}
 	if fc.IndexManager.MemoryThresholdMB != 0 {
 		cfg.IndexMemoryThresholdMB = int64(fc.IndexManager.MemoryThresholdMB)
+	}
+	if fc.IndexManager.VersionViewMemoryMB != 0 {
+		cfg.IndexVersionViewMemoryMB = int64(fc.IndexManager.VersionViewMemoryMB)
+	}
+	if fc.IndexManager.DefaultQuantizer != "" {
+		cfg.IndexDefaultQuantizer = fc.IndexManager.DefaultQuantizer
+	}
+	if fc.IndexManager.StandbyFailoverGraceMS < 0 {
+		cfg.IndexStandbyFailoverGrace = -1
+	} else if fc.IndexManager.StandbyFailoverGraceMS > 0 {
+		cfg.IndexStandbyFailoverGrace = time.Duration(fc.IndexManager.StandbyFailoverGraceMS) * time.Millisecond
+	}
+	if fc.IndexManager.StandbyRecoveryGCGraceMS < 0 {
+		cfg.IndexStandbyRecoveryGCGrace = -1
+	} else if fc.IndexManager.StandbyRecoveryGCGraceMS > 0 {
+		cfg.IndexStandbyRecoveryGCGrace = time.Duration(fc.IndexManager.StandbyRecoveryGCGraceMS) * time.Millisecond
 	}
 	if fc.IndexManager.CandidateN != 0 {
 		cfg.IndexCandidateN = fc.IndexManager.CandidateN

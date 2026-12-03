@@ -193,7 +193,9 @@ message SaveIndexRequest { string kb_id = 1; int64 version_id = 2; string path =
 message SaveIndexResponse {}
 
 message LoadIndexRequest { string kb_id = 1; int64 version_id = 2; string path = 3; }
-message LoadIndexResponse {}
+message LoadIndexResponse {
+  int64 mem_bytes = 1;
+}
 
 // LoadIndexForAppendRequest names the base artifact to continue building
 // from. See VectorIndexService.LoadForAppend.

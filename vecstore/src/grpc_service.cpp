@@ -580,7 +580,7 @@ grpc::Status VectorIndexServiceImpl::Save(grpc::ServerContext* context,
 
 grpc::Status VectorIndexServiceImpl::Load(grpc::ServerContext* context,
                                            const ::vecstore::LoadIndexRequest* request,
-                                           ::vecstore::LoadIndexResponse* /*response*/) {
+                                           ::vecstore::LoadIndexResponse* response) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("Load");
   }
@@ -592,7 +592,11 @@ grpc::Status VectorIndexServiceImpl::Load(grpc::ServerContext* context,
     }
     IndexKey key{request->kb_id(), request->version_id()};
     std::shared_ptr<VectorIndex> index = GetOrCreate(key);
-    return ToGrpcStatus(index->Load(request->path()));
+    const absl::Status status = index->Load(request->path());
+    if (status.ok() && response != nullptr) {
+      response->set_mem_bytes(index->EstimatedMemoryBytes());
+    }
+    return ToGrpcStatus(status);
   });
 }
 

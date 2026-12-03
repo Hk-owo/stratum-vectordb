@@ -135,8 +135,8 @@ func TestQueryService_UnverifiedAndEarlyEmptyNeverCached(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lookup after data arrived: %v", err)
 	}
-	if src != versionview.HitL2 || len(v.DocIDs) != 3 {
-		t.Fatalf("got (%s, %v), want l2 with 3 docs", src, v.DocIDs)
+	if src != versionview.HitL2 || v.DocCount() != 3 {
+		t.Fatalf("got (%s, %v), want l2 with 3 docs", src, v.DocIDsSlice())
 	}
 	before := staged.calls
 	if _, src, err := store.Lookup(ctx, "kb-1", 7, digest); err != nil || src != versionview.HitL0 || staged.calls != before {

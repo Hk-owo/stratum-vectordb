@@ -170,6 +170,13 @@ type IndexStore interface {
 	EnforceDiskRetention(ctx context.Context, kbID string, protectedIDs []int64) error
 }
 
+// ActiveVersionMetaReader supplies the knowledge-base active pointer and
+// version index status needed by background active-artifact pre-staging.
+type ActiveVersionMetaReader interface {
+	GetKB(ctx context.Context, kbID string) (types.KnowledgeBaseMeta, error)
+	GetVersion(ctx context.Context, kbID string, versionID int64) (types.VersionMeta, error)
+}
+
 // LocalDataPlane is the in-process DataPlane (docs/已实施/control-data-separation-design.md
 // §4.1, stage ① of §7). It owns everything the control layer must not know:
 // whether this node needs a version's data at all, which peer to fetch it
@@ -191,6 +198,7 @@ type LocalDataPlane struct {
 	cursorWAL       CursorStore
 	executor        VersionWriteExecutor
 	control         ControlPlane
+	activeMeta      ActiveVersionMetaReader
 	pusher          VersionPusher
 	resolveReplicas ReplicaResolver
 	// replicaCount is how many replicas should hold a written version, this node
@@ -337,6 +345,14 @@ type LocalDataPlane struct {
 	// disk rewrites of the same file.
 	indexFetchMu       sync.Mutex
 	indexFetchInflight map[fetchInflightKey]*indexFetchCall
+
+	// rank-2 standby hot-backup backfill & recovery auto-GC state.
+	standbyFailoverGrace   time.Duration
+	standbyRecoveryGCGrace time.Duration
+	now                    func() time.Time
+	standbyMu              sync.Mutex
+	peerUnhealthySince     map[string]time.Time
+	top2HealthySince       map[string]time.Time
 }
 
 // fetchInflightKey identifies one artifact fetch.
@@ -396,6 +412,9 @@ type LocalDataPlaneConfig struct {
 	// document-set digest). Optional: without it the digest is simply not
 	// reported, exactly as a missed propose was before.
 	Control ControlPlane
+	// ActiveMeta provides read-only KB/version lookups for background
+	// rank-1 active-artifact pre-staging. Optional.
+	ActiveMeta ActiveVersionMetaReader
 	// Pusher replicates a written version to a peer replica.
 	Pusher VersionPusher
 	// ChangesFetcher fetches the changes a peer recorded over a version range, so
@@ -495,6 +514,18 @@ type LocalDataPlaneConfig struct {
 	// way to obtain the artifact, and FetchIndexFromPeers reports "not wired".
 	IndexInstaller IndexInstaller
 
+	// ActiveStandbyFailoverGrace controls how long a Top-2 active owner must be
+	// unreachable before a rank-2+ replica backfills the active .index onto local
+	// disk (0 = DefaultActiveStandbyFailoverGrace, negative = disabled).
+	ActiveStandbyFailoverGrace time.Duration
+	// ActiveStandbyRecoveryGCGrace controls how long both static Top-2 owners
+	// must be healthy and caught up (>= activeID) before a non-resident rank-2+
+	// replica garbage-collects its temporary disk copy (0 = DefaultActiveStandbyRecoveryGCGrace,
+	// negative = disabled).
+	ActiveStandbyRecoveryGCGrace time.Duration
+	// Now overrides time.Now for deterministic standby grace testing. Optional.
+	Now func() time.Time
+
 	// MaxInFlightWrites caps concurrent in-flight writes per knowledge base
 	// (§7.7). Zero means DefaultMaxInFlightWrites. The cap is process-wide:
 	// per-KB values used to arrive through the (now removed) durability-policy
@@ -578,64 +609,82 @@ func NewLocalDataPlane(cfg LocalDataPlaneConfig) *LocalDataPlane {
 	if state == nil {
 		state = nodestate.New(nodestate.Options{Logger: logger.Named("nodestate")})
 	}
+	failoverGrace := cfg.ActiveStandbyFailoverGrace
+	if failoverGrace == 0 {
+		failoverGrace = DefaultActiveStandbyFailoverGrace
+	}
+	recoveryGCGrace := cfg.ActiveStandbyRecoveryGCGrace
+	if recoveryGCGrace == 0 {
+		recoveryGCGrace = DefaultActiveStandbyRecoveryGCGrace
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	return &LocalDataPlane{
-		indexMgr:              cfg.IndexManager,
-		puller:                cfg.Puller,
-		changesFetcher:        cfg.ChangesFetcher,
-		localVersions:         cfg.LocalVersions,
-		liveness:              cfg.Liveness,
-		tombstones:            cfg.VersionTombstones,
-		kbDropper:             cfg.KBDropper,
-		deletions:             cfg.Deletions,
-		deletionLogPage:       cfg.DeletionLogPage,
-		chainReconcileEnabled: !cfg.DisableChainReconcile,
-		chainReconcileMaxAge:  cfg.ChainReconcileMaxAge,
-		chainReconcileMinAge:  durationOr(cfg.ChainReconcileMinAge, defaultChainReconcileMinAge),
-		deletionPagesPerSweep: intOr(cfg.DeletionPagesPerSweep, maxDeletionPagesPerSweep),
-		verify:                cfg.Verify,
-		resolve:               cfg.Resolve,
-		wal:                   cfg.WAL,
-		cursorWAL:             cfg.CursorWAL,
-		executor:              cfg.Executor,
-		control:               cfg.Control,
-		pusher:                cfg.Pusher,
-		resolveReplicas:       cfg.ResolveReplicas,
-		placements:            cfg.Placement,
-		executionGate:         cfg.ExecutionGate,
-		directory:             cfg.Directory,
-		nodeID:                cfg.NodeID,
-		replicaCount:          cfg.ReplicaCount,
-		cursorQuerier:         cfg.CursorQuerier,
-		dropper:               cfg.DataDropper,
-		cleaner:               cfg.CleanupBroadcaster,
-		presence:              cfg.Presence,
-		digest:                cfg.Digest,
-		dataStatus:            cfg.DataStatus,
-		confirmer:             cfg.Confirmer,
-		indexFetcher:          cfg.IndexFetcher,
-		indexInstaller:        cfg.IndexInstaller,
-		selfDataSyncAddr:      cfg.SelfDataSyncAddr,
-		pullIdleTimeout:       cfg.PullIdleTimeout,
-		pullMaxDuration:       cfg.PullMaxDuration,
-		cursorWriteTimeout:    durationOr(cfg.CursorWriteTimeout, cursorWriteTimeout),
-		cursorRetryDelay:      durationOr(cfg.CursorRetryDelay, cursorRetryDelay),
-		confirmAttemptTimeout: durationOr(cfg.ConfirmAttemptTimeout, confirmAttemptTimeout),
-		confirmRetryBackoff:   durationOr(cfg.ConfirmRetryBackoff, confirmRetryBackoff),
-		confirmBudget:         durationOr(cfg.ConfirmBudget, confirmBroadcastBudget),
-		replicaPushTimeout:    durationOr(cfg.ReplicaPushTimeout, replicaPushTimeout),
-		pushTimeoutPerDoc:     durationOr(cfg.PushTimeoutPerDoc, pushTimeoutPerDoc),
-		peerCursorTimeout:     durationOr(cfg.PeerCursorTimeout, peerCursorTimeout),
-		takeoverTimeout:       durationOr(cfg.TakeoverTimeout, takeoverTimeout),
-		takeoverCheckTimeout:  durationOr(cfg.TakeoverCheckTimeout, takeoverCheckTimeout),
-		takeoverMaxAttempts:   intOr(cfg.TakeoverMaxAttempts, maxTakeoverAttempts),
-		takeoverMaxRetryDelay: durationOr(cfg.TakeoverMaxRetryDelay, maxTakeoverRetryDelay),
-		terminalReclaimEvery:  durationOr(cfg.TerminalReclaimInterval, terminalReclaimInterval),
-		terminalReclaimTries:  intOr(cfg.TerminalReclaimAttempts, terminalReclaimAttempts),
-		limiter:               newWriteLimiter(cfg.MaxInFlightWrites),
-		state:                 state,
-		logger:                logger,
-		pendingTakeovers:      make(map[string]*takeoverWatch),
-		cursorPending:         make(map[string]int64),
+		indexMgr:               cfg.IndexManager,
+		puller:                 cfg.Puller,
+		changesFetcher:         cfg.ChangesFetcher,
+		localVersions:          cfg.LocalVersions,
+		liveness:               cfg.Liveness,
+		tombstones:             cfg.VersionTombstones,
+		kbDropper:              cfg.KBDropper,
+		deletions:              cfg.Deletions,
+		deletionLogPage:        cfg.DeletionLogPage,
+		chainReconcileEnabled:  !cfg.DisableChainReconcile,
+		chainReconcileMaxAge:   cfg.ChainReconcileMaxAge,
+		chainReconcileMinAge:   durationOr(cfg.ChainReconcileMinAge, defaultChainReconcileMinAge),
+		deletionPagesPerSweep:  intOr(cfg.DeletionPagesPerSweep, maxDeletionPagesPerSweep),
+		verify:                 cfg.Verify,
+		resolve:                cfg.Resolve,
+		wal:                    cfg.WAL,
+		cursorWAL:              cfg.CursorWAL,
+		executor:               cfg.Executor,
+		control:                cfg.Control,
+		activeMeta:             cfg.ActiveMeta,
+		pusher:                 cfg.Pusher,
+		resolveReplicas:        cfg.ResolveReplicas,
+		placements:             cfg.Placement,
+		executionGate:          cfg.ExecutionGate,
+		directory:              cfg.Directory,
+		nodeID:                 cfg.NodeID,
+		replicaCount:           cfg.ReplicaCount,
+		cursorQuerier:          cfg.CursorQuerier,
+		dropper:                cfg.DataDropper,
+		cleaner:                cfg.CleanupBroadcaster,
+		presence:               cfg.Presence,
+		digest:                 cfg.Digest,
+		dataStatus:             cfg.DataStatus,
+		confirmer:              cfg.Confirmer,
+		indexFetcher:           cfg.IndexFetcher,
+		indexInstaller:         cfg.IndexInstaller,
+		selfDataSyncAddr:       cfg.SelfDataSyncAddr,
+		pullIdleTimeout:        cfg.PullIdleTimeout,
+		pullMaxDuration:        cfg.PullMaxDuration,
+		cursorWriteTimeout:     durationOr(cfg.CursorWriteTimeout, cursorWriteTimeout),
+		cursorRetryDelay:       durationOr(cfg.CursorRetryDelay, cursorRetryDelay),
+		confirmAttemptTimeout:  durationOr(cfg.ConfirmAttemptTimeout, confirmAttemptTimeout),
+		confirmRetryBackoff:    durationOr(cfg.ConfirmRetryBackoff, confirmRetryBackoff),
+		confirmBudget:          durationOr(cfg.ConfirmBudget, confirmBroadcastBudget),
+		replicaPushTimeout:     durationOr(cfg.ReplicaPushTimeout, replicaPushTimeout),
+		pushTimeoutPerDoc:      durationOr(cfg.PushTimeoutPerDoc, pushTimeoutPerDoc),
+		peerCursorTimeout:      durationOr(cfg.PeerCursorTimeout, peerCursorTimeout),
+		takeoverTimeout:        durationOr(cfg.TakeoverTimeout, takeoverTimeout),
+		takeoverCheckTimeout:   durationOr(cfg.TakeoverCheckTimeout, takeoverCheckTimeout),
+		takeoverMaxAttempts:    intOr(cfg.TakeoverMaxAttempts, maxTakeoverAttempts),
+		takeoverMaxRetryDelay:  durationOr(cfg.TakeoverMaxRetryDelay, maxTakeoverRetryDelay),
+		terminalReclaimEvery:   durationOr(cfg.TerminalReclaimInterval, terminalReclaimInterval),
+		terminalReclaimTries:   intOr(cfg.TerminalReclaimAttempts, terminalReclaimAttempts),
+		limiter:                newWriteLimiter(cfg.MaxInFlightWrites),
+		state:                  state,
+		logger:                 logger,
+		pendingTakeovers:       make(map[string]*takeoverWatch),
+		cursorPending:          make(map[string]int64),
+		standbyFailoverGrace:   failoverGrace,
+		standbyRecoveryGCGrace: recoveryGCGrace,
+		now:                    nowFn,
+		peerUnhealthySince:     make(map[string]time.Time),
+		top2HealthySince:       make(map[string]time.Time),
 	}
 }
 
@@ -670,6 +719,14 @@ const DefaultPullIdleTimeout = 30 * time.Second
 // DefaultPullMaxDuration is the pull loop's absolute ceiling, so a loop that makes
 // a little progress forever still ends (LocalDataPlaneConfig.PullMaxDuration).
 const DefaultPullMaxDuration = 10 * time.Minute
+
+// DefaultActiveStandbyFailoverGrace and DefaultActiveStandbyRecoveryGCGrace govern
+// rank-2+ hot-standby backfill during prolonged Top-2 outage and automatic disk GC
+// once both static Top-2 owners recover and catch up to the active version.
+const (
+	DefaultActiveStandbyFailoverGrace   = 60 * time.Second
+	DefaultActiveStandbyRecoveryGCGrace = 120 * time.Second
+)
 
 // effectivePullIdleTimeout is the no-progress bound with its default applied.
 //

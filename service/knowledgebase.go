@@ -73,6 +73,8 @@ type KnowledgeBaseServiceImpl struct {
 	// (docs/已实施/await-version-plan.md §12 item 1). Optional: without it await polls
 	// the state machine, which is correct but pays up to one interval of latency.
 	versionWatcher VersionWatcher
+
+	defaultQuantizer string
 }
 
 // StorageDegradationSource answers whether the storage layer can still meet a
@@ -212,6 +214,17 @@ func WithKBLogger(l *zap.Logger) KnowledgeBaseOption {
 	}
 }
 
+// WithDefaultQuantizer overrides QUANTIZER_OFF on CreateKnowledgeBase when q is
+// a supported quantized mode (e.g. "SQ8", "SQ_FP16", "SQ_BF16").
+func WithDefaultQuantizer(q string) KnowledgeBaseOption {
+	return func(s *KnowledgeBaseServiceImpl) {
+		switch q {
+		case "OFF", "SQ8", "SQ_FP16", "SQ_BF16":
+			s.defaultQuantizer = q
+		}
+	}
+}
+
 // CreateKnowledgeBase implements KnowledgeBaseServiceServer.
 func (s *KnowledgeBaseServiceImpl) CreateKnowledgeBase(ctx context.Context, req *pb.CreateKnowledgeBaseRequest) (*pb.CreateKnowledgeBaseResponse, error) {
 	// The id is minted here, never derived from req.Name — see generateKBID.
@@ -231,6 +244,9 @@ func (s *KnowledgeBaseServiceImpl) CreateKnowledgeBase(ctx context.Context, req 
 		similarity = "COSINE"
 	}
 	quantizer := quantizerFromProto(req.Quantizer)
+	if req.Quantizer == pb.QuantizerType_QUANTIZER_OFF && s.defaultQuantizer != "" && s.defaultQuantizer != "OFF" {
+		quantizer = s.defaultQuantizer
+	}
 	pqM := int(req.PqM)
 	if quantizer == "PQ" && pqM <= 0 {
 		pqM = 96 // default

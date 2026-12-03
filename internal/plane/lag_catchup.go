@@ -53,6 +53,9 @@ type LagCatchup struct {
 	// Deliberately NOT in the state machine, unlike the catch-up set: this is a
 	// mirror of what ANOTHER node said, not a fact about this one.
 	tails map[string]int64
+
+	// syncingActive tracks in-flight background active-artifact pre-staging per KB.
+	syncingActive map[string]bool
 }
 
 // storeTails keeps the latest mirror. A copy, not the caller's map: the caller is
@@ -140,6 +143,10 @@ type LagCatchupConfig struct {
 	// HoldersRefreshInterval is how often a running catch-up re-asks its peers
 	// who can serve it (<= 0 takes holdersRefreshInterval).
 	HoldersRefreshInterval time.Duration
+
+	// SyncActive optionally pre-stages the active version's built index artifact
+	// onto disk on rank-1 backup replicas once data catch-up is complete.
+	SyncActive func(ctx context.Context, kbID string) error
 
 	// Logger is optional.
 	Logger *zap.Logger
@@ -243,6 +250,13 @@ func (l *LagCatchup) SetChainTails(tails map[string]int64) {
 			continue
 		}
 		if cursor[kbID]+l.lagThreshold() > tail {
+			if l.cfg.SyncActive != nil && !l.syncingActive[kbID] && len(l.syncingActive) < maxKBs {
+				if l.syncingActive == nil {
+					l.syncingActive = make(map[string]bool)
+				}
+				l.syncingActive[kbID] = true
+				go l.runSyncActive(kbID)
+			}
 			continue // not behind enough to act on
 		}
 		// Declared while l.mu is held, so one heartbeat's decision to run a
@@ -293,6 +307,12 @@ func (l *LagCatchup) catchUp(kbID string, target int64) {
 	}
 	l.cfg.Logger.Info("plane: caught up with the chain tail",
 		zap.String("kb_id", kbID), zap.Int64("version_id", target))
+	if l.cfg.SyncActive != nil {
+		if err := l.cfg.SyncActive(ctx, kbID); err != nil {
+			l.cfg.Logger.Debug("plane: active artifact sync after catch-up skipped/failed",
+				zap.String("kb_id", kbID), zap.Error(err))
+		}
+	}
 }
 
 // refreshHolders keeps the holders fresh while a catch-up runs. A catch-up can outlast
@@ -307,6 +327,20 @@ func (l *LagCatchup) refreshHolders(ctx context.Context, kbID string) {
 		case <-ticker.C:
 			l.cfg.FindHolders(ctx, kbID)
 		}
+	}
+}
+
+func (l *LagCatchup) runSyncActive(kbID string) {
+	defer func() {
+		l.mu.Lock()
+		delete(l.syncingActive, kbID)
+		l.mu.Unlock()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), l.cfg.Timeout)
+	defer cancel()
+	if err := l.cfg.SyncActive(ctx, kbID); err != nil {
+		l.cfg.Logger.Debug("plane: active artifact sync skipped/failed",
+			zap.String("kb_id", kbID), zap.Error(err))
 	}
 }
 

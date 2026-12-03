@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	stratumerrors "stratum/internal/errors"
 )
@@ -148,6 +150,8 @@ func forwardTiers[T any](r *Router, ctx context.Context, trace readTrace, tiers 
 				return fn(idx, attemptCtx)
 			}
 			resp, err := call()
+			attemptTimedOut := err != nil && ctx.Err() == nil &&
+				(attemptCtx.Err() == context.DeadlineExceeded || status.Code(err) == codes.DeadlineExceeded)
 			tAttempt += time.Since(attemptStart)
 			cancel()
 			attempts++
@@ -158,9 +162,10 @@ func forwardTiers[T any](r *Router, ctx context.Context, trace readTrace, tiers 
 			if err == nil {
 				return resp, nil
 			}
-			// Reads keep version_pending retryable: another replica may already be
-			// serving the version this one is still writing (see isRetryableErr).
-			if !isRetryableErr(err, false) {
+			// Reads keep version_pending retryable, and a single attempt whose
+			// sliced budget timed out while the caller's ctx still has time left
+			// moves to the next replica (e.g., dead rank-0 failing over to rank-1).
+			if !attemptTimedOut && !isRetryableErr(err, false) {
 				return zero, err
 			}
 		}

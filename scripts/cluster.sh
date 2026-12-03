@@ -478,6 +478,8 @@ index_manager:
   # 门槛仍要显式设：前者默认 10 分钟太慢，后者抬高才让 §8.6(d) 看到候选。
   gc_sweep_interval_ms: 5000
   append_max_dead_ratio: 0.95
+  standby_failover_grace_ms: ${STANDBY_FAILOVER_GRACE_MS:-60000}
+  standby_recovery_gc_grace_ms: ${STANDBY_RECOVERY_GC_GRACE_MS:-120000}
   # §8.6a 冷版本免图分层：连续这么久没被查询的版本，索引就建成「免图」形态
   # （量化码 + 暴力扫描，省掉图边的构建耗时与常驻内存）。0 = 关闭（默认，
   # 历史行为：每个版本都建完整 HNSW 图）。

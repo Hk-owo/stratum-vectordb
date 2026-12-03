@@ -44,6 +44,8 @@ raft:
 
 storage:
   data_dir: "/var/lib/stratum/node1"
+  # 4 个本地 PebbleDB 实例共享块缓存上限（MiB）。0 = 默认 128 MiB；负数 = Pebble 默认。
+  pebble_cache_mb: 128
 
 vecstore:
   # 节点只连 vecstore 的 gRPC 端口;vecstore 进程自己的 --rocksdb_path / --health_addr
@@ -139,11 +141,16 @@ reconcile:
 
 index_manager:
   lru_capacity: 16
-  # 内存字节阈值。记账口径见 docs/参考/历史/Stratum_设计文档v12.md 3.3：OFF(全精度)KB
-  # 按 4×d×n 向量载荷记账；SQ/PQ 量化 KB 按 vecstore 报告的「图边+量化码」
-  # 粗筛器口径记账（单条目显著变小）。启用量化后同样预算可驻留更多版本，
-  # 阈值可按部署内存压力自行调整（调低 = 更早换出冷版本粗筛器）。
-  memory_threshold_mb: 4096
+  # 内存字节阈值（建议按宿主机可用 RAM 的 40%–50% 核算）。Wave 1 后含 C++ 侧表账本。
+  memory_threshold_mb: 2048
+  # versionview L0 读视图缓存字节上限（MiB）。0 = 默认 256 MiB；负数 = 仅按条目驱逐。
+  version_view_memory_mb: 256
+  # CreateKnowledgeBase 未指定非 OFF 量化（proto3 零值）时的默认量化方式。
+  default_quantizer: "SQ8"
+  # Top-2 失联超过该宽限期后 rank-2 自动补拉热备盘（ms，0 = 默认 60s，负数 = 关闭）。
+  standby_failover_grace_ms: 60000
+  # Top-2 均恢复并追平后 rank-2 自动清理临时热备盘（ms，0 = 默认 120s，负数 = 关闭）。
+  standby_recovery_gc_grace_ms: 120000
   # 量化粗筛的候选数（docs/参考/历史/Stratum_设计文档v12.md §2.2）。它是「量化召回 / 延迟」
   # 之间唯一的旋钮：候选集就是拿去与全精度向量 rerank 的那批，放大它覆盖更多
   # 真实近邻、代价是更多磁盘读。0 = 不发送该字段，由 vecstore 用自带默认
@@ -163,7 +170,7 @@ index_manager:
   # 评估器与 cold_sweep_interval_ms 都已删除（它建没人要的东西，且忽略 owner
   # 集——在 owner 之外的节点上构建产物，永远不会有查询到达）。形态变化后的产物
   # 与新建索引同路：需要它的副本按需 FetchIndexData 拉取。
-  cold_threshold_ms: 0
+  cold_threshold_ms: 86400000
   # §8.6(c) 的增量复用门槛与 §8.6(d) 的回收报告门槛。**2026-10 起两者分开**：
   # 复用门槛 append_max_dead_ratio 默认 0.2，回收报告门槛 gc_ratio_threshold
   # 默认 0.3。相等时（都曾是 0.2）§8.6(c) 恰好会在 §8.6(d) 开始关心的那一刻

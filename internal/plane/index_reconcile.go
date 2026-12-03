@@ -18,33 +18,42 @@ import (
 	"go.uber.org/zap"
 
 	stratumerrors "stratum/internal/errors"
+	"stratum/internal/owner"
+	"stratum/internal/storage"
 	stratinternalsync "stratum/internal/sync"
 	"stratum/internal/types"
 )
 
+// EnsureData brings (kbID, versionID)'s replicated data onto this node without
+// triggering an index build or fetching an index artifact. Background catch-up
+// uses this so lagging replicas converge data only and do not break memory k=1.
+func (d *LocalDataPlane) EnsureData(ctx context.Context, kbID string, versionID int64) error {
+	return d.ensureData(ctx, kbID, versionID, "EnsureData")
+}
+
 // EnsureIndex brings (kbID, versionID) to the state THIS NODE is meant to hold
-// it in: always the data, and the index only if this node owns the version.
-//
-// The data half is the "replication lives inside the storage layer" move of
-// docs/已实施/control-data-separation-design.md §7. The index half is §8.4's owner sharding:
-// one node builds and everyone else takes the artifact from it, so a node that
-// is not the owner ends up here with data and no index, and that is the intended
-// end state rather than a half-done job.
+// it in: always the data, and the index if this node was asked for it.
 //
 // Callers are therefore of two kinds, and the difference matters:
 //
-//   - Background catch-up (the apply hook's active version, lag catch-up):
-//     "make this node able to serve the version if it ever has to". Non-owners
-//     stop at the data, because building here is exactly the duplicate work
-//     sharding exists to remove, and because the head's artifact is on its way.
-//   - A caller that needs to ANSWER FROM THIS NODE NOW: it must ask for the
-//     artifact and, failing that, build it. That fallback lives with the query
-//     path (service/query.go), not here — a query that cannot get an artifact
-//     still has to answer, while a catch-up that cannot get one can simply wait
-//     for the next query to ask again.
+//   - Background catch-up (lag catch-up): calls EnsureData so non-owners stop
+//     at the data and never trigger duplicate HNSW builds.
+//   - A caller that needs to ANSWER FROM THIS NODE NOW (service/query.go):
+//     calls EnsureIndex to pull data if needed, then fetch/build the index.
 //
 // Idempotent, so re-running it after a crash is safe.
 func (d *LocalDataPlane) EnsureIndex(ctx context.Context, kbID string, versionID int64) error {
+	if err := d.ensureData(ctx, kbID, versionID, "EnsureIndex"); err != nil {
+		return err
+	}
+	boundCtx, err := d.bindPlacement(ctx, kbID)
+	if err != nil {
+		return err
+	}
+	return d.ensureOwnIndex(boundCtx, kbID, versionID)
+}
+
+func (d *LocalDataPlane) ensureData(ctx context.Context, kbID string, versionID int64, op string) error {
 	var bindErr error
 	ctx, bindErr = d.bindPlacement(ctx, kbID)
 	if bindErr != nil {
@@ -55,104 +64,28 @@ func (d *LocalDataPlane) EnsureIndex(ctx context.Context, kbID string, versionID
 		// (a control node, or a plane assembled without one). Failing loudly beats
 		// dereferencing a nil puller, and it is also the truth the caller needs — this
 		// node cannot bring the version here.
-		return fmt.Errorf("plane: EnsureIndex(%s, %d): this node has no puller", kbID, versionID)
+		return fmt.Errorf("plane: %s(%s, %d): this node has no puller", op, kbID, versionID)
 	}
-	// Holding the version's data already is the authoritative "nothing to
-	// FETCH" fact, and after §8.5 it is the *only* one: the old code read
-	// resolve()'s ok=false as "I am the writer", which held only while the
-	// writer was also the leader. The contiguous cursor says it directly — it
-	// advances exactly when a version's data has landed (write path, pull, or
-	// backfill) and never moves backwards.
-	//
-	// It is not, however, "nothing to DO". The cursor is the DATA cursor, and a
-	// node can hold every byte of a version and still have no index for it — which
-	// for a node that has been ASKED for the version is a job outstanding, not a
-	// finished one. Reading it as "done" is what left versions built by nobody:
-	// measured on the 3+3 cluster, storage2 held v4 and v7 with no index and built
-	// neither, while all three replicas reported the data present. So the index
-	// half is checked separately, below.
-	// Known deleted here: there is nothing to fetch and nothing to serve. Asked
-	// again (the catch-up loop, a query's background pull), it stays a no-op — and
-	// crucially it does not fall through to the pull below, which would write the
-	// version's records back and move the cursor onto a version this node does not
-	// hold (its metadata is gone).
-	if d.skipIfDeleted(ctx, kbID, versionID, "EnsureIndex") {
+	if d.skipIfDeleted(ctx, kbID, versionID, op) {
 		return nil
 	}
 	if d.localVersionOf(kbID) >= versionID {
-		return d.ensureOwnIndex(ctx, kbID, versionID)
+		return nil
 	}
-	// The data is what has to be fetched here, and ONLY the data: the index comes
-	// after, in ensureOwnIndex, because an index on this node is worth nothing
-	// without the records it indexes. See that function for the ordering bug that
-	// taught this — asking for the artifact first let a node return "done" holding
-	// a peer's index and none of the version's data.
 	addr, ok, err := d.resolveSource(ctx, kbID, versionID)
 	if err != nil {
-		return fmt.Errorf("plane: EnsureIndex(%s, %d): resolve data source: %w", kbID, versionID, err)
+		return fmt.Errorf("plane: %s(%s, %d): resolve data source: %w", op, kbID, versionID, err)
 	}
 	if !ok {
-		// No source is known yet: nobody has announced this version, and there is
-		// no leader to fall back on. NOTHING WAS DONE here — so this must not read
-		// as success.
-		//
-		// Returning nil is exactly the trap data_source_registry.go:107 already
-		// names ("an ok=false here makes EnsureIndex give up silently, which is
-		// worse than an address that fails"), and it misleads every caller that
-		// acts on the result:
-		//   - plane/lag_catchup.go logs "caught up with the chain tail" for a node
-		//     that caught up nothing. Measured on the 3+3 cluster: a storage replica
-		//     that was away for 55 versions came back with its pre-restart cursor
-		//     (365 against a chain tail of 420) and its artifact count unchanged
-		//     (2 → 2), while the log claimed a catch-up;
-		//   - service/query.go's bounded retry reads nil as "the pull finished" and
-		//     stops retrying — though its own comment notes the announcement that
-		//     would ask for the pull is best-effort and "if this attempt fails
-		//     nothing else will come along";
-		//   - cmd/stratum's apply hook logs an error only for a non-nil result, so
-		//     this outcome was invisible there too.
-		//
-		// ErrIndexNotReady is the right sentinel rather than a new one: its wire
-		// name is already part of the node-to-node protocol (a mixed-version
-		// cluster keeps agreeing on it) and router.retryableReasons already maps it
-		// to "another candidate may have it". The message carries the diagnosis,
-		// since the sentinel alone cannot say which of the two reasons applies.
-		return fmt.Errorf("%w: EnsureIndex(%s, %d): no data source known yet "+
+		return fmt.Errorf("%w: %s(%s, %d): no data source known yet "+
 			"(no replica has announced this version, and no leader is a usable data source in this topology)",
-			stratumerrors.ErrIndexNotReady, kbID, versionID)
+			stratumerrors.ErrIndexNotReady, op, kbID, versionID)
 	}
 
-	// A node must never hold version V without holding V-1: fill any known gap
-	// before pulling versionID itself (docs/参考/历史/Stratum_设计文档v13.md §7.5). Without
-	// this a node that missed a version would apply the next one onto an
-	// incomplete document set, and "version number comparison implies
-	// completeness" would stop holding.
 	if err := d.backfillTo(ctx, addr, kbID, versionID); err != nil {
 		return err
 	}
 
-	// Pull with digest verification, retrying until the data is complete. The
-	// writer commits the version's document-set digest only after its storage
-	// writes finish, so this node recomputes the digest from its local store
-	// after each pull and retries until it matches — closing the race where a
-	// pull arrives before the writer's writes land. If the digest never
-	// arrives (a missed propose on the writer), a pull that produced data is
-	// accepted (the verifier's fallback).
-	// The loop's bound is about PROGRESS, not about wall clock.
-	//
-	// It used to be a flat 30 s over the whole loop. That works for a small version
-	// and is impossible for a large one: a 20,000-document version is ~56 MB, which
-	// does not cross the wire, land, and get applied inside 30 s — so every attempt
-	// timed out, and the retry used the same 30 s, which means the loop could not
-	// converge at any number of attempts. Measured on the 3+3 cluster: 64 rounds of
-	// `sync: recv SyncEntry: ... DeadlineExceeded` followed by "version data did not
-	// converge within 30s", while the same transfer completed perfectly well once
-	// given room.
-	//
-	// What failure actually looks like here — an unreachable peer, a source that no
-	// longer holds the version, a stream that keeps being refused — is attempts that
-	// make NO progress. So idle time is what gets bounded, with an absolute ceiling
-	// so that a pathological loop still ends.
 	pullIdleTimeout := d.effectivePullIdleTimeout()
 	pullMaxDuration := d.effectivePullMaxDuration()
 	start := time.Now()
@@ -161,36 +94,15 @@ func (d *LocalDataPlane) EnsureIndex(ctx context.Context, kbID string, versionID
 	var lastErr error
 	backoff := 200 * time.Millisecond
 	for {
-		// M10 of docs/参考/code-review-2026-09-24.md: the loop has to notice the
-		// caller's context. Nothing else here does — every failure below is
-		// treated as "try again" — so a cancelled pull kept running to its idle
-		// timeout (30 s) or its ceiling (10 min) while the goroutine that asked
-		// for it had already gone, and each retry sent RPCs nobody was waiting
-		// for. Cancellation is an answer, not a failure to retry.
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("plane: EnsureIndex(%s, %d): pull cancelled after %s (attempts=%d, local cursor=%d): %w",
-				kbID, versionID, time.Since(start).Round(time.Millisecond), attempts,
+			return fmt.Errorf("plane: %s(%s, %d): pull cancelled after %s (attempts=%d, local cursor=%d): %w",
+				op, kbID, versionID, time.Since(start).Round(time.Millisecond), attempts,
 				d.localVersionOf(kbID), err)
 		}
-		// Re-checked every attempt: when this node is the coordinator, its own
-		// apply can run ahead of its storage writes, so the callback reaches
-		// here before the data lands locally (§8.5). The write path advances
-		// the cursor as it finishes, and this sees it — instead of pulling its
-		// own data back from a peer until the deadline expires.
 		if d.localVersionOf(kbID) >= versionID {
-			// The data arrived some other way while this loop ran — this node's own
-			// write, or another path's pull. Arm the §7.3 quorum check anyway: nothing
-			// says a confirmation will follow, and a version every replica holds must
-			// not stay PENDING (docs/未实施/known-gaps.md §K). watchForDurability skips the
-			// arming when the version is already settled.
 			d.watchForDurability(ctx, kbID, versionID)
 			return nil
 		}
-		// Re-resolved every attempt as well: a coordinator that is not the
-		// leader announces itself only once its own writes finish, so the first
-		// resolution legitimately answers "the leader", which holds no such
-		// data. Holding on to that answer would mean pulling from a pointless
-		// source for the whole timeout while the announcement sits unread.
 		if fresh, freshOK, freshErr := d.resolveSource(ctx, kbID, versionID); freshErr != nil {
 			d.logger.Warn("plane: resolve data source failed, will retry",
 				zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(freshErr))
@@ -198,35 +110,11 @@ func (d *LocalDataPlane) EnsureIndex(ctx context.Context, kbID string, versionID
 			addr = fresh
 		}
 		attempts++
-		// DATA ONLY. This method does not build, and §8.6(b) is the reason: the
-		// only version worth building eagerly is the active one, and catch-up is
-		// not a reason to build anything. Building here would mean every lagging
-		// node rebuilds every version the chain advances through.
-		//
-		// The fetch above is tried first and can succeed — a replayed log, a
-		// version whose head finished long ago, a node that was simply behind. It
-		// usually cannot, because background catch-up runs the moment the chain
-		// tail moves, which is before the head has finished building. That is fine:
-		// reaching here without an artifact means "nobody has published one yet",
-		// and the answer is to wait. A query for the version will ask again and, if
-		// that still fails, build it (service/query.go) — the fallback belongs to
-		// the caller that has to answer, not here.
-		//
-		// A node left holding data and no index is not stranded, and the fallback
-		// deliberately lives with the caller that needs it rather than here. A
-		// query that reaches such a version asks for the artifact and, failing
-		// that, builds it (service/query.go) — that path has to answer, so it
-		// cannot wait. Background catch-up can, and does: the next query asks
-		// again, and the head's artifact usually arrives in the meantime.
 		err := d.puller.PullVersionData(ctx, addr, kbID, versionID)
 		if err != nil {
-			// A cancelled context surfaces here too (the transfer aborts mid-flight),
-			// and it must not be logged as "will retry" — there is nobody left to
-			// retry for. The loop-top check would catch it next round; returning now
-			// skips a log line that would read like a peer problem.
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return fmt.Errorf("plane: EnsureIndex(%s, %d): pull cancelled after %s (attempts=%d, local cursor=%d): %w",
-					kbID, versionID, time.Since(start).Round(time.Millisecond), attempts,
+				return fmt.Errorf("plane: %s(%s, %d): pull cancelled after %s (attempts=%d, local cursor=%d): %w",
+					op, kbID, versionID, time.Since(start).Round(time.Millisecond), attempts,
 					d.localVersionOf(kbID), ctxErr)
 			}
 			lastErr = err
@@ -236,71 +124,38 @@ func (d *LocalDataPlane) EnsureIndex(ctx context.Context, kbID string, versionID
 				zap.Duration("no_progress_for", time.Since(lastProgress)),
 				zap.Error(err))
 		} else {
-			// A COMPLETED transfer is progress, and it is recorded before the
-			// verification: the writer commits the version's digest only after its own
-			// storage writes finish, so "the data is here and the digest is not yet" is
-			// a reason to keep going, not to give up. Counting it as progress is what
-			// lets a large version finish across several attempts instead of timing out
-			// on a clock that was never about the data.
 			lastProgress = time.Now()
 			lastErr = nil
 			if d.verify(ctx, kbID, versionID) {
 				d.dataLanded(kbID, versionID)
-				// A pulled version gets no coordinator confirmation. This is the path a
-				// lagging replica's catch-up target takes, and a PENDING version is
-				// always the chain's tail, so this is where the check matters most.
 				d.watchForDurability(ctx, kbID, versionID)
-				// The data is here; the index is a separate question, and this node
-				// was ASKED for the version — so it takes a peer's artifact or builds
-				// one. Returning straight after the data left a requested version
-				// with no index on this node at all, which is what the empty-version
-				// branch below had already got right.
-				return d.ensureOwnIndex(ctx, kbID, versionID)
+				return nil
 			}
 			if empty, emptyErr := d.versionHasNoDocuments(ctx, kbID, versionID); emptyErr == nil && empty {
-				// The pull succeeded and the version holds no documents — so the
-				// empty set IS its content. Waiting for a digest here means waiting
-				// forever: a writer never commits one for a version with no document
-				// set. The cursor would stay below a version this node in fact
-				// holds, which is what made a freshly created knowledge base answer
-				// "local history reaches version 0" to the station's freshness
-				// check (§9.3(2)) and refuse the query.
-				//
-				// Gated on the pull having SUCCEEDED just above: a pull that failed
-				// never reaches here, so a broken transfer can never be mistaken for
-				// an empty version.
 				d.dataLanded(kbID, versionID)
 				d.watchForDurability(ctx, kbID, versionID)
-				// The data is here; the index is a separate question, and a node
-				// that was ASKED for this version answers it by building.
-				return d.ensureOwnIndex(ctx, kbID, versionID)
+				return nil
 			}
 		}
-		// Both ceilings carry the diagnosis the old message could not: how far this
-		// node got, how many attempts were spent, and what the last attempt said. A
-		// bare "did not converge within 30s" left an operator to guess whether the
-		// peer was gone, the transfer too big, or the digest missing.
 		if idle := time.Since(lastProgress); idle > pullIdleTimeout {
 			return fmt.Errorf(
-				"plane: EnsureIndex(%s, %d): version data did not converge — %s without progress "+
+				"plane: %s(%s, %d): version data did not converge — %s without progress "+
 					"(attempts=%d, local cursor=%d, target=%d, elapsed=%s, last error=%v)",
-				kbID, versionID, idle.Round(time.Second), attempts,
+				op, kbID, versionID, idle.Round(time.Second), attempts,
 				d.localVersionOf(kbID), versionID, time.Since(start).Round(time.Second), lastErr)
 		}
 		if elapsed := time.Since(start); elapsed > pullMaxDuration {
 			return fmt.Errorf(
-				"plane: EnsureIndex(%s, %d): version data did not converge within %s "+
+				"plane: %s(%s, %d): version data did not converge within %s "+
 					"(attempts=%d, local cursor=%d, target=%d, last error=%v)",
-				kbID, versionID, pullMaxDuration, attempts,
+				op, kbID, versionID, pullMaxDuration, attempts,
 				d.localVersionOf(kbID), versionID, lastErr)
 		}
-		// The backoff is interruptible for the same reason the loop checks ctx: a
-		// cancelled pull must not sit here for up to 5 s (the cap) before noticing.
 		select {
 		case <-time.After(backoff):
 		case <-ctx.Done():
-			return fmt.Errorf("plane: EnsureIndex(%s, %d): pull cancelled after %s (attempts=%d, local cursor=%d): %w",
-				kbID, versionID, time.Since(start).Round(time.Millisecond), attempts,
+			return fmt.Errorf("plane: %s(%s, %d): pull cancelled after %s (attempts=%d, local cursor=%d): %w",
+				op, kbID, versionID, time.Since(start).Round(time.Millisecond), attempts,
 				d.localVersionOf(kbID), ctx.Err())
 		}
 		if backoff < 5*time.Second {
@@ -722,4 +577,214 @@ func (d *LocalDataPlane) fetchIndexFromPeers(ctx context.Context, kbID string, v
 		return true, nil
 	}
 	return false, lastErr
+}
+
+// SyncActiveArtifactToDisk ensures the rank-1 backup owner of kbID's active
+// version holds its .index artifact on local disk without loading it into L0
+// memory (disk k=2 / memory k=1). Rank-2+ replicas normally skip pulling and it
+// never triggers a local index build; when a Top-2 peer has remained unreachable
+// past ActiveStandbyFailoverGrace, a promoted rank-2 backfills the active
+// .index to disk and automatically garbage-collects it once both static Top-2
+// owners have recovered and caught up past ActiveStandbyRecoveryGCGrace.
+func (d *LocalDataPlane) SyncActiveArtifactToDisk(ctx context.Context, kbID string) error {
+	if d.indexMgr == nil || d.indexFetcher == nil || d.indexInstaller == nil || d.activeMeta == nil {
+		return nil
+	}
+	boundCtx, bindErr := d.bindPlacement(ctx, kbID)
+	if bindErr != nil {
+		return nil
+	}
+	snap, ok := storage.Bound(boundCtx, kbID)
+	if !ok {
+		return nil
+	}
+	addrs := snap.Addresses(0)
+	if len(addrs) < 2 {
+		return nil
+	}
+	selfAddr := d.selfDataSyncAddr
+	for _, n := range snap.Nodes {
+		if n.ID == d.nodeID && n.Addr != "" {
+			selfAddr = n.Addr
+			break
+		}
+	}
+	if selfAddr == "" {
+		return nil
+	}
+
+	kb, err := d.activeMeta.GetKB(boundCtx, kbID)
+	if err != nil || kb.ActiveVersionID <= 0 {
+		return nil
+	}
+	activeID := kb.ActiveVersionID
+	if d.localVersionOf(kbID) < activeID {
+		return nil
+	}
+
+	ranked := owner.Owners(kbID, activeID, addrs, len(addrs))
+	selfRank := -1
+	for i, a := range ranked {
+		if a == selfAddr {
+			selfRank = i
+			break
+		}
+	}
+	if selfRank < 0 {
+		return nil
+	}
+
+	isResident := false
+	if rc, ok := d.indexMgr.(interface{ Resident(string, int64) bool }); ok && rc.Resident(kbID, activeID) {
+		isResident = true
+	}
+
+	if selfRank < 2 {
+		if isResident {
+			return nil
+		}
+		exists, err := d.indexMgr.IndexExists(boundCtx, kbID, activeID)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return nil
+		}
+		v, err := d.activeMeta.GetVersion(boundCtx, kbID, activeID)
+		if err != nil || v.Deleting || v.IndexStatus != types.IndexStatusReady {
+			return nil
+		}
+		_, err = d.FetchIndexFromPeers(boundCtx, kbID, activeID)
+		return err
+	}
+
+	// Static rank-2+: requires peer liveness/cursor probing.
+	if d.cursorQuerier == nil {
+		return nil
+	}
+	top2 := ranked[:2]
+	peerOK := make(map[string]bool, 2)
+	peerCursor := make(map[string]int64, 2)
+	for _, p := range top2 {
+		peerCtx, cancel := context.WithTimeout(boundCtx, d.peerCursorTimeoutOrDefault())
+		cursor, probeErr := d.cursorQuerier.LocalVersionOf(peerCtx, p, kbID)
+		cancel()
+		if probeErr == nil {
+			peerOK[p] = true
+			peerCursor[p] = cursor
+		}
+	}
+
+	now := d.now()
+	d.standbyMu.Lock()
+	for _, p := range top2 {
+		if peerOK[p] {
+			delete(d.peerUnhealthySince, p)
+		} else if d.peerUnhealthySince[p].IsZero() {
+			d.peerUnhealthySince[p] = now
+		}
+	}
+	effectiveAddrs := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		unhealthyExpired := false
+		if !peerOK[a] && (a == top2[0] || a == top2[1]) && d.standbyFailoverGrace >= 0 {
+			since := d.peerUnhealthySince[a]
+			if !since.IsZero() && now.Sub(since) >= d.standbyFailoverGrace {
+				unhealthyExpired = true
+			}
+		}
+		if !unhealthyExpired {
+			effectiveAddrs = append(effectiveAddrs, a)
+		}
+	}
+	d.standbyMu.Unlock()
+
+	effectiveTop2 := owner.Owners(kbID, activeID, effectiveAddrs, 2)
+	promoted := false
+	for _, a := range effectiveTop2 {
+		if a == selfAddr {
+			promoted = true
+			break
+		}
+	}
+
+	if promoted {
+		d.standbyMu.Lock()
+		delete(d.top2HealthySince, kbID)
+		d.standbyMu.Unlock()
+
+		if isResident {
+			return nil
+		}
+		exists, err := d.indexMgr.IndexExists(boundCtx, kbID, activeID)
+		if err != nil || exists {
+			return err
+		}
+		v, err := d.activeMeta.GetVersion(boundCtx, kbID, activeID)
+		if err != nil || v.Deleting || v.IndexStatus != types.IndexStatusReady {
+			return nil
+		}
+		installed, err := d.FetchIndexFromPeers(boundCtx, kbID, activeID)
+		if err == nil && installed {
+			d.logger.Info("plane: rank-2 standby backfilled active index artifact to disk",
+				zap.String("kb_id", kbID), zap.Int64("version_id", activeID))
+		}
+		return err
+	}
+
+	// Recovery auto-GC for temporary rank-2 disk copy.
+	if d.standbyRecoveryGCGrace < 0 || isResident {
+		return nil
+	}
+	exists, err := d.indexMgr.IndexExists(boundCtx, kbID, activeID)
+	if err != nil || !exists {
+		d.standbyMu.Lock()
+		delete(d.top2HealthySince, kbID)
+		d.standbyMu.Unlock()
+		return err
+	}
+	bothRecovered := peerOK[top2[0]] && peerCursor[top2[0]] >= activeID &&
+		peerOK[top2[1]] && peerCursor[top2[1]] >= activeID
+
+	var readyToGC bool
+	d.standbyMu.Lock()
+	if !bothRecovered {
+		delete(d.top2HealthySince, kbID)
+		d.standbyMu.Unlock()
+		return nil
+	}
+	since := d.top2HealthySince[kbID]
+	if since.IsZero() {
+		d.top2HealthySince[kbID] = now
+		since = now
+	}
+	readyToGC = now.Sub(since) >= d.standbyRecoveryGCGrace
+	d.standbyMu.Unlock()
+
+	if !readyToGC {
+		return nil
+	}
+	if remover, ok := d.indexMgr.(interface {
+		RemoveDiskArtifact(context.Context, string, int64) (bool, error)
+	}); ok {
+		removed, err := remover.RemoveDiskArtifact(boundCtx, kbID, activeID)
+		if err != nil {
+			return err
+		}
+		d.standbyMu.Lock()
+		delete(d.top2HealthySince, kbID)
+		d.standbyMu.Unlock()
+		if removed {
+			d.logger.Info("plane: rank-2 garbage-collected standby active index artifact after Top-2 recovery",
+				zap.String("kb_id", kbID), zap.Int64("version_id", activeID))
+		}
+	}
+	return nil
+}
+
+func (d *LocalDataPlane) peerCursorTimeoutOrDefault() time.Duration {
+	if d.peerCursorTimeout > 0 {
+		return d.peerCursorTimeout
+	}
+	return peerCursorTimeout
 }

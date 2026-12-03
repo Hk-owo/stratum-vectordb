@@ -23,6 +23,7 @@
 #ifndef STRATUM_VECSTORE_SRC_HNSW_INDEX_H_
 #define STRATUM_VECSTORE_SRC_HNSW_INDEX_H_
 
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -32,6 +33,7 @@
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "faiss/IndexHNSW.h"
 #include "vecstore/include/chunk_storage.h"
 #include "vecstore/include/types.h"
@@ -127,6 +129,38 @@ class HNSWVectorIndex : public VectorIndex {
   // state returns the current lifecycle state. Diagnostic / test helper.
   LifecycleState state() const;
 
+  // SideTableMemoryBytes and KnownChunkIDCount are diagnostic / test helpers
+  // reporting the resident position-to-chunk_id table size and the build-only
+  // deduplication set count.
+  int64_t SideTableMemoryBytes() const;
+  size_t KnownChunkIDCount() const;
+
+  // Compact position-to-chunk_id storage: packs 64-char lowercase hex SHA-256
+  // chunk IDs into 32 raw bytes per entry (0 heap pointers), falling back to a
+  // contiguous string arena when non-hex IDs are present.
+  class ChunkIDTable {
+   public:
+    static constexpr size_t kHexLen = 64;
+    static constexpr size_t kRawLen = 32;
+
+    void Reserve(size_t total_expected);
+    void PushBack(absl::string_view id);
+    std::string Get(size_t idx) const;
+    size_t Size() const;
+    bool Empty() const { return Size() == 0; }
+    void Clear();
+    int64_t MemoryBytes() const;
+    bool hex_mode() const { return hex_mode_; }
+
+   private:
+    void PromoteToArena();
+
+    bool hex_mode_ = true;
+    std::vector<uint8_t> hex_bytes_;
+    std::string arena_;
+    std::vector<uint32_t> offsets_;
+  };
+
  private:
   // Lock-free implementations. Callers must already hold state_mu_
   // (exclusive for *Locked; shared for SearchTopN / ExactScore).
@@ -139,11 +173,11 @@ class HNSWVectorIndex : public VectorIndex {
                           LifecycleState final_state);
 
   // ResetChunkIDTable / SetChunkIDTable are the only writers of
-  // id_to_chunk_id_ (besides AddChunksLocked's append). They keep the
-  // known_chunk_ids_ mirror in step, which is what makes the dedup in
-  // AddChunksLocked safe: a chunk that was removed must become addable again.
+  // chunk_id_table_ (besides AddChunksLocked's append). build_known_set is
+  // true only during BUILDING (Build / LoadForAppend / RemoveChunks) and false
+  // on Load() so ready read-only indexes do not hold known_chunk_ids_.
   void ResetChunkIDTable();
-  void SetChunkIDTable(std::vector<std::string> chunk_ids);
+  void SetChunkIDTable(std::vector<std::string> chunk_ids, bool build_known_set);
 
   // IsGraphFreeLocked reports whether index_ holds a graph-free variant
   // (§8.6a). It reads the resident Faiss type, not config_: after a Load the
@@ -173,12 +207,10 @@ class HNSWVectorIndex : public VectorIndex {
   // (is_trained/train/add/search/ntotal); only the two HNSW tuning knobs need a
   // cast, and they are guarded by isGraphFree.
   std::unique_ptr<faiss::Index> index_;
-  std::vector<std::string> id_to_chunk_id_;
-  // Mirrors id_to_chunk_id_ for O(1) "is this chunk already here?" checks,
-  // which AddChunks uses to skip content-addressed duplicates (§8.6c's delta
-  // can name a chunk the base artifact already holds). Every write to
-  // id_to_chunk_id_ must go through SetChunkIDTable / ResetChunkIDTable so
-  // the two never drift apart.
+  ChunkIDTable chunk_id_table_;
+  // Mirrors chunk_id_table_ for O(1) "is this chunk already here?" checks
+  // during BUILDING (AddChunks / LoadForAppend / RemoveChunks). Released once
+  // Save seals the index into kReady and omitted on Load().
   std::unordered_set<std::string> known_chunk_ids_;
   MetricType metric_ = MetricType::COSINE;
   int dim_ = 0;

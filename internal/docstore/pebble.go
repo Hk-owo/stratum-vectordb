@@ -39,7 +39,17 @@ const (
 // path and wraps it as a DocStore. The caller owns the returned store's
 // lifetime and should call Close when done.
 func NewPebbleDocStore(path string) (*PebbleDocStore, error) {
-	db, err := pebble.Open(path, &pebble.Options{})
+	return NewPebbleDocStoreWithCache(path, nil)
+}
+
+// NewPebbleDocStoreWithCache opens a PebbleDB database at path sharing cache
+// when non-nil.
+func NewPebbleDocStoreWithCache(path string, cache *pebble.Cache) (*PebbleDocStore, error) {
+	opts := &pebble.Options{}
+	if cache != nil {
+		opts.Cache = cache
+	}
+	db, err := pebble.Open(path, opts)
 	if err != nil {
 		return nil, fmt.Errorf("docstore: open PebbleDB at %s: %w", path, err)
 	}

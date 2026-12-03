@@ -1,14 +1,49 @@
 package index
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"hash/crc32"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"stratum/internal/fsutil"
 	"stratum/internal/types"
 )
+
+const sidecarMagic = "stratum-index-1"
+
+var sidecarCastagnoliTable = crc32.MakeTable(crc32.Castagnoli)
+
+// verifyIndexSidecarChecksum verifies CRC-32C (Castagnoli) recorded in
+// stratum-index-1 sidecars before InstallIndex writes any files to disk.
+// Legacy sidecars lacking the magic header skip checksum verification.
+func verifyIndexSidecarChecksum(indexData, sidecarData []byte) error {
+	trimmed := bytes.TrimRight(sidecarData, "\r\n")
+	lines := strings.Split(string(trimmed), "\n")
+	if len(lines) == 0 {
+		return fmt.Errorf("index: InstallIndex: empty sidecar payload")
+	}
+	first := strings.TrimSuffix(lines[0], "\r")
+	if first != sidecarMagic {
+		return nil
+	}
+	if len(lines) < 4 {
+		return fmt.Errorf("index: InstallIndex: malformed %s sidecar header", sidecarMagic)
+	}
+	wantCRC, err := strconv.ParseUint(strings.TrimSpace(lines[3]), 10, 32)
+	if err != nil {
+		return fmt.Errorf("index: InstallIndex: malformed sidecar checksum: %w", err)
+	}
+	gotCRC := crc32.Checksum(indexData, sidecarCastagnoliTable)
+	if uint64(gotCRC) != wantCRC {
+		return fmt.Errorf("index: InstallIndex: checksum mismatch (got %d, want %d)", gotCRC, wantCRC)
+	}
+	return nil
+}
 
 // installShardCount is the size of the install-lock table (see
 // IndexManagerImpl.installShards). Fixed, so nothing ever has to be reclaimed:
@@ -73,6 +108,9 @@ func (im *IndexManagerImpl) InstallIndex(ctx context.Context, kbID string, versi
 	if len(indexData) == 0 {
 		return fmt.Errorf("index: InstallIndex(%s, %d): empty index payload", kbID, versionID)
 	}
+	if err := verifyIndexSidecarChecksum(indexData, sidecarData); err != nil {
+		return err
+	}
 
 	dir := filepath.Dir(im.indexPath(kbID, versionID))
 	// 0777 for the same reason saveToDisk does it: this node writes here, so
@@ -92,24 +130,33 @@ func (im *IndexManagerImpl) InstallIndex(ctx context.Context, kbID string, versi
 		return err
 	}
 
-	// Load immediately: the data is on disk, and a replica that has to wait for
-	// its first query to find it would look like a version that is not ready.
-	if err := im.loadFromDisk(ctx, kbID, versionID); err != nil {
-		return err
-	}
-	// §8.6a: receiving an artifact counts as this node's baseline for the
-	// version, exactly as building it does. Without this, a version a replica
-	// only ever received would never appear in the access table, so the cold
-	// policy would never look at it and the shipped shape would be permanent
-	// there.
+	// Keep the installed artifact on disk without eagerly loading it into L0
+	// memory (disk hot-standby / memory k=1): the first Search on this replica
+	// will lazily load it via loadFromDisk. If an older copy of the same key was
+	// already resident in memory, evict that stale entry so the next Search reads
+	// the freshly installed files from disk.
+	key := indexKey{kbID, versionID}
+	var stale []indexKey
 	im.mu.Lock()
-	im.seedAccessLocked(indexKey{kbID, versionID})
+	if _, wasLoaded := im.loaded[key]; wasLoaded {
+		delete(im.loaded, key)
+		if sz, ok := im.sizeByKey[key]; ok {
+			im.loadedBytes -= sz
+			if im.loadedBytes < 0 {
+				im.loadedBytes = 0
+			}
+			delete(im.sizeByKey, key)
+		}
+		stale = append(stale, key)
+	}
+	im.seedAccessLocked(key)
 	// Drop any remembered shape: the artifact that just landed decides it, and
 	// the sidecar beside it is now the authority (§8.6a). Keeping a stale entry
 	// here would make the policy treat a received graph-free artifact as
 	// still graphed and rebuild it into the shape it already has.
-	delete(im.builtGraphFree, indexKey{kbID, versionID})
+	delete(im.builtGraphFree, key)
 	im.mu.Unlock()
+	im.dropEvicted(stale)
 	// §8.4(a): the shield goes on disk too. seedAccessLocked writes only the
 	// in-memory table, so without this a received artifact — especially one
 	// outside the newest IndexRetentionCount — would be deleted by the next
