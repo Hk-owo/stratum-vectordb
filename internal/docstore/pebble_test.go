@@ -3,7 +3,10 @@ package docstore
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
+
+	"github.com/cockroachdb/pebble"
 
 	stratumerrors "stratum/internal/errors"
 )
@@ -347,5 +350,25 @@ func TestPebbleDocStore_DeleteByVersionExceptVisibleFrom(t *testing.T) {
 	}
 	if got, err := s.ReadAt(ctx, "kb1", "doc2", 3); err != nil || string(got) != "d2-v1" {
 		t.Errorf("doc2 at v3 after anchor=0 delete = (%q, %v), want (\"d2-v1\", nil)", got, err)
+	}
+}
+
+func TestNewPebbleDocStoreWithCache(t *testing.T) {
+	cache := pebble.NewCache(1 << 20)
+	defer cache.Unref()
+
+	s, err := NewPebbleDocStoreWithCache(filepath.Join(t.TempDir(), "docs"), cache)
+	if err != nil {
+		t.Fatalf("NewPebbleDocStoreWithCache: %v", err)
+	}
+	defer s.Close()
+
+	ctx := context.Background()
+	if err := s.Write(ctx, "kb1", "doc1", 1, []byte("cached")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	got, err := s.ReadAt(ctx, "kb1", "doc1", 1)
+	if err != nil || string(got) != "cached" {
+		t.Fatalf("ReadAt = (%q, %v), want (\"cached\", nil)", got, err)
 	}
 }

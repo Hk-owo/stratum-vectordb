@@ -2,8 +2,11 @@ package chunkdoc
 
 import (
 	"context"
+	"path/filepath"
 	"sort"
 	"testing"
+
+	"github.com/cockroachdb/pebble"
 )
 
 // TestPebbleChunkDocMapper follows the T1-2 case table in
@@ -224,4 +227,18 @@ func assertSetEqualPebble(t *testing.T, got, want []string) {
 			t.Fatalf("set = %v, want %v", g, w)
 		}
 	}
+}
+
+func TestNewPebbleChunkDocMapperWithCache(t *testing.T) {
+	cache := pebble.NewCache(1 << 20)
+	defer cache.Unref()
+
+	m, err := NewPebbleChunkDocMapperWithCache(filepath.Join(t.TempDir(), "chunkdoc"), cache)
+	if err != nil {
+		t.Fatalf("NewPebbleChunkDocMapperWithCache: %v", err)
+	}
+	defer m.Close()
+
+	mustWritePebble(t, m, "kb1", "c1", "doc1")
+	assertSetEqualPebble(t, mustListDocIDsPebble(t, m, "kb1", "c1"), []string{"doc1"})
 }

@@ -276,3 +276,35 @@ index_manager:
 		t.Errorf("IndexDefaultQuantizer = %q, want SQ8", cfg.IndexDefaultQuantizer)
 	}
 }
+
+func TestLoadConfig_StandbyGraceOptions(t *testing.T) {
+	posCfg, err := loadConfig(writeConfigFile(t, `
+index_manager:
+  standby_failover_grace_ms: 5000
+  standby_recovery_gc_grace_ms: 8000
+`))
+	if err != nil {
+		t.Fatalf("loadConfig positive grace: %v", err)
+	}
+	if posCfg.IndexStandbyFailoverGrace != 5*time.Second {
+		t.Errorf("IndexStandbyFailoverGrace = %v, want 5s", posCfg.IndexStandbyFailoverGrace)
+	}
+	if posCfg.IndexStandbyRecoveryGCGrace != 8*time.Second {
+		t.Errorf("IndexStandbyRecoveryGCGrace = %v, want 8s", posCfg.IndexStandbyRecoveryGCGrace)
+	}
+
+	negCfg, err := loadConfig(writeConfigFile(t, `
+index_manager:
+  standby_failover_grace_ms: -1
+  standby_recovery_gc_grace_ms: -1
+`))
+	if err != nil {
+		t.Fatalf("loadConfig negative grace: %v", err)
+	}
+	if negCfg.IndexStandbyFailoverGrace != -1 {
+		t.Errorf("IndexStandbyFailoverGrace = %v, want -1", negCfg.IndexStandbyFailoverGrace)
+	}
+	if negCfg.IndexStandbyRecoveryGCGrace != -1 {
+		t.Errorf("IndexStandbyRecoveryGCGrace = %v, want -1", negCfg.IndexStandbyRecoveryGCGrace)
+	}
+}

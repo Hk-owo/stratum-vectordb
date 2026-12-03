@@ -3351,6 +3351,64 @@ func TestIndexManager_InstallIndexRejectsCorruptCRCAndLazyLoads(t *testing.T) {
 	}
 }
 
+func TestIndexManager_InstallIndexSidecarEdgeCasesAndEvictsStaleResident(t *testing.T) {
+	vc := newMockVectorIndexClient()
+	vc.memToReport = 2 << 20
+	vc.built[indexKey{"kb-1", 7}] = []types.SearchResult{{ChunkID: "c1", Score: 0.9}}
+
+	dir := t.TempDir()
+	im := NewIndexManager(IndexManagerConfig{
+		LRUCapacity:     4,
+		LoadWaitTimeout: 5 * time.Second,
+		IndexDataDir:    dir,
+	})
+	im.vectorIndexClient = vc
+	t.Cleanup(func() { _ = im.Close() })
+
+	payload := []byte("valid-index-payload")
+	if err := im.InstallIndex(context.Background(), "kb-1", 7, payload, []byte("stratum-index-1\n2\n0\n")); err == nil {
+		t.Fatal("expected InstallIndex to reject truncated stratum-index-1 sidecar")
+	}
+	if err := im.InstallIndex(context.Background(), "kb-1", 7, payload, []byte("stratum-index-1\n2\n0\nnot-a-crc\n")); err == nil {
+		t.Fatal("expected InstallIndex to reject non-numeric CRC in sidecar")
+	}
+
+	// Legacy sidecars lacking the stratum-index-1 header bypass CRC check.
+	if err := im.InstallIndex(context.Background(), "kb-1", 7, payload, []byte("legacy-header\n")); err != nil {
+		t.Fatalf("InstallIndex with legacy sidecar failed: %v", err)
+	}
+
+	// Load into memory via Search, then overwrite via InstallIndex with a newer payload.
+	if _, err := im.Search(context.Background(), "kb-1", 7, []float32{1, 0}, 1); err != nil {
+		t.Fatalf("initial Search failed: %v", err)
+	}
+	if im.LoadedCount() != 1 {
+		t.Fatalf("LoadedCount before overwrite = %d, want 1", im.LoadedCount())
+	}
+
+	newPayload := []byte("fresh-index-payload")
+	newCRC := crc32.Checksum(newPayload, sidecarCastagnoliTable)
+	newSidecar := []byte(fmt.Sprintf("stratum-index-1\n2\n0\n%d\ngraph_free 0\n", newCRC))
+	if err := im.InstallIndex(context.Background(), "kb-1", 7, newPayload, newSidecar); err != nil {
+		t.Fatalf("InstallIndex overwrite failed: %v", err)
+	}
+	if im.LoadedCount() != 0 {
+		t.Fatalf("LoadedCount after InstallIndex overwrite = %d, want 0", im.LoadedCount())
+	}
+	im.mu.Lock()
+	gotBytes := im.loadedBytes
+	im.mu.Unlock()
+	if gotBytes != 0 {
+		t.Fatalf("loadedBytes after InstallIndex overwrite = %d, want 0", gotBytes)
+	}
+	vc.mu.Lock()
+	dropCalls := vc.dropCalls
+	vc.mu.Unlock()
+	if dropCalls < 1 {
+		t.Fatalf("Drop calls after stale resident eviction = %d, want >= 1", dropCalls)
+	}
+}
+
 func TestIndexManager_RemoveDiskArtifact_SkipsResidentAndRemovesCold(t *testing.T) {
 	dir := t.TempDir()
 	vc := newMockVectorIndexClient()

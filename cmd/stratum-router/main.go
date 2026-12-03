@@ -105,7 +105,7 @@ func main() {
 		OwnerActivePriorityHalfLife: *ownerActivePriorityHalfLife,
 		OwnerActiveOverflowInflight: *ownerActiveOverflowInflight,
 		RouteRefreshInterval:        *routeRefresh,
-		Logger:                logger,
+		Logger:                      logger,
 		// The mark is what makes "this came through the station" a claim a node
 		// can check (H4 of docs/参考/code-review-2026-09-24.md). Without a secret it
 		// stamps nothing, which is only safe for nodes that do not require the

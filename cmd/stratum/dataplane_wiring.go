@@ -146,7 +146,7 @@ func (d dataPlaneDeps) config() plane.LocalDataPlaneConfig {
 		IndexInstaller:               indexMgr,
 		ActiveStandbyFailoverGrace:   cfg.IndexStandbyFailoverGrace,
 		ActiveStandbyRecoveryGCGrace: cfg.IndexStandbyRecoveryGCGrace,
-		ResolveReplicas: topology.resolveReplicaAddrs,
+		ResolveReplicas:              topology.resolveReplicaAddrs,
 		// The same topology resolveReplicaAddrs walks, counted this time: how many
 		// replicas should hold a written version. fanOut reads it to recognise the
 		// single-replica case, where an empty target list is the expected answer

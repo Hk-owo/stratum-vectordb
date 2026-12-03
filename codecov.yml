@@ -19,6 +19,7 @@
 
 ignore:
   - "api/proto/**"
+  - "vecstore/**" # C++ vector index covered by ctest (.github/workflows/vecstore-cpp.yml)
   - "web/**"
   # *_test.go 永远不在 coverage.out 里（Go 只记录被测包的源码），所以"只改测试"的提交
   # 会被算成"新增 0% 覆盖"。实测：e7e6123 只改了 integration/e2e_test.go（修的却是一个
@@ -65,6 +66,7 @@ coverage:
           - "!**/*_test.go"
           - "!integration/**"
           - "!examples/**"
+          - "!vecstore/**"
           - "!cmd/stratum-router/**"
           - "!cmd/stratum/main.go"
           - "!cmd/stratum/assembly_*.go"

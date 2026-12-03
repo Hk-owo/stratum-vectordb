@@ -2,8 +2,11 @@ package versiondoc
 
 import (
 	"context"
+	"path/filepath"
 	"sort"
 	"testing"
+
+	"github.com/cockroachdb/pebble"
 )
 
 // TestPebbleVersionDocList follows the T1-3 case table in
@@ -184,4 +187,18 @@ func assertSetEqualVDL(t *testing.T, got, want []string) {
 			t.Fatalf("set = %v, want %v", g, w)
 		}
 	}
+}
+
+func TestNewPebbleVersionDocListWithCache(t *testing.T) {
+	cache := pebble.NewCache(1 << 20)
+	defer cache.Unref()
+
+	v, err := NewPebbleVersionDocListWithCache(filepath.Join(t.TempDir(), "versiondoc"), cache)
+	if err != nil {
+		t.Fatalf("NewPebbleVersionDocListWithCache: %v", err)
+	}
+	defer v.Close()
+
+	mustWritePebbleVDL(t, v, "kb1", 1, "doc1")
+	assertSetEqualVDL(t, mustListPebbleVDL(t, v, "kb1", 1), []string{"doc1"})
 }

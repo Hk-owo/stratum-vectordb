@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/cockroachdb/pebble"
 )
 
 // stores runs the same contract against both implementations: a durable one and
@@ -563,5 +565,25 @@ func TestStore_PendingOrdersVersionsOfTheSameKnowledgeBase(t *testing.T) {
 	}
 	if len(pending) != 2 || pending[0].VersionID != 2 || pending[1].VersionID != 5 {
 		t.Fatalf("Pending = %+v, want v2 before v5", pending)
+	}
+}
+
+func TestNewPebbleStoreWithCache(t *testing.T) {
+	cache := pebble.NewCache(1 << 20)
+	defer cache.Unref()
+
+	store, err := NewPebbleStoreWithCache(filepath.Join(t.TempDir(), "tombstone"), cache)
+	if err != nil {
+		t.Fatalf("NewPebbleStoreWithCache: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	if err := store.Note(ctx, "kb-1", 1, time.Now()); err != nil {
+		t.Fatalf("Note: %v", err)
+	}
+	pending, err := store.Pending(ctx)
+	if err != nil || len(pending) != 1 || pending[0].VersionID != 1 {
+		t.Fatalf("Pending = (%+v, %v), want [v1]", pending, err)
 	}
 }

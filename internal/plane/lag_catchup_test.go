@@ -2,6 +2,7 @@ package plane
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -262,5 +263,97 @@ func TestLagCatchup_FindsHoldersBeforeEnsure(t *testing.T) {
 	defer mu.Unlock()
 	if len(order) != 2 || order[0] != "find" || order[1] != "ensure" {
 		t.Fatalf("order = %v, want find before ensure", order)
+	}
+}
+
+func TestLagCatchup_SyncActiveOnCaughtUpAndAfterCatchUp(t *testing.T) {
+	var syncErr error = errors.New("standby pull transient failure")
+	var mu sync.Mutex
+	var syncCalls []string
+	caughtUpCh := make(chan string, 4)
+	postEnsureCh := make(chan string, 4)
+	ensureDone := make(chan struct{}, 2)
+
+	var cursorVal int64 = 5
+	lc := NewLagCatchup(LagCatchupConfig{
+		MinLagVersions: 1,
+		Timeout:        time.Second,
+		Cursor: func() map[string]int64 {
+			mu.Lock()
+			defer mu.Unlock()
+			return map[string]int64{"kb-1": cursorVal}
+		},
+		Ensure: func(context.Context, string, int64) error {
+			ensureDone <- struct{}{}
+			return nil
+		},
+		SyncActive: func(_ context.Context, kbID string) error {
+			mu.Lock()
+			err := syncErr
+			syncCalls = append(syncCalls, kbID)
+			mu.Unlock()
+			if kbID == "kb-1" {
+				caughtUpCh <- kbID
+			} else {
+				postEnsureCh <- kbID
+			}
+			return err
+		},
+		sleep: func(time.Duration) {},
+	})
+
+	// Caught-up KB invokes SyncActive asynchronously (error branch first, then nil).
+	lc.SetChainTails(map[string]int64{"kb-1": 5})
+	select {
+	case got := <-caughtUpCh:
+		if got != "kb-1" {
+			t.Fatalf("SyncActive kb = %q, want kb-1", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SyncActive on caught-up kb-1")
+	}
+
+	// Wait for runSyncActive's deferred delete(l.syncingActive, kbID), then trigger success branch.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		lc.mu.Lock()
+		busy := lc.syncingActive["kb-1"]
+		lc.mu.Unlock()
+		if !busy {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("syncingActive[kb-1] was not cleared")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	mu.Lock()
+	syncErr = nil
+	mu.Unlock()
+	lc.SetChainTails(map[string]int64{"kb-1": 5})
+	select {
+	case <-caughtUpCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for second SyncActive on caught-up kb-1")
+	}
+
+	// Lagging KB invokes SyncActive after Ensure succeeds (covering post-catchUp error logging).
+	mu.Lock()
+	syncErr = errors.New("post-catchup standby skipped")
+	mu.Unlock()
+	lc.SetChainTails(map[string]int64{"kb-2": 3})
+	select {
+	case <-ensureDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Ensure on kb-2")
+	}
+	select {
+	case got := <-postEnsureCh:
+		if got != "kb-2" {
+			t.Fatalf("post-catchUp SyncActive kb = %q, want kb-2", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SyncActive after catchUp on kb-2")
 	}
 }

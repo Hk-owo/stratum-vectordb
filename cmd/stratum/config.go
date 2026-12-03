@@ -632,12 +632,12 @@ type fileConfig struct {
 	} `yaml:"reconcile"`
 
 	IndexManager struct {
-		LRUCapacity                 int    `yaml:"lru_capacity"`
-		MemoryThresholdMB           int    `yaml:"memory_threshold_mb"`
-		VersionViewMemoryMB         int    `yaml:"version_view_memory_mb"`
-		DefaultQuantizer            string `yaml:"default_quantizer"`
-		StandbyFailoverGraceMS      int    `yaml:"standby_failover_grace_ms"`
-		StandbyRecoveryGCGraceMS    int    `yaml:"standby_recovery_gc_grace_ms"`
+		LRUCapacity              int    `yaml:"lru_capacity"`
+		MemoryThresholdMB        int    `yaml:"memory_threshold_mb"`
+		VersionViewMemoryMB      int    `yaml:"version_view_memory_mb"`
+		DefaultQuantizer         string `yaml:"default_quantizer"`
+		StandbyFailoverGraceMS   int    `yaml:"standby_failover_grace_ms"`
+		StandbyRecoveryGCGraceMS int    `yaml:"standby_recovery_gc_grace_ms"`
 		// CandidateN is the coarse-pass budget for quantized search (§2.2).
 		// 0 leaves it to the vector store's own clamp(top_k × 8, 16, 4096).
 		CandidateN          int `yaml:"candidate_n"`
