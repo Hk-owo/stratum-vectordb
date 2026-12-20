@@ -34,11 +34,6 @@ type entrySink interface {
 	Send(*pb.SyncEntry) error
 }
 
-// entrySinkFunc adapts a plain function to entrySink.
-type entrySinkFunc func(*pb.SyncEntry) error
-
-func (f entrySinkFunc) Send(entry *pb.SyncEntry) error { return f(entry) }
-
 type LeaderHandler struct {
 	pb.UnimplementedDataSyncServiceServer
 

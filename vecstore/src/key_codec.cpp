@@ -37,11 +37,10 @@ bool IsKBPrefix(const std::string& prefix) {
   if (prefix.size() <= 4) {
     return false;
   }
-  const size_t declared =
-      (static_cast<size_t>(static_cast<unsigned char>(prefix[0])) << 24) |
-      (static_cast<size_t>(static_cast<unsigned char>(prefix[1])) << 16) |
-      (static_cast<size_t>(static_cast<unsigned char>(prefix[2])) << 8) |
-      static_cast<size_t>(static_cast<unsigned char>(prefix[3]));
+  const size_t declared = (static_cast<size_t>(static_cast<unsigned char>(prefix[0])) << 24) |
+                          (static_cast<size_t>(static_cast<unsigned char>(prefix[1])) << 16) |
+                          (static_cast<size_t>(static_cast<unsigned char>(prefix[2])) << 8) |
+                          static_cast<size_t>(static_cast<unsigned char>(prefix[3]));
   // The declared length must account for the rest of the prefix exactly. A
   // shorter one would leave the upper bound computed from a truncated kb_id
   // (so the scan does not stop at this knowledge base's keys), and a longer

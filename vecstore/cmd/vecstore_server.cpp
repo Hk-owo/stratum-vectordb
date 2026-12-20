@@ -15,10 +15,10 @@
 //
 // Usage:
 //   vecstore_server --rocksdb_path=/path/to/db --grpc_addr=127.0.0.1:7100
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
-#include <chrono>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -44,7 +44,7 @@ void HandleSignal(int /*signum*/) {
 // or default_value if not present. Deliberately simple — no third-party
 // flag-parsing dependency for a handful of options.
 std::string ParseFlag(int argc, char** argv, const std::string& name,
-                       const std::string& default_value) {
+                      const std::string& default_value) {
   std::string prefix = "--" + name + "=";
   for (int i = 1; i < argc; ++i) {
     std::string arg(argv[i]);
@@ -105,8 +105,7 @@ int main(int argc, char** argv) {
     start = comma + 1;
   }
   if (index_dirs.empty()) {
-    index_dirs.push_back(
-        (std::filesystem::path(rocksdb_path).parent_path() / "index").string());
+    index_dirs.push_back((std::filesystem::path(rocksdb_path).parent_path() / "index").string());
   }
 
   // The chunk store's own directory is excluded from the allow-list by the service,
@@ -127,8 +126,7 @@ int main(int argc, char** argv) {
   // contain the store would otherwise let one Save() replace RocksDB's engine files
   // (C3 of docs/参考/code-review-2026-10-18.md).
   g_server = std::make_unique<stratum::vecstore::VecstoreGrpcServer>(
-      std::move(storage_or.value()), index_dirs, keepalive,
-      std::vector<std::string>{rocksdb_path});
+      std::move(storage_or.value()), index_dirs, keepalive, std::vector<std::string>{rocksdb_path});
 
   if (!g_server->Start(grpc_addr)) {
     std::cerr << "vecstore_server: failed to bind to " << grpc_addr << std::endl;
@@ -138,8 +136,8 @@ int main(int argc, char** argv) {
   std::signal(SIGINT, HandleSignal);
   std::signal(SIGTERM, HandleSignal);
 
-  std::cout << "vecstore_server: listening on " << grpc_addr
-            << ", rocksdb_path=" << rocksdb_path << ", index_dirs=";
+  std::cout << "vecstore_server: listening on " << grpc_addr << ", rocksdb_path=" << rocksdb_path
+            << ", index_dirs=";
   for (size_t i = 0; i < index_dirs.size(); ++i) {
     std::cout << (i == 0 ? "" : ",") << index_dirs[i];
   }

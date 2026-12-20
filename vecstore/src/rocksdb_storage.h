@@ -27,8 +27,7 @@ class RocksDBChunkStorage : public ChunkStorage {
   // Open opens (creating if necessary) a RocksDB database at path and
   // returns a ready-to-use RocksDBChunkStorage, or an error status if the
   // database could not be opened.
-  static absl::StatusOr<std::unique_ptr<RocksDBChunkStorage>> Open(
-      const std::string& path);
+  static absl::StatusOr<std::unique_ptr<RocksDBChunkStorage>> Open(const std::string& path);
 
   ~RocksDBChunkStorage() override = default;
 
@@ -38,11 +37,9 @@ class RocksDBChunkStorage : public ChunkStorage {
   RocksDBChunkStorage(RocksDBChunkStorage&&) = default;
   RocksDBChunkStorage& operator=(RocksDBChunkStorage&&) = default;
 
-  absl::Status Write(const std::string& key,
-                      const std::vector<float>& vector) override;
+  absl::Status Write(const std::string& key, const std::vector<float>& vector) override;
   absl::StatusOr<std::vector<float>> Read(const std::string& key) override;
-  absl::StatusOr<MultiReadResult> ReadMulti(
-      const std::vector<std::string>& keys) override;
+  absl::StatusOr<MultiReadResult> ReadMulti(const std::vector<std::string>& keys) override;
   absl::StatusOr<bool> Exists(const std::string& key) override;
   absl::Status Delete(const std::string& key) override;
   absl::Status DeleteByPrefix(const std::string& prefix) override;
@@ -50,8 +47,7 @@ class RocksDBChunkStorage : public ChunkStorage {
   absl::Status FlushWAL() override;
 
  private:
-  explicit RocksDBChunkStorage(std::unique_ptr<rocksdb::DB> db)
-      : db_(std::move(db)) {}
+  explicit RocksDBChunkStorage(std::unique_ptr<rocksdb::DB> db) : db_(std::move(db)) {}
 
   std::unique_ptr<rocksdb::DB> db_;
 };

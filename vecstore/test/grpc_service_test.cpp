@@ -22,8 +22,8 @@
 #include "faiss/IndexFlat.h"
 #include "faiss/IndexHNSW.h"
 #include "faiss/index_io.h"
-#include "gtest/gtest.h"
 #include "grpcpp/grpcpp.h"
+#include "gtest/gtest.h"
 #include "vecstore.grpc.pb.h"
 #include "vecstore/include/key_codec.h"
 #include "vecstore/src/grpc_service.h"
@@ -50,14 +50,13 @@ class GrpcServiceTest : public ::testing::Test {
     // The on-disk index RPCs are confined to this fixture's directory (M4 of
     // docs/参考/code-review-2026-09-24.md): with no allowed root every Save/Load is
     // refused — the point of the check, and it would make this fixture test nothing.
-    server_ = std::make_unique<VecstoreGrpcServer>(
-        std::move(storage_or.value()),
-        std::vector<std::string>{test_dir_.string()});
+    server_ = std::make_unique<VecstoreGrpcServer>(std::move(storage_or.value()),
+                                                   std::vector<std::string>{test_dir_.string()});
     int port = server_->StartOnLoopbackWithEphemeralPort();
     ASSERT_GT(port, 0) << "server failed to bind to a port";
 
     channel_ = grpc::CreateChannel("127.0.0.1:" + std::to_string(port),
-                                    grpc::InsecureChannelCredentials());
+                                   grpc::InsecureChannelCredentials());
     chunk_stub_ = ::vecstore::ChunkStorageService::NewStub(channel_);
     index_stub_ = ::vecstore::VectorIndexService::NewStub(channel_);
   }
@@ -137,10 +136,9 @@ TEST_F(GrpcServiceTest, ChunkStorageDeleteByPrefix) {
   ASSERT_TRUE(chunk_stub_->DeleteByPrefix(&del_ctx, del_req, &del_resp).ok());
 
   for (const auto& [key, want_exists] :
-       std::vector<std::pair<std::string, bool>>{
-           {EncodeKey("kbA", "c1"), false},
-           {EncodeKey("kbA", "c2"), false},
-           {EncodeKey("kbB", "c1"), true}}) {
+       std::vector<std::pair<std::string, bool>>{{EncodeKey("kbA", "c1"), false},
+                                                 {EncodeKey("kbA", "c2"), false},
+                                                 {EncodeKey("kbB", "c1"), true}}) {
     grpc::ClientContext ctx;
     ::vecstore::ExistsChunkRequest req;
     req.set_key(key);
@@ -920,8 +918,7 @@ TEST_F(GrpcServiceTest, LongBuildOfOneKeyDoesNotBlockSearchOnAnother) {
 // ---------------------------------------------------------------------------
 
 // FindArg returns the value of key in args, or nullptr when it is absent.
-const int* FindArg(const std::vector<std::pair<std::string, int>>& args,
-                   const char* key) {
+const int* FindArg(const std::vector<std::pair<std::string, int>>& args, const char* key) {
   for (const auto& arg : args) {
     if (arg.first == key) {
       return &arg.second;
@@ -943,13 +940,11 @@ const int* FindArg(const std::vector<std::pair<std::string, int>>& args,
 // belongs to this repository is the CHOICE — the numbers and their compatibility
 // bound — so those are what is asserted here.
 TEST(VecstoreKeepaliveTest, ServerAsksForAKeepaliveItsPeersCanLiveWith) {
-  const std::vector<std::pair<std::string, int>> defaults =
-      ServerKeepaliveArgs(ServerKeepalive{});
+  const std::vector<std::pair<std::string, int>> defaults = ServerKeepaliveArgs(ServerKeepalive{});
 
   const int* time_ms = FindArg(defaults, GRPC_ARG_KEEPALIVE_TIME_MS);
   const int* timeout_ms = FindArg(defaults, GRPC_ARG_KEEPALIVE_TIMEOUT_MS);
-  const int* permit_without_calls =
-      FindArg(defaults, GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS);
+  const int* permit_without_calls = FindArg(defaults, GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS);
   ASSERT_NE(time_ms, nullptr);
   ASSERT_NE(timeout_ms, nullptr);
   ASSERT_NE(permit_without_calls, nullptr);
@@ -1005,8 +1000,8 @@ TEST_F(GrpcServiceTest, SaveRefusesAPathInsideTheChunkStore) {
                             std::vector<std::string>{store.string()});
   int port = server.StartOnLoopbackWithEphemeralPort();
   ASSERT_GT(port, 0) << "server failed to bind to a port";
-  auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(port),
-                                     grpc::InsecureChannelCredentials());
+  auto channel =
+      grpc::CreateChannel("127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials());
   auto stub = ::vecstore::VectorIndexService::NewStub(channel);
 
   // Something real to save.

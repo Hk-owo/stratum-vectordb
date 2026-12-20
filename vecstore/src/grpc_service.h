@@ -30,27 +30,21 @@ class ChunkStorageServiceImpl final : public ::vecstore::ChunkStorageService::Se
  public:
   explicit ChunkStorageServiceImpl(ChunkStorage* storage) : storage_(storage) {}
 
-  grpc::Status Write(grpc::ServerContext* context,
-                      const ::vecstore::WriteChunkRequest* request,
-                      ::vecstore::WriteChunkResponse* response) override;
-  grpc::Status Read(grpc::ServerContext* context,
-                     const ::vecstore::ReadChunkRequest* request,
-                     ::vecstore::ReadChunkResponse* response) override;
-  grpc::Status Exists(grpc::ServerContext* context,
-                       const ::vecstore::ExistsChunkRequest* request,
-                       ::vecstore::ExistsChunkResponse* response) override;
-  grpc::Status Delete(grpc::ServerContext* context,
-                       const ::vecstore::DeleteChunkRequest* request,
-                       ::vecstore::DeleteChunkResponse* response) override;
+  grpc::Status Write(grpc::ServerContext* context, const ::vecstore::WriteChunkRequest* request,
+                     ::vecstore::WriteChunkResponse* response) override;
+  grpc::Status Read(grpc::ServerContext* context, const ::vecstore::ReadChunkRequest* request,
+                    ::vecstore::ReadChunkResponse* response) override;
+  grpc::Status Exists(grpc::ServerContext* context, const ::vecstore::ExistsChunkRequest* request,
+                      ::vecstore::ExistsChunkResponse* response) override;
+  grpc::Status Delete(grpc::ServerContext* context, const ::vecstore::DeleteChunkRequest* request,
+                      ::vecstore::DeleteChunkResponse* response) override;
   grpc::Status DeleteByPrefix(grpc::ServerContext* context,
-                               const ::vecstore::DeleteByPrefixRequest* request,
-                               ::vecstore::DeleteByPrefixResponse* response) override;
-  grpc::Status DiskUsage(grpc::ServerContext* context,
-                          const ::vecstore::DiskUsageRequest* request,
-                          ::vecstore::DiskUsageResponse* response) override;
-  grpc::Status FlushWAL(grpc::ServerContext* context,
-                         const ::vecstore::FlushWALRequest* request,
-                         ::vecstore::FlushWALResponse* response) override;
+                              const ::vecstore::DeleteByPrefixRequest* request,
+                              ::vecstore::DeleteByPrefixResponse* response) override;
+  grpc::Status DiskUsage(grpc::ServerContext* context, const ::vecstore::DiskUsageRequest* request,
+                         ::vecstore::DiskUsageResponse* response) override;
+  grpc::Status FlushWAL(grpc::ServerContext* context, const ::vecstore::FlushWALRequest* request,
+                        ::vecstore::FlushWALResponse* response) override;
 
  private:
   ChunkStorage* storage_;  // not owned; outlives this service
@@ -96,37 +90,29 @@ class VectorIndexServiceImpl final : public ::vecstore::VectorIndexService::Serv
         excluded_dirs_(std::move(excluded_dirs)),
         storage_(storage) {}
 
-  grpc::Status Build(grpc::ServerContext* context,
-                      const ::vecstore::BuildIndexRequest* request,
-                      ::vecstore::BuildIndexResponse* response) override;
-  grpc::Status AddChunks(grpc::ServerContext* context,
-                          const ::vecstore::AddChunksRequest* request,
-                          ::vecstore::AddChunksResponse* response) override;
-  grpc::Status Search(grpc::ServerContext* context,
-                       const ::vecstore::SearchIndexRequest* request,
-                       ::vecstore::SearchIndexResponse* response) override;
-  grpc::Status Save(grpc::ServerContext* context,
-                     const ::vecstore::SaveIndexRequest* request,
-                     ::vecstore::SaveIndexResponse* response) override;
-  grpc::Status Load(grpc::ServerContext* context,
-                     const ::vecstore::LoadIndexRequest* request,
-                     ::vecstore::LoadIndexResponse* response) override;
-  grpc::Status LoadForAppend(
-      grpc::ServerContext* context,
-      const ::vecstore::LoadIndexForAppendRequest* request,
-      ::vecstore::LoadIndexForAppendResponse* response) override;
+  grpc::Status Build(grpc::ServerContext* context, const ::vecstore::BuildIndexRequest* request,
+                     ::vecstore::BuildIndexResponse* response) override;
+  grpc::Status AddChunks(grpc::ServerContext* context, const ::vecstore::AddChunksRequest* request,
+                         ::vecstore::AddChunksResponse* response) override;
+  grpc::Status Search(grpc::ServerContext* context, const ::vecstore::SearchIndexRequest* request,
+                      ::vecstore::SearchIndexResponse* response) override;
+  grpc::Status Save(grpc::ServerContext* context, const ::vecstore::SaveIndexRequest* request,
+                    ::vecstore::SaveIndexResponse* response) override;
+  grpc::Status Load(grpc::ServerContext* context, const ::vecstore::LoadIndexRequest* request,
+                    ::vecstore::LoadIndexResponse* response) override;
+  grpc::Status LoadForAppend(grpc::ServerContext* context,
+                             const ::vecstore::LoadIndexForAppendRequest* request,
+                             ::vecstore::LoadIndexForAppendResponse* response) override;
   grpc::Status ExistsIndex(grpc::ServerContext* context,
-                            const ::vecstore::ExistsIndexRequest* request,
-                            ::vecstore::ExistsIndexResponse* response) override;
+                           const ::vecstore::ExistsIndexRequest* request,
+                           ::vecstore::ExistsIndexResponse* response) override;
   grpc::Status RemoveChunks(grpc::ServerContext* context,
                             const ::vecstore::RemoveChunksRequest* request,
                             ::vecstore::RemoveChunksResponse* response) override;
-  grpc::Status Reset(grpc::ServerContext* context,
-                      const ::vecstore::ResetIndexRequest* request,
-                      ::vecstore::ResetIndexResponse* response) override;
-  grpc::Status Drop(grpc::ServerContext* context,
-                     const ::vecstore::DropIndexRequest* request,
-                     ::vecstore::DropIndexResponse* response) override;
+  grpc::Status Reset(grpc::ServerContext* context, const ::vecstore::ResetIndexRequest* request,
+                     ::vecstore::ResetIndexResponse* response) override;
+  grpc::Status Drop(grpc::ServerContext* context, const ::vecstore::DropIndexRequest* request,
+                    ::vecstore::DropIndexResponse* response) override;
 
  private:
   using IndexKey = std::pair<std::string, int64_t>;  // (kb_id, version_id)
@@ -157,8 +143,7 @@ class VectorIndexServiceImpl final : public ::vecstore::VectorIndexService::Serv
   // gets an empty HNSWVectorIndex built with config (which is only applied at
   // construction). It must never REPLACE a resident instance — see
   // GetOrCreateLocked. mu_ is released before it returns, as in IndexFor.
-  std::shared_ptr<VectorIndex> GetOrCreate(const IndexKey& key,
-                                           const QuantizerConfig& config = {});
+  std::shared_ptr<VectorIndex> GetOrCreate(const IndexKey& key, const QuantizerConfig& config = {});
 
   // GetOrCreateForShape is GetOrCreate for a caller that names the shape it
   // needs (Build): a resident instance built with a different config is
@@ -279,8 +264,7 @@ struct ServerKeepalive {
 // what the server asks gRPC for is the part of this feature that belongs to us:
 // the behaviour itself was measured once with the probe above and is gRPC's to
 // keep.
-std::vector<std::pair<std::string, int>> ServerKeepaliveArgs(
-    const ServerKeepalive& keepalive);
+std::vector<std::pair<std::string, int>> ServerKeepaliveArgs(const ServerKeepalive& keepalive);
 
 // VecstoreGrpcServer owns a ChunkStorage, a VectorIndexServiceImpl, and a
 // real grpc::Server hosting both services.
@@ -294,9 +278,9 @@ class VecstoreGrpcServer {
   // keepalive is the policy above; the default is the value a deployment should
   // want (see ServerKeepalive for why).
   VecstoreGrpcServer(std::unique_ptr<ChunkStorage> storage,
-                     std::vector<std::string> index_dirs = {},
+                     const std::vector<std::string>& index_dirs = {},
                      ServerKeepalive keepalive = {},
-                     std::vector<std::string> excluded_dirs = {});
+                     const std::vector<std::string>& excluded_dirs = {});
   ~VecstoreGrpcServer();
 
   VecstoreGrpcServer(const VecstoreGrpcServer&) = delete;

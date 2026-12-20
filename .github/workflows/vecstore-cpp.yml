@@ -22,11 +22,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: C++ 架构边界检查
+        run: python3 scripts/check-cpp-arch.py
+
       - name: 安装系统依赖
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake \
+            clang-format clang-tidy \
             libprotobuf-dev protobuf-compiler protobuf-compiler-grpc \
             libgrpc++-dev \
             librocksdb-dev \
@@ -54,11 +58,20 @@ jobs:
 
       - name: 配置 Stratum vecstore
         run: cmake -B build -S vecstore \
+          -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
           -DFAISS_SOURCE_DIR="$HOME/faiss" \
           -DFAISS_BUILD_DIR="$HOME/faiss/build"
 
       - name: 构建
         run: cmake --build build -j"$(nproc)"
+
+      - name: C++ 格式检查 (clang-format)
+        run: clang-format --dry-run --Werror vecstore/include/*.h vecstore/src/*.h vecstore/src/*.cpp vecstore/cmd/*.cpp vecstore/test/*.cpp
+
+      - name: C++ 静态检查 (clang-tidy)
+        run: |
+          extra_inc="$(g++ -print-file-name=include)"
+          clang-tidy -p build --extra-arg="-I${extra_inc}" vecstore/src/*.cpp vecstore/cmd/*.cpp
 
       - name: 运行 ctest
         run: ctest --test-dir build --output-on-failure

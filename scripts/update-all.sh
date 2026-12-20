@@ -172,11 +172,13 @@ restart_process() {
 
   # 取第一个存活进程的原始参数(程序路径本身丢弃,第 2 段起为参数)
   local pid0="${live[0]}"
-  local args
-  args="$(tr '\0' ' ' < "/proc/$pid0/cmdline")"
-  args="${args#* }" # 去掉 argv[0]
+  local bin
+  bin="$BIN/$(basename "$pattern")"
+  local -a argv=() args=()
+  mapfile -d '' -t argv < "/proc/$pid0/cmdline"
+  args=("${argv[@]:1}")
 
-  echo "==> [重启] $name(PID ${live[*]})→ 用原参数重启: $BIN/$(basename "$pid0") $args"
+  echo "==> [重启] $name(PID ${live[*]})→ 用原参数重启: $bin ${args[*]}"
   kill "${live[@]}" 2>/dev/null || true
   # 等待旧进程真正退出(最多 5 秒)
   for _ in $(seq 1 50); do
@@ -188,7 +190,7 @@ restart_process() {
     sleep 0.1
   done
 
-  nohup "$BIN/$(basename "$pid0")" $args >"$LOG/$name.log" 2>&1 &
+  nohup "$bin" "${args[@]}" >"$LOG/$name.log" 2>&1 &
   disown 2>/dev/null || true
   echo "   → 已启动(日志:$LOG/$name.log,新 PID $!)"
   sleep 0.5

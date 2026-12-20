@@ -37,7 +37,6 @@ type fakeControlNode struct {
 	kbErr       error
 	versions    []*pb.VersionInfo
 	versionsErr error
-	deletedErr  error
 	clusterResp *pb.GetClusterStatusResponse
 
 	// The deletion log's answer, and an injectable failure for it.

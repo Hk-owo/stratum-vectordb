@@ -28,7 +28,6 @@ type fenceManager struct {
 	stageErr    error
 	installErr  error
 	serveErr    error
-	fenced      []string
 	acked       []string
 	staged      []MigrationStageReceipt
 	installed   []MigrationInstallReceipt

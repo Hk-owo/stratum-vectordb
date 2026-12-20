@@ -61,9 +61,8 @@ std::vector<ChunkVector> MakeCorpus(std::mt19937* rng) {
   return chunks;
 }
 
-void Measure(const char* name, const QuantizerConfig& cfg,
-             const fs::path& store_dir, const std::string& save_path,
-             const std::vector<ChunkVector>& chunks,
+void Measure(const char* name, const QuantizerConfig& cfg, const fs::path& store_dir,
+             const std::string& save_path, const std::vector<ChunkVector>& chunks,
              const std::vector<std::vector<float>>& queries) {
   auto storage_or = RocksDBChunkStorage::Open(store_dir.string());
   ASSERT_TRUE(storage_or.ok()) << storage_or.status();
@@ -79,8 +78,7 @@ void Measure(const char* name, const QuantizerConfig& cfg,
   ASSERT_TRUE(index.Save(save_path).ok());
 
   // Warm-up: prime the RocksDB block cache and the HNSW path.
-  auto warm = index.SearchWithRerank(storage, kb_id, queries[0], kTopK,
-                                     kCandidateN);
+  auto warm = index.SearchWithRerank(storage, kb_id, queries[0], kTopK, kCandidateN);
   ASSERT_TRUE(warm.ok()) << warm.status();
 
   auto t0 = std::chrono::steady_clock::now();
@@ -88,11 +86,11 @@ void Measure(const char* name, const QuantizerConfig& cfg,
   for (const auto& q : queries) {
     auto r = index.SearchWithRerank(storage, kb_id, q, kTopK, kCandidateN);
     ASSERT_TRUE(r.ok()) << r.status();
-    if (r.value().empty()) ++empty_results;
+    if (r.value().empty())
+      ++empty_results;
   }
   auto t1 = std::chrono::steady_clock::now();
-  const double ms =
-      std::chrono::duration<double, std::milli>(t1 - t0).count() / queries.size();
+  const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / queries.size();
   std::printf("latency,%s,%.4f,%d,%d\n", name, ms, kQueries, empty_results);
   std::fflush(stdout);
 }
@@ -107,8 +105,7 @@ TEST(LatencyBenchmark, DISABLED_CompareQueryLatencyQuantizedVsOff) {
   }
 
   const fs::path root = fs::temp_directory_path() /
-                        ("stratum_latbench_" +
-                         std::to_string(reinterpret_cast<uintptr_t>(this)));
+                        ("stratum_latbench_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
   fs::remove_all(root);
   fs::create_directories(root);
   std::printf("latency,type,avg_ms_per_query,n_queries,empty_results\n");

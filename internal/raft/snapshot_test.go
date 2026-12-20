@@ -105,11 +105,10 @@ func TestRaftNodeImpl_InstalledSnapshotIsPersisted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("serialize: %v", err)
 	}
-	idx := impl.raft.LastApplied()
 	if !waitForCond(t, 2*time.Second, func() bool { return impl.raft.LastApplied() > 0 }) {
 		t.Fatal("expected at least the no-op election entry to be applied")
 	}
-	idx = impl.raft.LastApplied()
+	idx := impl.raft.LastApplied()
 	term := impl.raft.Term()
 	impl.handleSnapshotMsg(kvraft.ApplyMsg{
 		IsSnapshot:    true,

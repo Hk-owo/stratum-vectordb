@@ -86,19 +86,17 @@ class HNSWVectorIndex : public VectorIndex {
   HNSWVectorIndex(const HNSWVectorIndex&) = delete;
   HNSWVectorIndex& operator=(const HNSWVectorIndex&) = delete;
 
-  absl::Status Build(const std::vector<ChunkVector>& chunks,
-                      MetricType metric) override;
+  absl::Status Build(const std::vector<ChunkVector>& chunks, MetricType metric) override;
   absl::Status AddChunks(const std::vector<ChunkVector>& chunks) override;
-  absl::StatusOr<std::vector<SearchResult>> Search(
-      const std::vector<float>& vector, int top_k) override;
-  absl::StatusOr<std::vector<SearchResult>> SearchCandidates(
-      const std::vector<float>& vector, int top_n) override;
+  absl::StatusOr<std::vector<SearchResult>> Search(const std::vector<float>& vector,
+                                                   int top_k) override;
+  absl::StatusOr<std::vector<SearchResult>> SearchCandidates(const std::vector<float>& vector,
+                                                             int top_n) override;
   // The default argument is repeated here (not just on the interface) because the
   // tests and the benchmarks call this through an HNSWVectorIndex*, where the
   // base declaration's default is not in scope.
   absl::StatusOr<std::vector<SearchResult>> SearchWithRerank(
-      ChunkStorage* storage, const std::string& kb_id,
-      const std::vector<float>& vector, int top_k,
+      ChunkStorage* storage, const std::string& kb_id, const std::vector<float>& vector, int top_k,
       int candidate_n, const CancelCheck& cancelled = {}) override;
   absl::Status Save(const std::string& path) override;
   absl::Status Load(const std::string& path) override;
@@ -123,8 +121,7 @@ class HNSWVectorIndex : public VectorIndex {
 
   // RemoveChunks drops the named chunks and compacts the storage (graph-free
   // shapes only, while open).
-  absl::StatusOr<size_t> RemoveChunks(
-      const std::vector<std::string>& chunk_ids) override;
+  absl::StatusOr<size_t> RemoveChunks(const std::vector<std::string>& chunk_ids) override;
 
   // state returns the current lifecycle state. Diagnostic / test helper.
   LifecycleState state() const;
@@ -169,15 +166,14 @@ class HNSWVectorIndex : public VectorIndex {
   // LoadLocked is the shared body of Load and LoadForAppend, leaving the
   // index in final_state (READY / BUILDING). op names the caller for error
   // messages.
-  absl::Status LoadLocked(const std::string& path, const char* op,
-                          LifecycleState final_state);
+  absl::Status LoadLocked(const std::string& path, const char* op, LifecycleState final_state);
 
   // ResetChunkIDTable / SetChunkIDTable are the only writers of
   // chunk_id_table_ (besides AddChunksLocked's append). build_known_set is
   // true only during BUILDING (Build / LoadForAppend / RemoveChunks) and false
   // on Load() so ready read-only indexes do not hold known_chunk_ids_.
   void ResetChunkIDTable();
-  void SetChunkIDTable(std::vector<std::string> chunk_ids, bool build_known_set);
+  void SetChunkIDTable(const std::vector<std::string>& chunk_ids, bool build_known_set);
 
   // IsGraphFreeLocked reports whether index_ holds a graph-free variant
   // (§8.6a). It reads the resident Faiss type, not config_: after a Load the
@@ -189,15 +185,13 @@ class HNSWVectorIndex : public VectorIndex {
   // in-memory Faiss index. Exact on a full-precision index, approximate
   // on a quantized one (used by both Search and SearchWithRerank).
   // Requires the caller to hold the shared lock.
-  absl::StatusOr<std::vector<SearchResult>> SearchTopN(
-      const std::vector<float>& vector, int top_n);
+  absl::StatusOr<std::vector<SearchResult>> SearchTopN(const std::vector<float>& vector, int top_n);
 
   // ExactScore computes the full-precision similarity between the raw
   // query vector and one stored vector under metric_, on the
   // "higher = more similar" scale used by the public API. Requires the
   // caller to hold the shared lock (reads metric_).
-  float ExactScore(const std::vector<float>& query,
-                   const std::vector<float>& stored) const;
+  float ExactScore(const std::vector<float>& query, const std::vector<float>& stored) const;
 
   mutable std::shared_mutex state_mu_;
   LifecycleState state_ = LifecycleState::kEmpty;

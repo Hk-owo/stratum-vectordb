@@ -342,7 +342,12 @@ mod tests {
         s.upsert_pending(record("b", "y")).expect("b");
         s.remove_pending("a").expect("remove");
 
-        let ids: Vec<_> = s.load_pending().expect("load").into_iter().map(|w| w.id).collect();
+        let ids: Vec<_> = s
+            .load_pending()
+            .expect("load")
+            .into_iter()
+            .map(|w| w.id)
+            .collect();
         assert_eq!(ids, vec!["b".to_string()]);
     }
 

@@ -42,8 +42,7 @@ class ChunkStorage {
   };
 
   // Write stores vector under key, overwriting any existing value.
-  virtual absl::Status Write(const std::string& key,
-                              const std::vector<float>& vector) = 0;
+  virtual absl::Status Write(const std::string& key, const std::vector<float>& vector) = 0;
 
   // Read returns the vector stored under key, or a NotFound status if no
   // such key exists.
@@ -55,8 +54,7 @@ class ChunkStorage {
   // base), read back their full-precision vectors for exact re-scoring.
   // Missing keys are collected in MultiReadResult::missing and skipped,
   // never fatal.
-  virtual absl::StatusOr<MultiReadResult> ReadMulti(
-      const std::vector<std::string>& keys) = 0;
+  virtual absl::StatusOr<MultiReadResult> ReadMulti(const std::vector<std::string>& keys) = 0;
 
   // Exists reports whether key is currently stored.
   virtual absl::StatusOr<bool> Exists(const std::string& key) = 0;

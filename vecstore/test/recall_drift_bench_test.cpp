@@ -92,11 +92,10 @@ struct Item {
 // center_scale 放大中心的取值范围，它就是"分布漂移"的旋钮：base 用 1.0，
 // delta 用更大的值表示新data落在训练分布之外 —— 对 SQ8 是超出训练时估出的
 // per-dim range（⇒ 截断），对 PQ 是落在 k-means centroid 的空档（⇒ 码字失配）。
-std::vector<Item> MakeClusterItems(const std::string& prefix, int n,
-                                   float center_scale, std::mt19937* rng) {
+std::vector<Item> MakeClusterItems(const std::string& prefix, int n, float center_scale,
+                                   std::mt19937* rng) {
   std::normal_distribution<float> noise(0.f, 1.f);
-  std::uniform_real_distribution<float> center(-8.f * center_scale,
-                                               8.f * center_scale);
+  std::uniform_real_distribution<float> center(-8.f * center_scale, 8.f * center_scale);
   std::vector<std::vector<float>> centers(kClusters, std::vector<float>(kDim));
   for (auto& c : centers) {
     for (auto& x : c) x = center(*rng);
@@ -133,10 +132,9 @@ std::vector<float> Normalized(const std::vector<float>& v) {
 }
 
 // BruteForceTopK 是精确的 ground truth：全量向量上的全精度 cosine top-K。
-std::vector<std::string> BruteForceTopK(
-    const std::vector<std::vector<float>>& corpus_norm,
-    const std::vector<std::string>& corpus_ids,
-    const std::vector<float>& query, int k) {
+std::vector<std::string> BruteForceTopK(const std::vector<std::vector<float>>& corpus_norm,
+                                        const std::vector<std::string>& corpus_ids,
+                                        const std::vector<float>& query, int k) {
   const std::vector<float> q = Normalized(query);
   std::vector<std::pair<float, size_t>> scored;
   scored.reserve(corpus_norm.size());
@@ -156,14 +154,15 @@ std::vector<std::string> BruteForceTopK(
   return ids;
 }
 
-double Recall(const std::vector<SearchResult>& got,
-              const std::vector<std::string>& gt, int k) {
+double Recall(const std::vector<SearchResult>& got, const std::vector<std::string>& gt, int k) {
   const size_t want = std::min<size_t>(gt.size(), static_cast<size_t>(k));
-  if (want == 0) return 0.0;
+  if (want == 0)
+    return 0.0;
   const std::unordered_set<std::string> g(gt.begin(), gt.end());
   size_t hit = 0;
   for (const auto& r : got) {
-    if (g.count(r.chunk_id)) ++hit;
+    if (g.count(r.chunk_id))
+      ++hit;
   }
   return static_cast<double>(std::min(hit, want)) / static_cast<double>(want);
 }
@@ -176,17 +175,17 @@ struct Acc {
 };
 
 void Accumulate([[maybe_unused]] HNSWVectorIndex* progressive,
-                [[maybe_unused]] HNSWVectorIndex* retrained,
-                [[maybe_unused]] HNSWVectorIndex* off, ChunkStorage* storage,
-                const std::string& kb_id,
+                [[maybe_unused]] HNSWVectorIndex* retrained, [[maybe_unused]] HNSWVectorIndex* off,
+                ChunkStorage* storage, const std::string& kb_id,
                 const std::vector<std::vector<float>>& queries,
-                const std::vector<std::vector<std::string>>& gts, int k,
-                int candidate_n, Acc* acc) {
+                const std::vector<std::vector<std::string>>& gts, int k, int candidate_n,
+                Acc* acc) {
   for (size_t i = 0; i < queries.size(); ++i) {
     auto a = progressive->SearchWithRerank(storage, kb_id, queries[i], k, candidate_n);
     auto b = retrained->SearchWithRerank(storage, kb_id, queries[i], k, candidate_n);
     auto c = off->SearchWithRerank(storage, kb_id, queries[i], k, candidate_n);
-    if (!a.ok() || !b.ok() || !c.ok()) continue;
+    if (!a.ok() || !b.ok() || !c.ok())
+      continue;
     acc->progressive += Recall(a.value(), gts[i], k);
     acc->retrained += Recall(b.value(), gts[i], k);
     acc->off += Recall(c.value(), gts[i], k);
@@ -194,7 +193,9 @@ void Accumulate([[maybe_unused]] HNSWVectorIndex* progressive,
   }
 }
 
-double Mean(double sum, int n) { return n == 0 ? 0.0 : sum / static_cast<double>(n); }
+double Mean(double sum, int n) {
+  return n == 0 ? 0.0 : sum / static_cast<double>(n);
+}
 
 // 量化类型矩阵。SQ_FP16 是免训练对照（§5）。
 std::vector<std::pair<const char*, QuantizerConfig>> TypeMatrix() {
@@ -220,8 +221,7 @@ TEST(RecallDriftBenchmark, DISABLED_QuantizerDriftVsRetrain) {
   std::mt19937 rng(20260917);
   const fs::path root =
       fs::temp_directory_path() /
-      ("stratum_recalldrift_" +
-       std::to_string(reinterpret_cast<uintptr_t>(this)));
+      ("stratum_recalldrift_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
   fs::remove_all(root);
   fs::create_directories(root);
 
@@ -323,18 +323,17 @@ TEST(RecallDriftBenchmark, DISABLED_QuantizerDriftVsRetrain) {
           const int candidate_n = kCandidateMultiple * k;
           Acc on_base;
           Acc on_delta;
-          Accumulate(&prog, &retr, &off, storage, kb_id, base_q, gt_base, k,
-                     candidate_n, &on_base);
-          Accumulate(&prog, &retr, &off, storage, kb_id, delta_q, gt_delta, k,
-                     candidate_n, &on_delta);
+          Accumulate(&prog, &retr, &off, storage, kb_id, base_q, gt_base, k, candidate_n, &on_base);
+          Accumulate(&prog, &retr, &off, storage, kb_id, delta_q, gt_delta, k, candidate_n,
+                     &on_delta);
 
           // 汇总：两类 query 等权（各 kQueries/2）。
           const double p = 0.5 * Mean(on_base.progressive, on_base.n) +
                            0.5 * Mean(on_delta.progressive, on_delta.n);
-          const double r = 0.5 * Mean(on_base.retrained, on_base.n) +
-                           0.5 * Mean(on_delta.retrained, on_delta.n);
-          const double o = 0.5 * Mean(on_base.off, on_base.n) +
-                           0.5 * Mean(on_delta.off, on_delta.n);
+          const double r =
+              0.5 * Mean(on_base.retrained, on_base.n) + 0.5 * Mean(on_delta.retrained, on_delta.n);
+          const double o =
+              0.5 * Mean(on_base.off, on_base.n) + 0.5 * Mean(on_delta.off, on_delta.n);
           std::printf(
               "recall,%s,spread=%.1f,ratio=%.2f,K=%d,cand_n=%d,"
               "progressive=%.4f,retrained=%.4f,drift_cost=%+.4f,koff=%.4f\n",
@@ -391,18 +390,16 @@ std::unique_ptr<faiss::Index> MakeBenchIndex(QuantizerType type) {
   std::unique_ptr<faiss::Index> idx;
   switch (type) {
     case QuantizerType::kSQ8:
-      idx = std::make_unique<faiss::IndexHNSWSQ>(
-          kDim, faiss::ScalarQuantizer::QT_8bit, kBenchM,
-          faiss::METRIC_INNER_PRODUCT);
+      idx = std::make_unique<faiss::IndexHNSWSQ>(kDim, faiss::ScalarQuantizer::QT_8bit, kBenchM,
+                                                 faiss::METRIC_INNER_PRODUCT);
       break;
     case QuantizerType::kSQFP16:
-      idx = std::make_unique<faiss::IndexHNSWSQ>(
-          kDim, faiss::ScalarQuantizer::QT_fp16, kBenchM,
-          faiss::METRIC_INNER_PRODUCT);
+      idx = std::make_unique<faiss::IndexHNSWSQ>(kDim, faiss::ScalarQuantizer::QT_fp16, kBenchM,
+                                                 faiss::METRIC_INNER_PRODUCT);
       break;
     case QuantizerType::kPQ:
-      idx = std::make_unique<faiss::IndexHNSWPQ>(
-          kDim, kBenchPqM, kBenchM, kBenchPqNBits, faiss::METRIC_INNER_PRODUCT);
+      idx = std::make_unique<faiss::IndexHNSWPQ>(kDim, kBenchPqM, kBenchM, kBenchPqNBits,
+                                                 faiss::METRIC_INNER_PRODUCT);
       break;
     case QuantizerType::kOffFlat:
       // harness 自检用：全精度、无码本（train 是 no-op）⇒ 候选覆盖应 ≈ 1.0。
@@ -428,9 +425,8 @@ std::vector<float> Flatten(const std::vector<std::vector<float>>& vs) {
 
 // BruteForceIds 用归一化内积给出精确 top-K 的**下标**。干净隔离这一组不需要
 // chunk store，候选与 GT 都只用位置索引对话，省掉 id 映射。
-std::vector<std::vector<int>> BruteForceIds(
-    const std::vector<std::vector<float>>& corpus_norm,
-    const std::vector<std::vector<float>>& queries, int k) {
+std::vector<std::vector<int>> BruteForceIds(const std::vector<std::vector<float>>& corpus_norm,
+                                            const std::vector<std::vector<float>>& queries, int k) {
   std::vector<std::vector<int>> out;
   out.reserve(queries.size());
   for (const auto& q : queries) {
@@ -455,11 +451,10 @@ std::vector<std::vector<int>> BruteForceIds(
 
 // CandidateRecall 度量候选覆盖：stage-1 取 candidate_n 个候选，看 GT@K 有几个
 // 落在里面。
-double CandidateRecall(faiss::Index* idx,
-                       const std::vector<std::vector<float>>& queries,
-                       const std::vector<std::vector<int>>& gt, int k,
-                       int candidate_n) {
-  if (queries.empty()) return 0.0;
+double CandidateRecall(faiss::Index* idx, const std::vector<std::vector<float>>& queries,
+                       const std::vector<std::vector<int>>& gt, int k, int candidate_n) {
+  if (queries.empty())
+    return 0.0;
   double acc = 0;
   std::vector<faiss::idx_t> labels(static_cast<size_t>(candidate_n));
   std::vector<float> distances(static_cast<size_t>(candidate_n));
@@ -469,15 +464,18 @@ double CandidateRecall(faiss::Index* idx,
     const std::unordered_set<int> want(gt[i].begin(), gt[i].end());
     std::unordered_set<int> got;
     for (int j = 0; j < candidate_n; ++j) {
-      if (labels[static_cast<size_t>(j)] < 0) break;  // faiss 用 -1 补齐
+      if (labels[static_cast<size_t>(j)] < 0)
+        break;  // faiss 用 -1 补齐
       got.insert(static_cast<int>(labels[static_cast<size_t>(j)]));
     }
     size_t hit = 0;
     for (int id : want) {
-      if (got.count(id)) ++hit;
+      if (got.count(id))
+        ++hit;
     }
     const size_t denom = std::min<size_t>(want.size(), static_cast<size_t>(k));
-    if (denom > 0) acc += static_cast<double>(hit) / static_cast<double>(denom);
+    if (denom > 0)
+      acc += static_cast<double>(hit) / static_cast<double>(denom);
   }
   return acc / static_cast<double>(queries.size());
 }

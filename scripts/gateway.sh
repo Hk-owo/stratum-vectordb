@@ -272,11 +272,13 @@ resolve_addrs() {
 # 去掉，服务站退回「全部节点同址」的单层假设，读请求于是悄悄走错节点——那正是服务站
 # 存在的理由。所以这里主动检测，不认识就重建。
 ensure_station_binary() {
-  if [[ -x "$STATION_BIN" ]] && ! "$STATION_BIN" -h 2>&1 | grep -q -- "-storage-nodes"; then
+  if [[ -x "$STATION_BIN" ]] && ! grep -q -- "-storage-nodes" < <("$STATION_BIN" -h 2>&1); then
     log "run/bin/stratum-router 过旧（不认识 -storage-nodes），重新构建 …"
     rm -f "$STATION_BIN"
   fi
-  [[ -x "$STATION_BIN" ]] && ((FORCE_BUILD == 0)) || build_station
+  if [[ ! -x "$STATION_BIN" ]] || ((FORCE_BUILD != 0)); then
+    build_station
+  fi
 }
 
 ensure_station() {
@@ -628,7 +630,7 @@ cmd_logs() {
     router|station) file="$LOG_DIR/router.log" ;;
     *) file="$LOG_DIR/$target.log" ;;
   esac
-  [[ -f "$file" ]] || die "没有日志文件 $file（现有：$(ls "$LOG_DIR" 2>/dev/null | tr '\n' ' '))"
+  [[ -f "$file" ]] || die "没有日志文件 $file（现有：$(find "$LOG_DIR" -maxdepth 1 -mindepth 1 -printf '%f ' 2>/dev/null))"
   if [[ "$FOLLOW" -eq 1 ]]; then tail -f -n "$LINES" "$file"; else tail -n "$LINES" "$file"; fi
 }
 

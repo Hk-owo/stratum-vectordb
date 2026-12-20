@@ -239,7 +239,7 @@ func bootstrapNode() *nodeBoot {
 		logger.Fatal("failed to open WAL", zap.String("path", walPath), zap.Error(err))
 	}
 
-	records, err := walImpl.Recover(nil)
+	records, err := walImpl.Recover(context.Background())
 	if err != nil {
 		logger.Fatal("WAL recovery scan failed", zap.Error(err))
 	}

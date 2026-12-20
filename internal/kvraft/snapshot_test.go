@@ -32,7 +32,6 @@ func TestSnapshot_LocalCompactionRoundTrip(t *testing.T) {
 		case msg := <-applyCh:
 			if msg.IsSnapshot {
 				snapMsg = msg
-				break
 			}
 		case <-deadline:
 			t.Fatalf("timed out waiting for snapshot request (proposed %d)", proposed)

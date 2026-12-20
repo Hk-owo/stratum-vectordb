@@ -44,7 +44,12 @@ jobs:
           fi
 
       - name: 静态检查 (go vet)
-        run: go vet ./...
+        run: go vet -tags=docker ./...
+
+      - name: Lint 与架构边界检查 (golangci-lint)
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.16.0
 
       - name: 构建
         run: go build ./...
@@ -112,6 +117,92 @@ jobs:
 
       - name: 竞态检测 (raft / kvraft / index)
         run: go test -race ./internal/kvraft/... ./internal/raft/... ./internal/index/... -timeout 300s -count=1
+
+  web:
+    name: Web 前端 Lint / 构建 / 测试
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: Lint 检查 (oxlint)
+        run: npm run lint
+
+      - name: 类型检查与构建
+        run: npm run build
+
+      - name: 单元测试
+        run: npm test
+
+  shellcheck:
+    name: Shell 脚本静态检查 (shellcheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 运行 shellcheck
+        run: shellcheck -x -P SCRIPTDIR -S info scripts/*.sh scripts/ops/*.sh integration/docker/entrypoint-storage.sh
+
+  rust:
+    name: Rust / Tauri Lint (fmt & clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Tauri Linux 系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-3-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "web/src-tauri -> target"
+
+      - name: 准备 frontendDist 占位目录
+        run: mkdir -p web/dist
+
+      - name: 格式检查 (rustfmt)
+        run: cargo fmt --manifest-path web/src-tauri/Cargo.toml --check
+
+      - name: 静态检查 (clippy)
+        run: cargo clippy --manifest-path web/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+  cpp-format:
+    name: C++ 格式检查 (clang-format)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 clang-format
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-format
+
+      - name: 检查 C++ 代码格式
+        run: clang-format --dry-run --Werror vecstore/include/*.h vecstore/src/*.h vecstore/src/*.cpp vecstore/cmd/*.cpp vecstore/test/*.cpp
+
+  cpp-arch:
+    name: C++ vecstore 架构边界检查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 检查头文件分层与循环依赖
+        run: python3 scripts/check-cpp-arch.py
 
   docker-integration:
     name: T4 两层 Docker 集群集成测试

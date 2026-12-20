@@ -77,7 +77,7 @@ for i in $(seq 1 "$ROUNDS"); do
   p95="$(sed -n 's/.* p95=\([0-9.]*\)ms.*/\1/p' <<<"$out")"
   p99="$(sed -n 's/.* p99=\([0-9.]*\)ms.*/\1/p' <<<"$out")"
   mean="$(sed -n 's/.* mean=\([0-9.]*\)ms.*/\1/p' <<<"$out")"
-  printf '%s %s %s %s %s\n' "$p50" "$p95" "$p99" "$mean" >>"$tmp"
+  printf '%s %s %s %s\n' "$p50" "$p95" "$p99" "$mean" >>"$tmp"
   printf 'round %-3s %3ss  load %-5s  p50=%-8s p95=%-8s p99=%-8s mean=%s\n' \
     "$i" "$elapsed" "$(cut -d' ' -f1 /proc/loadavg)" "$p50" "$p95" "$p99" "$mean"
 done

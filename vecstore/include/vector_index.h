@@ -57,8 +57,7 @@ class VectorIndex {
   // instance as a full rebuild (discarding any previously built state),
   // since each version's index is built exactly once per TriggerBuild
   // invocation.
-  virtual absl::Status Build(const std::vector<ChunkVector>& chunks,
-                              MetricType metric) = 0;
+  virtual absl::Status Build(const std::vector<ChunkVector>& chunks, MetricType metric) = 0;
 
   // AddChunks appends chunk vectors to the index. If the index has not yet
   // been built (or loaded), the first AddChunks call creates it using the
@@ -84,8 +83,8 @@ class VectorIndex {
   // index the scores are coarse-approximate and must NOT be surfaced to
   // callers as final scores — use SearchWithRerank instead, which reads
   // full-precision vectors back from the chunk store and re-scores.
-  virtual absl::StatusOr<std::vector<SearchResult>> Search(
-      const std::vector<float>& vector, int top_k) = 0;
+  virtual absl::StatusOr<std::vector<SearchResult>> Search(const std::vector<float>& vector,
+                                                           int top_k) = 0;
 
   // SearchCandidates is the coarse-retrieval stage of the two-stage
   // search: it returns up to top_n candidate chunk_ids (approximate for a
@@ -114,9 +113,8 @@ class VectorIndex {
   // (see CancelCheck). Implementations must treat a true check as "stop at the
   // next seam", not as "interrupt the call in flight".
   virtual absl::StatusOr<std::vector<SearchResult>> SearchWithRerank(
-      ChunkStorage* storage, const std::string& kb_id,
-      const std::vector<float>& vector, int top_k, int candidate_n,
-      const CancelCheck& /*cancelled*/ = {}) {
+      ChunkStorage* storage, const std::string& kb_id, const std::vector<float>& vector, int top_k,
+      int candidate_n, const CancelCheck& /*cancelled*/ = {}) {
     return Search(vector, top_k);
   }
 
@@ -166,8 +164,7 @@ class VectorIndex {
   // sealed index must be reopened with LoadForAppend first. This is what lets
   // §8.6(c)'s deletion path reclaim a graph-free index's dead vectors instead
   // of carrying them until a rebuild.
-  virtual absl::StatusOr<size_t> RemoveChunks(
-      const std::vector<std::string>& chunk_ids) = 0;
+  virtual absl::StatusOr<size_t> RemoveChunks(const std::vector<std::string>& chunk_ids) = 0;
 };
 
 }  // namespace vecstore

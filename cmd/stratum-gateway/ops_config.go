@@ -473,7 +473,7 @@ func (o *OpsConfig) writeStratumConfig() (string, error) {
 	doc.Node.RequireAuthenticated = s.RequireAuthenticated
 	doc.Node.StationSecret = s.StationSecret
 	for _, p := range s.Peers {
-		doc.Raft.Peers = append(doc.Raft.Peers, peerFile{ID: p.ID, Addr: p.Addr, ServiceAddr: p.ServiceAddr})
+		doc.Raft.Peers = append(doc.Raft.Peers, peerFile(p))
 	}
 	doc.Raft.HeartbeatIntervalMS = s.HeartbeatIntervalMS
 	doc.Raft.ElectionTimeoutMinMS = s.ElectionTimeoutMinMS

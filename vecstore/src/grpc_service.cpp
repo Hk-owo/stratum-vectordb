@@ -88,9 +88,9 @@ grpc::Status ToGrpcStatus(const absl::Status& s) {
 // gRPC discards whatever a cancelled handler returns; the point is the work that
 // did not happen.
 grpc::Status CancelledOnEntry(const char* rpc) {
-  return grpc::Status(grpc::StatusCode::CANCELLED,
-                      std::string("vecstore: ") + rpc +
-                          ": cancelled by the caller before any work started");
+  return grpc::Status(
+      grpc::StatusCode::CANCELLED,
+      std::string("vecstore: ") + rpc + ": cancelled by the caller before any work started");
 }
 
 MetricType FromProtoMetric(::vecstore::MetricTypeProto proto_metric) {
@@ -105,8 +105,8 @@ MetricType FromProtoMetric(::vecstore::MetricTypeProto proto_metric) {
   }
 }
 
-QuantizerConfig FromProtoQuantizer(::vecstore::QuantizerTypeProto proto_quantizer,
-                                   int pq_m, int pq_nbits) {
+QuantizerConfig FromProtoQuantizer(::vecstore::QuantizerTypeProto proto_quantizer, int pq_m,
+                                   int pq_nbits) {
   QuantizerConfig cfg;
   switch (proto_quantizer) {
     case ::vecstore::QUANTIZER_SQ8:
@@ -217,8 +217,8 @@ grpc::Status Guard(const char* rpc, F&& fn) {
   } catch (const std::exception& e) {
     return ToGrpcStatus(absl::InternalError(std::string("vecstore: ") + rpc + ": " + e.what()));
   } catch (...) {
-    return ToGrpcStatus(absl::InternalError(std::string("vecstore: ") + rpc +
-                                            ": unknown exception"));
+    return ToGrpcStatus(
+        absl::InternalError(std::string("vecstore: ") + rpc + ": unknown exception"));
   }
 }
 
@@ -229,8 +229,8 @@ grpc::Status Guard(const char* rpc, F&& fn) {
 // ---------------------------------------------------------------------------
 
 grpc::Status ChunkStorageServiceImpl::Write(grpc::ServerContext* context,
-                                             const ::vecstore::WriteChunkRequest* request,
-                                             ::vecstore::WriteChunkResponse* /*response*/) {
+                                            const ::vecstore::WriteChunkRequest* request,
+                                            ::vecstore::WriteChunkResponse* /*response*/) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("Write");
   }
@@ -241,8 +241,8 @@ grpc::Status ChunkStorageServiceImpl::Write(grpc::ServerContext* context,
 }
 
 grpc::Status ChunkStorageServiceImpl::Read(grpc::ServerContext* context,
-                                            const ::vecstore::ReadChunkRequest* request,
-                                            ::vecstore::ReadChunkResponse* response) {
+                                           const ::vecstore::ReadChunkRequest* request,
+                                           ::vecstore::ReadChunkResponse* response) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("Read");
   }
@@ -259,8 +259,8 @@ grpc::Status ChunkStorageServiceImpl::Read(grpc::ServerContext* context,
 }
 
 grpc::Status ChunkStorageServiceImpl::Exists(grpc::ServerContext* context,
-                                              const ::vecstore::ExistsChunkRequest* request,
-                                              ::vecstore::ExistsChunkResponse* response) {
+                                             const ::vecstore::ExistsChunkRequest* request,
+                                             ::vecstore::ExistsChunkResponse* response) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("Exists");
   }
@@ -275,8 +275,8 @@ grpc::Status ChunkStorageServiceImpl::Exists(grpc::ServerContext* context,
 }
 
 grpc::Status ChunkStorageServiceImpl::Delete(grpc::ServerContext* context,
-                                              const ::vecstore::DeleteChunkRequest* request,
-                                              ::vecstore::DeleteChunkResponse* /*response*/) {
+                                             const ::vecstore::DeleteChunkRequest* request,
+                                             ::vecstore::DeleteChunkResponse* /*response*/) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("Delete");
   }
@@ -304,9 +304,9 @@ grpc::Status ChunkStorageServiceImpl::DeleteByPrefix(
   });
 }
 
-grpc::Status ChunkStorageServiceImpl::DiskUsage(
-    grpc::ServerContext* context, const ::vecstore::DiskUsageRequest* /*request*/,
-    ::vecstore::DiskUsageResponse* response) {
+grpc::Status ChunkStorageServiceImpl::DiskUsage(grpc::ServerContext* context,
+                                                const ::vecstore::DiskUsageRequest* /*request*/,
+                                                ::vecstore::DiskUsageResponse* response) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("DiskUsage");
   }
@@ -331,9 +331,9 @@ grpc::Status ChunkStorageServiceImpl::DiskUsage(
 // gives up does not make the flush unnecessary — the bytes are already written
 // and the caller's next step depends on their durability — and gRPC would let
 // this handler run to completion regardless.
-grpc::Status ChunkStorageServiceImpl::FlushWAL(
-    grpc::ServerContext* context, const ::vecstore::FlushWALRequest* /*request*/,
-    ::vecstore::FlushWALResponse* /*response*/) {
+grpc::Status ChunkStorageServiceImpl::FlushWAL(grpc::ServerContext* context,
+                                               const ::vecstore::FlushWALRequest* /*request*/,
+                                               ::vecstore::FlushWALResponse* /*response*/) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("FlushWAL");
   }
@@ -357,8 +357,7 @@ namespace {
 // division by zero — undefined behaviour, and on x86 a SIGFPE. That is a
 // signal, not a std::exception, so the try/catch that guards the faiss calls
 // cannot intercept it and the process dies.
-absl::Status ValidateChunkVectors(const std::vector<ChunkVector>& chunks,
-                                  const char* rpc) {
+absl::Status ValidateChunkVectors(const std::vector<ChunkVector>& chunks, const char* rpc) {
   for (const auto& c : chunks) {
     if (c.vector.empty()) {
       return absl::InvalidArgumentError(
@@ -377,8 +376,7 @@ std::shared_ptr<VectorIndex> VectorIndexServiceImpl::GetOrCreateLocked(
   if (it != indexes_.end()) {
     return it->second;
   }
-  auto inserted =
-      indexes_.emplace(key, std::make_shared<HNSWVectorIndex>(config));
+  auto inserted = indexes_.emplace(key, std::make_shared<HNSWVectorIndex>(config));
   return inserted.first->second;
 }
 
@@ -400,8 +398,7 @@ std::shared_ptr<VectorIndex> VectorIndexServiceImpl::GetOrCreateForShapeLocked(
     it->second = std::make_shared<HNSWVectorIndex>(config);
     return it->second;
   }
-  auto inserted =
-      indexes_.emplace(key, std::make_shared<HNSWVectorIndex>(config));
+  auto inserted = indexes_.emplace(key, std::make_shared<HNSWVectorIndex>(config));
   return inserted.first->second;
 }
 
@@ -418,8 +415,8 @@ std::shared_ptr<VectorIndex> VectorIndexServiceImpl::IndexFor(const IndexKey& ke
   return it->second;
 }
 
-std::shared_ptr<VectorIndex> VectorIndexServiceImpl::GetOrCreate(
-    const IndexKey& key, const QuantizerConfig& config) {
+std::shared_ptr<VectorIndex> VectorIndexServiceImpl::GetOrCreate(const IndexKey& key,
+                                                                 const QuantizerConfig& config) {
   std::lock_guard<std::mutex> lock(mu_);
   return GetOrCreateLocked(key, config);
 }
@@ -431,8 +428,8 @@ std::shared_ptr<VectorIndex> VectorIndexServiceImpl::GetOrCreateForShape(
 }
 
 grpc::Status VectorIndexServiceImpl::Build(grpc::ServerContext* context,
-                                            const ::vecstore::BuildIndexRequest* request,
-                                            ::vecstore::BuildIndexResponse* response) {
+                                           const ::vecstore::BuildIndexRequest* request,
+                                           ::vecstore::BuildIndexResponse* response) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("Build");
   }
@@ -447,8 +444,8 @@ grpc::Status VectorIndexServiceImpl::Build(grpc::ServerContext* context,
     }
 
     IndexKey key{request->kb_id(), request->version_id()};
-    const QuantizerConfig config = FromProtoQuantizer(
-        request->quantizer(), request->pq_m(), request->pq_nbits());
+    const QuantizerConfig config =
+        FromProtoQuantizer(request->quantizer(), request->pq_m(), request->pq_nbits());
     if (const absl::Status bad = ValidateChunkVectors(chunks, "Build"); !bad.ok()) {
       return ToGrpcStatus(bad);
     }
@@ -468,8 +465,8 @@ grpc::Status VectorIndexServiceImpl::Build(grpc::ServerContext* context,
 }
 
 grpc::Status VectorIndexServiceImpl::AddChunks(grpc::ServerContext* context,
-                                                const ::vecstore::AddChunksRequest* request,
-                                                ::vecstore::AddChunksResponse* response) {
+                                               const ::vecstore::AddChunksRequest* request,
+                                               ::vecstore::AddChunksResponse* response) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("AddChunks");
   }
@@ -491,15 +488,15 @@ grpc::Status VectorIndexServiceImpl::AddChunks(grpc::ServerContext* context,
     absl::Status status = index->AddChunks(chunks);
     if (!status.ok()) {
       return ToGrpcStatus(status);
-  }
+    }
     response->set_mem_bytes(index->EstimatedMemoryBytes());
     return grpc::Status::OK;
   });
 }
 
 grpc::Status VectorIndexServiceImpl::Search(grpc::ServerContext* context,
-                                             const ::vecstore::SearchIndexRequest* request,
-                                             ::vecstore::SearchIndexResponse* response) {
+                                            const ::vecstore::SearchIndexRequest* request,
+                                            ::vecstore::SearchIndexResponse* response) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("Search");
   }
@@ -513,34 +510,34 @@ grpc::Status VectorIndexServiceImpl::Search(grpc::ServerContext* context,
     std::shared_ptr<VectorIndex> index = IndexFor(key);
     if (index == nullptr) {
       return grpc::Status(grpc::StatusCode::NOT_FOUND,
-                           "no index built or loaded for kb_id=" + request->kb_id() +
-                               " version_id=" + std::to_string(request->version_id()));
+                          "no index built or loaded for kb_id=" + request->kb_id() +
+                              " version_id=" + std::to_string(request->version_id()));
     }
 
     std::vector<float> query(request->vector().begin(), request->vector().end());
-  // Two-stage search: full-precision indexes resolve exactly in memory
-  // (no disk reads); quantized indexes coarse-search candidate_n
-  // candidates, read their full-precision vectors back from the chunk
-  // store, and re-rank (SearchWithRerank). candidate_n == 0 falls back to
-  // the server-side default.
-  //
-  // Both numbers size allocations downstream (candidate_n the rerank's
-  // distance/label buffers, top_k the result set) and both arrive from the wire, so
-  // both are clamped here (M3 of docs/参考/code-review-2026-09-24.md). Before this, a
-  // candidate_n of 2^31-1 was taken at face value: ~8 GB of floats plus as much
-  // again in labels, allocated in a handler whose bad_alloc escapes to
-  // std::terminate — a remote kill from one request.
-  const int top_k = ClampTopK(request->top_k());
-  const int requested_candidates = ClampCandidateN(request->candidate_n());
-  const int candidate_n = requested_candidates > 0 ? requested_candidates : CandidateCountFor(top_k);
-  // The cancellation check travels INTO the two-stage search: the rerank reads up
-  // to candidate_n full-precision vectors back from the chunk store, and a caller
-  // that has gone away should not be paying for that (see CancelCheck in
-  // vector_index.h). The handler's own check above only covers "already gone
-  // before we started"; this one covers going away while the search runs.
-  auto result = index->SearchWithRerank(
-      storage_, request->kb_id(), query, top_k, candidate_n,
-      [context]() -> bool { return context->IsCancelled(); });
+    // Two-stage search: full-precision indexes resolve exactly in memory
+    // (no disk reads); quantized indexes coarse-search candidate_n
+    // candidates, read their full-precision vectors back from the chunk
+    // store, and re-rank (SearchWithRerank). candidate_n == 0 falls back to
+    // the server-side default.
+    //
+    // Both numbers size allocations downstream (candidate_n the rerank's
+    // distance/label buffers, top_k the result set) and both arrive from the wire, so
+    // both are clamped here (M3 of docs/参考/code-review-2026-09-24.md). Before this, a
+    // candidate_n of 2^31-1 was taken at face value: ~8 GB of floats plus as much
+    // again in labels, allocated in a handler whose bad_alloc escapes to
+    // std::terminate — a remote kill from one request.
+    const int top_k = ClampTopK(request->top_k());
+    const int requested_candidates = ClampCandidateN(request->candidate_n());
+    const int candidate_n =
+        requested_candidates > 0 ? requested_candidates : CandidateCountFor(top_k);
+    // The cancellation check travels INTO the two-stage search: the rerank reads up
+    // to candidate_n full-precision vectors back from the chunk store, and a caller
+    // that has gone away should not be paying for that (see CancelCheck in
+    // vector_index.h). The handler's own check above only covers "already gone
+    // before we started"; this one covers going away while the search runs.
+    auto result = index->SearchWithRerank(storage_, request->kb_id(), query, top_k, candidate_n,
+                                          [context]() -> bool { return context->IsCancelled(); });
     if (!result.ok()) {
       return ToGrpcStatus(result.status());
     }
@@ -554,16 +551,16 @@ grpc::Status VectorIndexServiceImpl::Search(grpc::ServerContext* context,
 }
 
 grpc::Status VectorIndexServiceImpl::Save(grpc::ServerContext* context,
-                                           const ::vecstore::SaveIndexRequest* request,
-                                           ::vecstore::SaveIndexResponse* /*response*/) {
+                                          const ::vecstore::SaveIndexRequest* request,
+                                          ::vecstore::SaveIndexResponse* /*response*/) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("Save");
   }
   return Guard("Save", [&] {
     std::string why;
     if (!IndexPathAllowed(request->path(), &why)) {
-      return ToGrpcStatus(absl::InvalidArgumentError(
-          std::string("vecstore: Save: ") + why + ": " + request->path()));
+      return ToGrpcStatus(absl::InvalidArgumentError(std::string("vecstore: Save: ") + why + ": " +
+                                                     request->path()));
     }
     IndexKey key{request->kb_id(), request->version_id()};
     // Save's work — write_index, the CRC pass over the file, the rename and the
@@ -571,24 +568,24 @@ grpc::Status VectorIndexServiceImpl::Save(grpc::ServerContext* context,
     std::shared_ptr<VectorIndex> index = IndexFor(key);
     if (index == nullptr) {
       return grpc::Status(grpc::StatusCode::NOT_FOUND,
-                           "no index built or loaded for kb_id=" + request->kb_id() +
-                               " version_id=" + std::to_string(request->version_id()));
+                          "no index built or loaded for kb_id=" + request->kb_id() +
+                              " version_id=" + std::to_string(request->version_id()));
     }
     return ToGrpcStatus(index->Save(request->path()));
   });
 }
 
 grpc::Status VectorIndexServiceImpl::Load(grpc::ServerContext* context,
-                                           const ::vecstore::LoadIndexRequest* request,
-                                           ::vecstore::LoadIndexResponse* response) {
+                                          const ::vecstore::LoadIndexRequest* request,
+                                          ::vecstore::LoadIndexResponse* response) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("Load");
   }
   return Guard("Load", [&] {
     std::string why;
     if (!IndexPathAllowed(request->path(), &why)) {
-      return ToGrpcStatus(absl::InvalidArgumentError(
-          std::string("vecstore: Load: ") + why + ": " + request->path()));
+      return ToGrpcStatus(absl::InvalidArgumentError(std::string("vecstore: Load: ") + why + ": " +
+                                                     request->path()));
     }
     IndexKey key{request->kb_id(), request->version_id()};
     std::shared_ptr<VectorIndex> index = GetOrCreate(key);
@@ -601,8 +598,7 @@ grpc::Status VectorIndexServiceImpl::Load(grpc::ServerContext* context,
 }
 
 grpc::Status VectorIndexServiceImpl::LoadForAppend(
-    grpc::ServerContext* context,
-    const ::vecstore::LoadIndexForAppendRequest* request,
+    grpc::ServerContext* context, const ::vecstore::LoadIndexForAppendRequest* request,
     ::vecstore::LoadIndexForAppendResponse* response) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("LoadForAppend");
@@ -610,8 +606,8 @@ grpc::Status VectorIndexServiceImpl::LoadForAppend(
   return Guard("LoadForAppend", [&] {
     std::string why;
     if (!IndexPathAllowed(request->path(), &why)) {
-      return ToGrpcStatus(absl::InvalidArgumentError(
-          std::string("vecstore: LoadForAppend: ") + why + ": " + request->path()));
+      return ToGrpcStatus(absl::InvalidArgumentError(std::string("vecstore: LoadForAppend: ") +
+                                                     why + ": " + request->path()));
     }
     // The object belongs to (kb_id, version_id) — the version being built —
     // while `path` names the base artifact it starts from (§8.6c). No config
@@ -632,23 +628,23 @@ grpc::Status VectorIndexServiceImpl::LoadForAppend(
 }
 
 grpc::Status VectorIndexServiceImpl::ExistsIndex(grpc::ServerContext* context,
-                                                  const ::vecstore::ExistsIndexRequest* request,
-                                                  ::vecstore::ExistsIndexResponse* response) {
+                                                 const ::vecstore::ExistsIndexRequest* request,
+                                                 ::vecstore::ExistsIndexResponse* response) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("ExistsIndex");
   }
   return Guard("ExistsIndex", [&] {
     std::string why;
     if (!IndexPathAllowed(request->path(), &why)) {
-      return ToGrpcStatus(absl::InvalidArgumentError(
-          std::string("vecstore: ExistsIndex: ") + why + ": " + request->path()));
+      return ToGrpcStatus(absl::InvalidArgumentError(std::string("vecstore: ExistsIndex: ") + why +
+                                                     ": " + request->path()));
     }
     // Stateless: inspect the filesystem only. A persisted index consists of
     // the Faiss file plus the .ids sidecar — both must exist for Load to
     // succeed (see HNSWVectorIndex::Load). This answers correctly even right
     // after this process restarted, when indexes_ is empty but the on-disk
     // files from a previous run are still there.
-    const std::string path = request->path();
+    const std::string& path = request->path();
     response->set_exists(FileExists(path) && FileExists(path + ".ids"));
     return grpc::Status::OK;
   });
@@ -657,7 +653,7 @@ grpc::Status VectorIndexServiceImpl::ExistsIndex(grpc::ServerContext* context,
 // FileExists reports whether path exists and is a regular file. Used by
 // ExistsIndex.
 bool VectorIndexServiceImpl::FileExists(const std::string& path) {
-  struct stat st {};
+  struct stat st{};
   return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
@@ -722,10 +718,9 @@ bool VectorIndexServiceImpl::IndexPathAllowed(const std::string& path, std::stri
   return false;
 }
 
-grpc::Status VectorIndexServiceImpl::RemoveChunks(
-    grpc::ServerContext* context,
-    const ::vecstore::RemoveChunksRequest* request,
-    ::vecstore::RemoveChunksResponse* response) {
+grpc::Status VectorIndexServiceImpl::RemoveChunks(grpc::ServerContext* context,
+                                                  const ::vecstore::RemoveChunksRequest* request,
+                                                  ::vecstore::RemoveChunksResponse* response) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("RemoveChunks");
   }
@@ -752,8 +747,8 @@ grpc::Status VectorIndexServiceImpl::RemoveChunks(
 }
 
 grpc::Status VectorIndexServiceImpl::Reset(grpc::ServerContext* context,
-                                            const ::vecstore::ResetIndexRequest* request,
-                                            ::vecstore::ResetIndexResponse* /*response*/) {
+                                           const ::vecstore::ResetIndexRequest* request,
+                                           ::vecstore::ResetIndexResponse* /*response*/) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("Reset");
   }
@@ -768,8 +763,8 @@ grpc::Status VectorIndexServiceImpl::Reset(grpc::ServerContext* context,
 }
 
 grpc::Status VectorIndexServiceImpl::Drop(grpc::ServerContext* context,
-                                           const ::vecstore::DropIndexRequest* request,
-                                           ::vecstore::DropIndexResponse* /*response*/) {
+                                          const ::vecstore::DropIndexRequest* request,
+                                          ::vecstore::DropIndexResponse* /*response*/) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("Drop");
   }
@@ -797,8 +792,7 @@ grpc::Status VectorIndexServiceImpl::Drop(grpc::ServerContext* context,
 // VecstoreGrpcServer
 // ---------------------------------------------------------------------------
 
-std::vector<std::pair<std::string, int>> ServerKeepaliveArgs(
-    const ServerKeepalive& keepalive) {
+std::vector<std::pair<std::string, int>> ServerKeepaliveArgs(const ServerKeepalive& keepalive) {
   // The pairs are (arg name, value) in the order gRPC expects to receive them;
   // the two constants come from grpc/grpc.h (the C core's channel-argument names,
   // which is where the C++ ChannelArguments' keys come from too).
@@ -817,17 +811,18 @@ std::vector<std::pair<std::string, int>> ServerKeepaliveArgs(
 }
 
 VecstoreGrpcServer::VecstoreGrpcServer(std::unique_ptr<ChunkStorage> storage,
-                                       std::vector<std::string> index_dirs,
+                                       const std::vector<std::string>& index_dirs,
                                        ServerKeepalive keepalive,
-                                       std::vector<std::string> excluded_dirs)
+                                       const std::vector<std::string>& excluded_dirs)
     : storage_(std::move(storage)),
       chunk_service_(std::make_unique<ChunkStorageServiceImpl>(storage_.get())),
-      index_service_(std::make_unique<VectorIndexServiceImpl>(storage_.get(),
-                                                              NormalizeIndexDirs(index_dirs),
-                                                              NormalizeIndexDirs(excluded_dirs))),
+      index_service_(std::make_unique<VectorIndexServiceImpl>(
+          storage_.get(), NormalizeIndexDirs(index_dirs), NormalizeIndexDirs(excluded_dirs))),
       keepalive_(keepalive) {}
 
-VecstoreGrpcServer::~VecstoreGrpcServer() { Shutdown(); }
+VecstoreGrpcServer::~VecstoreGrpcServer() {
+  Shutdown();
+}
 
 bool VecstoreGrpcServer::Start(const std::string& address) {
   grpc::ServerBuilder builder;

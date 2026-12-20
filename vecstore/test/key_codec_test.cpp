@@ -23,8 +23,7 @@ TEST(KeyCodecTest, EncodeKeyMatchesGoRule) {
 TEST(KeyCodecTest, EncodeKeyWithTypicalChunkId) {
   // kb_id "kb-abc" (length 6): 00 00 00 06 'k''b''-''a''b''c' (10 bytes)
   // + chunk_id "chunk-0" (7 bytes): 17 bytes total.
-  EXPECT_EQ(EncodeKey("kb-abc", "chunk-0"),
-            std::string("\x00\x00\x00\x06kb-abcchunk-0", 17));
+  EXPECT_EQ(EncodeKey("kb-abc", "chunk-0"), std::string("\x00\x00\x00\x06kb-abcchunk-0", 17));
 }
 
 TEST(KeyCodecTest, EncodeKBPrefixIsKeyPrefixAndLengthPrefixed) {
@@ -42,10 +41,8 @@ TEST(KeyCodecTest, EncodeKeyPrefixPreventsPrefixCollision) {
   // longer kb_id that happens to start with the same characters: the
   // 4-byte length prefix differs ("kb" → length 2, "kb-longer" → 9).
   EXPECT_EQ(EncodeKBPrefix("kb"), std::string("\x00\x00\x00\x02kb", 6));
-  EXPECT_EQ(EncodeKBPrefix("kb-longer").substr(0, 4),
-            std::string("\x00\x00\x00\x09", 4));
-  EXPECT_NE(EncodeKey("kb-longer", "1").substr(0, 7),
-            std::string("\x00\x00\x00\x02kb", 6));
+  EXPECT_EQ(EncodeKBPrefix("kb-longer").substr(0, 4), std::string("\x00\x00\x00\x09", 4));
+  EXPECT_NE(EncodeKey("kb-longer", "1").substr(0, 7), std::string("\x00\x00\x00\x02kb", 6));
 }
 
 }  // namespace

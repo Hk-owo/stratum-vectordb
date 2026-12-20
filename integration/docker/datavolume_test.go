@@ -118,20 +118,6 @@ func genDataVolumeDocs(n, targetRunes int) []docUnit {
 	return docs
 }
 
-// duBytes returns the recursive byte size of a path on the host filesystem
-// (used for the shared vecstore RocksDB directory).
-func duBytes(path string) (int64, error) {
-	out, err := exec.Command("du", "-sb", path).CombinedOutput()
-	if err != nil {
-		return 0, fmt.Errorf("du %s: %w\n%s", path, err, out)
-	}
-	fields := strings.Fields(string(out))
-	if len(fields) < 1 {
-		return 0, fmt.Errorf("du %s: unexpected output %q", path, out)
-	}
-	return strconv.ParseInt(fields[0], 10, 64)
-}
-
 // duNodeBytes returns the recursive byte size of a path inside a running
 // node container. The cluster is started by scripts/cluster.sh --topology single with
 // plain `docker run` (no compose project), so plain `docker exec` is used.

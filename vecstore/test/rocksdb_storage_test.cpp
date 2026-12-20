@@ -28,8 +28,9 @@ class RocksDBChunkStorageTest : public ::testing::Test {
  protected:
   void SetUp() override {
     test_dir_ = fs::temp_directory_path() /
-                ("stratum_rocksdb_test_" + std::to_string(::testing::UnitTest::GetInstance()->random_seed()) +
-                 "_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
+                ("stratum_rocksdb_test_" +
+                 std::to_string(::testing::UnitTest::GetInstance()->random_seed()) + "_" +
+                 std::to_string(reinterpret_cast<uintptr_t>(this)));
     fs::remove_all(test_dir_);
 
     auto storage_or = RocksDBChunkStorage::Open(test_dir_.string());

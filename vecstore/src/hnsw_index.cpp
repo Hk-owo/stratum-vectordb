@@ -135,8 +135,7 @@ absl::StatusOr<uint32_t> Crc32OfFile(const std::string& path) {
     in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
     const std::streamsize n = in.gcount();
     if (n > 0) {
-      crc = absl::ExtendCrc32c(
-          crc, absl::string_view(buf.data(), static_cast<size_t>(n)));
+      crc = absl::ExtendCrc32c(crc, absl::string_view(buf.data(), static_cast<size_t>(n)));
     }
   }
   if (in.bad()) {
@@ -184,14 +183,17 @@ faiss::MetricType ToFaissMetric(MetricType metric) {
 void NormalizeInPlace(std::vector<float>* vec) {
   double sum_sq = 0;
   for (float x : *vec) sum_sq += static_cast<double>(x) * x;
-  if (sum_sq == 0) return;
+  if (sum_sq == 0)
+    return;
   double norm = std::sqrt(sum_sq);
   for (float& x : *vec) x = static_cast<float>(x / norm);
 }
 
 int HexVal(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return 10 + (c - 'a');
   return -1;
 }
 
@@ -292,16 +294,14 @@ int64_t HNSWVectorIndex::ChunkIDTable::MemoryBytes() const {
   if (hex_mode_) {
     return static_cast<int64_t>(hex_bytes_.capacity());
   }
-  return static_cast<int64_t>(arena_.capacity() +
-                              offsets_.capacity() * sizeof(uint32_t));
+  return static_cast<int64_t>(arena_.capacity() + offsets_.capacity() * sizeof(uint32_t));
 }
 
 HNSWVectorIndex::HNSWVectorIndex() = default;
 
 HNSWVectorIndex::HNSWVectorIndex(QuantizerConfig config) : config_(config) {}
 
-absl::Status HNSWVectorIndex::Build(const std::vector<ChunkVector>& chunks,
-                                     MetricType metric) {
+absl::Status HNSWVectorIndex::Build(const std::vector<ChunkVector>& chunks, MetricType metric) {
   // Build = full rebuild: whatever the previous state (EMPTY / BUILDING /
   // READY), reset first, then (re)start the BUILDING phase.
   std::lock_guard<std::shared_mutex> write_lock(state_mu_);
@@ -334,8 +334,7 @@ absl::Status HNSWVectorIndex::AddChunks(const std::vector<ChunkVector>& chunks) 
   }
 }
 
-absl::Status HNSWVectorIndex::AddChunksLocked(
-    const std::vector<ChunkVector>& chunks) {
+absl::Status HNSWVectorIndex::AddChunksLocked(const std::vector<ChunkVector>& chunks) {
   if (chunks.empty()) {
     return absl::OkStatus();
   }
@@ -367,32 +366,30 @@ absl::Status HNSWVectorIndex::AddChunksLocked(
     // SQ/PQ variants when configured), then fall through to append this
     // batch.
     if (config_.type == QuantizerType::kPQ &&
-        (config_.pq_m <= 0 || config_.pq_nbits <= 0 ||
-         dim % config_.pq_m != 0)) {
+        (config_.pq_m <= 0 || config_.pq_nbits <= 0 || dim % config_.pq_m != 0)) {
       return absl::InvalidArgumentError(
           "hnsw_index: AddChunks: PQ requires pq_m > 0, pq_nbits > 0, and "
           "dim % pq_m == 0");
     }
     switch (config_.type) {
       case QuantizerType::kOff:
-        index_ = std::make_unique<faiss::IndexHNSWFlat>(
-            dim, kM, ToFaissMetric(metric_));
+        index_ = std::make_unique<faiss::IndexHNSWFlat>(dim, kM, ToFaissMetric(metric_));
         break;
       case QuantizerType::kSQ8:
-        index_ = std::make_unique<faiss::IndexHNSWSQ>(
-            dim, faiss::ScalarQuantizer::QT_8bit, kM, ToFaissMetric(metric_));
+        index_ = std::make_unique<faiss::IndexHNSWSQ>(dim, faiss::ScalarQuantizer::QT_8bit, kM,
+                                                      ToFaissMetric(metric_));
         break;
       case QuantizerType::kSQBF16:
-        index_ = std::make_unique<faiss::IndexHNSWSQ>(
-            dim, faiss::ScalarQuantizer::QT_bf16, kM, ToFaissMetric(metric_));
+        index_ = std::make_unique<faiss::IndexHNSWSQ>(dim, faiss::ScalarQuantizer::QT_bf16, kM,
+                                                      ToFaissMetric(metric_));
         break;
       case QuantizerType::kSQFP16:
-        index_ = std::make_unique<faiss::IndexHNSWSQ>(
-            dim, faiss::ScalarQuantizer::QT_fp16, kM, ToFaissMetric(metric_));
+        index_ = std::make_unique<faiss::IndexHNSWSQ>(dim, faiss::ScalarQuantizer::QT_fp16, kM,
+                                                      ToFaissMetric(metric_));
         break;
       case QuantizerType::kPQ:
-        index_ = std::make_unique<faiss::IndexHNSWPQ>(
-            dim, config_.pq_m, kM, config_.pq_nbits, ToFaissMetric(metric_));
+        index_ = std::make_unique<faiss::IndexHNSWPQ>(dim, config_.pq_m, kM, config_.pq_nbits,
+                                                      ToFaissMetric(metric_));
         break;
       // Graph-free variants (§8.6a): same quantizers, no HNSW. They scan every
       // stored code per query, which is the point — the graph is what makes a
@@ -401,20 +398,20 @@ absl::Status HNSWVectorIndex::AddChunksLocked(
         index_ = std::make_unique<faiss::IndexFlat>(dim, ToFaissMetric(metric_));
         break;
       case QuantizerType::kSQ8Flat:
-        index_ = std::make_unique<faiss::IndexScalarQuantizer>(
-            dim, faiss::ScalarQuantizer::QT_8bit, ToFaissMetric(metric_));
+        index_ = std::make_unique<faiss::IndexScalarQuantizer>(dim, faiss::ScalarQuantizer::QT_8bit,
+                                                               ToFaissMetric(metric_));
         break;
       case QuantizerType::kSQBF16Flat:
-        index_ = std::make_unique<faiss::IndexScalarQuantizer>(
-            dim, faiss::ScalarQuantizer::QT_bf16, ToFaissMetric(metric_));
+        index_ = std::make_unique<faiss::IndexScalarQuantizer>(dim, faiss::ScalarQuantizer::QT_bf16,
+                                                               ToFaissMetric(metric_));
         break;
       case QuantizerType::kSQFP16Flat:
-        index_ = std::make_unique<faiss::IndexScalarQuantizer>(
-            dim, faiss::ScalarQuantizer::QT_fp16, ToFaissMetric(metric_));
+        index_ = std::make_unique<faiss::IndexScalarQuantizer>(dim, faiss::ScalarQuantizer::QT_fp16,
+                                                               ToFaissMetric(metric_));
         break;
       case QuantizerType::kPQFlat:
-        index_ = std::make_unique<faiss::IndexPQ>(
-            dim, config_.pq_m, config_.pq_nbits, ToFaissMetric(metric_));
+        index_ = std::make_unique<faiss::IndexPQ>(dim, config_.pq_m, config_.pq_nbits,
+                                                  ToFaissMetric(metric_));
         break;
     }
     // The tuning knobs exist only on HNSW indexes; a graph-free index has none
@@ -479,8 +476,7 @@ absl::Status HNSWVectorIndex::AddChunksLocked(
     // exception path with nothing said about the floor. Checking it here names
     // the numbers the caller has to change, and leaves the tolerant
     // catch-all in FaissRejected for whatever faiss objects to next.
-    if (config_.type == QuantizerType::kPQ ||
-        config_.type == QuantizerType::kPQFlat) {
+    if (config_.type == QuantizerType::kPQ || config_.type == QuantizerType::kPQFlat) {
       const int nbits = config_.pq_nbits;
       if (nbits > 0 && nbits < 31) {  // out-of-range nbits: faiss gets to speak
         const int64_t ksub = int64_t{1} << nbits;
@@ -500,8 +496,8 @@ absl::Status HNSWVectorIndex::AddChunksLocked(
   return absl::OkStatus();
 }
 
-absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::Search(
-    const std::vector<float>& vector, int top_k) {
+absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::Search(const std::vector<float>& vector,
+                                                                  int top_k) {
   std::shared_lock<std::shared_mutex> read_lock(state_mu_);
   if (state_ == LifecycleState::kEmpty) {
     return std::vector<SearchResult>{};  // nothing built/loaded: empty result
@@ -568,16 +564,14 @@ absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::SearchTopN(
       // the convention documented on HNSWVectorIndex.
       score = -score;
     }
-    results.push_back(
-        SearchResult{chunk_id_table_.Get(static_cast<size_t>(labels[i])), score});
+    results.push_back(SearchResult{chunk_id_table_.Get(static_cast<size_t>(labels[i])), score});
   }
   return results;
 }
 
 absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::SearchWithRerank(
-    ChunkStorage* storage, const std::string& kb_id,
-    const std::vector<float>& vector, int top_k, int candidate_n,
-    const CancelCheck& cancelled) {
+    ChunkStorage* storage, const std::string& kb_id, const std::vector<float>& vector, int top_k,
+    int candidate_n, const CancelCheck& cancelled) {
   // The shared lock is held for the WHOLE two-stage body, including the
   // rerank disk reads: a concurrent Reset/Load/Build (writers) cannot tear
   // the index away mid-search (docs/参考/历史/Stratum_设计文档v12.md 2.6).
@@ -685,9 +679,8 @@ absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::SearchWithRerank(
   }
 
   const size_t keep = std::min<size_t>(scored.size(), static_cast<size_t>(top_k));
-  std::partial_sort(
-      scored.begin(), scored.begin() + keep, scored.end(),
-      [](const auto& a, const auto& b) { return a.first > b.first; });
+  std::partial_sort(scored.begin(), scored.begin() + keep, scored.end(),
+                    [](const auto& a, const auto& b) { return a.first > b.first; });
 
   std::vector<SearchResult> results;
   results.reserve(keep);
@@ -743,14 +736,13 @@ bool HNSWVectorIndex::IsGraphFreeLocked() const {
 absl::Status HNSWVectorIndex::Save(const std::string& path) {
   std::lock_guard<std::shared_mutex> write_lock(state_mu_);
   if (index_ == nullptr) {
-    return absl::FailedPreconditionError(
-        "hnsw_index: Save: no index has been built or loaded");
+    return absl::FailedPreconditionError("hnsw_index: Save: no index has been built or loaded");
   }
 
   const std::string index_tmp = path + ".tmp";
   const std::string ids_path = path + ".ids";
   const std::string ids_tmp = ids_path + ".tmp";
-  auto cleanup_tmp = [&]() {
+  auto cleanup_tmp = [&] {
     std::remove(index_tmp.c_str());
     std::remove(ids_tmp.c_str());
   };
@@ -944,8 +936,8 @@ absl::Status HNSWVectorIndex::LoadLocked(const std::string& path, const char* op
       const std::string rest = line.substr(sizeof(kTrainedPrefix) - 1);
       long long ntotal = 0;
       long long appends = 0;
-      if (std::sscanf(rest.c_str(), "%lld %lld", &ntotal, &appends) == 2 &&
-          ntotal >= 0 && appends >= 0) {
+      if (std::sscanf(rest.c_str(), "%lld %lld", &ntotal, &appends) == 2 && ntotal >= 0 &&
+          appends >= 0) {
         sidecar_trained_ntotal = static_cast<int64_t>(ntotal);
         sidecar_trained_appends = static_cast<int64_t>(appends);
         has_trained = true;
@@ -966,10 +958,9 @@ absl::Status HNSWVectorIndex::LoadLocked(const std::string& path, const char* op
       return crc_or.status();
     }
     if (*crc_or != want_crc) {
-      return absl::InternalError(
-          pre + "index file checksum mismatch for " + path +
-          " (sidecar records " + std::to_string(want_crc) + ", computed " +
-          std::to_string(*crc_or) + ")");
+      return absl::InternalError(pre + "index file checksum mismatch for " + path +
+                                 " (sidecar records " + std::to_string(want_crc) + ", computed " +
+                                 std::to_string(*crc_or) + ")");
     }
   }
 
@@ -988,9 +979,9 @@ absl::Status HNSWVectorIndex::LoadLocked(const std::string& path, const char* op
     const size_t listed = ids.size();
     const int64_t ntotal = static_cast<int64_t>(raw->ntotal);
     delete raw;
-    return absl::InternalError(
-        pre + "sidecar lists " + std::to_string(listed) +
-        " chunk ids but the index holds " + std::to_string(ntotal) + ": " + path);
+    return absl::InternalError(pre + "sidecar lists " + std::to_string(listed) +
+                               " chunk ids but the index holds " + std::to_string(ntotal) + ": " +
+                               path);
   }
 
   // The sidecar and the index must agree on the dimension as well, and this one is
@@ -1003,9 +994,9 @@ absl::Status HNSWVectorIndex::LoadLocked(const std::string& path, const char* op
   if (raw->d > 0 && static_cast<int64_t>(raw->d) != static_cast<int64_t>(dim)) {
     const int64_t file_dim = static_cast<int64_t>(raw->d);
     delete raw;
-    return absl::InternalError(
-        pre + "sidecar records dimension " + std::to_string(dim) +
-        " but the index was built with " + std::to_string(file_dim) + ": " + path);
+    return absl::InternalError(pre + "sidecar records dimension " + std::to_string(dim) +
+                               " but the index was built with " + std::to_string(file_dim) + ": " +
+                               path);
   }
 
   // The sidecar and the index must agree on the shape as well as on the vector
@@ -1017,8 +1008,7 @@ absl::Status HNSWVectorIndex::LoadLocked(const std::string& path, const char* op
     if (file_graph_free != sidecar_graph_free) {
       delete raw;
       return absl::InternalError(
-          pre + "sidecar records graph_free=" +
-          std::to_string(sidecar_graph_free ? 1 : 0) +
+          pre + "sidecar records graph_free=" + std::to_string(sidecar_graph_free ? 1 : 0) +
           " but the index file holds the other shape: " + path);
     }
   }
@@ -1026,7 +1016,7 @@ absl::Status HNSWVectorIndex::LoadLocked(const std::string& path, const char* op
   index_.reset(raw);
   dim_ = dim;
   metric_ = static_cast<MetricType>(metric_int);
-  SetChunkIDTable(std::move(ids), final_state == LifecycleState::kBuilding);
+  SetChunkIDTable(ids, final_state == LifecycleState::kBuilding);
   // The on-disk file is self-describing: restore the runtime retrieval
   // mode from the actual stored type rather than from config_, so legacy
   // Flat files keep working and quantized files behave as coarse
@@ -1070,7 +1060,7 @@ void HNSWVectorIndex::ResetChunkIDTable() {
   std::unordered_set<std::string>().swap(known_chunk_ids_);
 }
 
-void HNSWVectorIndex::SetChunkIDTable(std::vector<std::string> chunk_ids,
+void HNSWVectorIndex::SetChunkIDTable(const std::vector<std::string>& chunk_ids,
                                       bool build_known_set) {
   chunk_id_table_.Clear();
   chunk_id_table_.Reserve(chunk_ids.size());
@@ -1116,22 +1106,18 @@ int64_t HNSWVectorIndex::EstimatedMemoryBytes() const {
   // keep them behind a storage member — hence the four cases.
   int64_t payload = 0;
   if (const auto* sq = dynamic_cast<const faiss::IndexHNSWSQ*>(index_.get())) {
-    const auto* storage =
-        dynamic_cast<const faiss::IndexScalarQuantizer*>(sq->storage);
+    const auto* storage = dynamic_cast<const faiss::IndexScalarQuantizer*>(sq->storage);
     if (storage != nullptr) {
       payload = static_cast<int64_t>(n) * storage->code_size;
     }
-  } else if (const auto* pq =
-                 dynamic_cast<const faiss::IndexHNSWPQ*>(index_.get())) {
+  } else if (const auto* pq = dynamic_cast<const faiss::IndexHNSWPQ*>(index_.get())) {
     const auto* storage = dynamic_cast<const faiss::IndexPQ*>(pq->storage);
     if (storage != nullptr) {
       payload = static_cast<int64_t>(n) * storage->code_size;
     }
-  } else if (const auto* flat_sq =
-                 dynamic_cast<const faiss::IndexScalarQuantizer*>(index_.get())) {
+  } else if (const auto* flat_sq = dynamic_cast<const faiss::IndexScalarQuantizer*>(index_.get())) {
     payload = static_cast<int64_t>(n) * flat_sq->code_size;
-  } else if (const auto* flat_pq =
-                 dynamic_cast<const faiss::IndexPQ*>(index_.get())) {
+  } else if (const auto* flat_pq = dynamic_cast<const faiss::IndexPQ*>(index_.get())) {
     payload = static_cast<int64_t>(n) * flat_pq->code_size;
   } else {
     // IndexHNSWFlat / IndexFlat (unquantized): float32 payload.
@@ -1154,7 +1140,7 @@ int64_t HNSWVectorIndex::EstimatedMemoryBytes() const {
   // (int32) per node, plus per-node vector/list overhead (~16B). Upper
   // levels add a small, bounded share on top of the level-0 estimate.
   const int64_t graph =
-      static_cast<int64_t>(n) * (2 * kM * static_cast<int64_t>(sizeof(int32_t)) + 16);
+      static_cast<int64_t>(n) * (2LL * kM * static_cast<int64_t>(sizeof(int32_t)) + 16);
   return payload + graph + side_table;
 }
 
@@ -1172,8 +1158,7 @@ int64_t HNSWVectorIndex::TotalVectors() const {
   return static_cast<int64_t>(index_->ntotal);
 }
 
-absl::StatusOr<size_t> HNSWVectorIndex::RemoveChunks(
-    const std::vector<std::string>& chunk_ids) {
+absl::StatusOr<size_t> HNSWVectorIndex::RemoveChunks(const std::vector<std::string>& chunk_ids) {
   std::lock_guard<std::shared_mutex> write_lock(state_mu_);
   if (index_ == nullptr) {
     return absl::FailedPreconditionError(
@@ -1229,7 +1214,7 @@ absl::StatusOr<size_t> HNSWVectorIndex::RemoveChunks(
   // positions are now 0..ntotal-1 in the original order — which is exactly the
   // order `kept` was built in, so the chunk-id table (and the set that mirrors
   // it) can simply be swapped in.
-  SetChunkIDTable(std::move(kept), true);
+  SetChunkIDTable(kept, true);
   return removed;
 }
 

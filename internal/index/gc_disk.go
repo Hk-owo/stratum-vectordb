@@ -292,12 +292,11 @@ func (im *IndexManagerImpl) DeleteFilesByKB(_ context.Context, kbID string) erro
 // later query against an evicted, retention-dropped version reports
 // ErrIndexNotReady and can be recovered via RebuildIndex ("需要时重建").
 func (im *IndexManagerImpl) EnforceDiskRetention(ctx context.Context, kbID string, protectedIDs []int64) error {
-	guarded, release, guardErr := im.serviceLease.Load().Enter(ctx)
+	_, release, guardErr := im.serviceLease.Load().Enter(ctx)
 	if guardErr != nil {
 		return guardErr
 	}
 	defer release()
-	ctx = guarded
 
 	if im.cfg.IndexRetentionCount <= 0 || im.cfg.IndexDataDir == "" {
 		return nil

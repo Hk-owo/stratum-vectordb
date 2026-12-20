@@ -368,12 +368,11 @@ func (im *IndexManagerImpl) reloadAfterDrop(ctx context.Context, key indexKey) {
 
 // Evict implements IndexManager.
 func (im *IndexManagerImpl) Evict(ctx context.Context, kbID string, versionID int64) error {
-	guarded, release, guardErr := im.serviceLease.Load().Enter(ctx)
+	_, release, guardErr := im.serviceLease.Load().Enter(ctx)
 	if guardErr != nil {
 		return guardErr
 	}
 	defer release()
-	ctx = guarded
 
 	im.mu.Lock()
 	key := indexKey{kbID, versionID}
@@ -402,12 +401,11 @@ func (im *IndexManagerImpl) Evict(ctx context.Context, kbID string, versionID in
 
 // EvictByKB implements IndexManager.
 func (im *IndexManagerImpl) EvictByKB(ctx context.Context, kbID string) error {
-	guarded, release, guardErr := im.serviceLease.Load().Enter(ctx)
+	_, release, guardErr := im.serviceLease.Load().Enter(ctx)
 	if guardErr != nil {
 		return guardErr
 	}
 	defer release()
-	ctx = guarded
 
 	im.mu.Lock()
 	var dropped []indexKey

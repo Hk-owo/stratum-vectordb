@@ -95,7 +95,7 @@ func TestStorageAdminMigrationAndServiceActionsAndUnsupportedBackend(t *testing.
 	if err := backend.ProposeCreateKBWithPlacement(ctx, types.KnowledgeBaseMeta{KBID: "kb-m"}, []int64{1, 2}); err != nil {
 		t.Fatal(err)
 	}
-	dir, err := s.GetDirectory(ctx, &pb.GetStorageDirectoryRequest{})
+	_, err := s.GetDirectory(ctx, &pb.GetStorageDirectoryRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestStorageAdminMigrationAndServiceActionsAndUnsupportedBackend(t *testing.
 	if _, err := s.CancelMigration(ctx, &pb.CancelStorageMigrationRequest{OperationId: "mig-1"}); err != nil {
 		t.Fatalf("CancelMigration: %v", err)
 	}
-	dir, err = s.GetDirectory(ctx, &pb.GetStorageDirectoryRequest{})
+	dir, err := s.GetDirectory(ctx, &pb.GetStorageDirectoryRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useMemo } from 'react'
 
 import { ApiError } from '../api/client'
 import { useKnowledgeBases } from '../api/queries'
@@ -18,7 +18,7 @@ export function KbPicker({
   onOpenManager: () => void
 }) {
   const kbs = useKnowledgeBases()
-  const list = kbs.data?.knowledge_bases ?? []
+  const list = useMemo(() => kbs.data?.knowledge_bases ?? [], [kbs.data])
 
   // 若当前未选库（或上次选的库已被删除），且列表非空，自动选中第一个活跃库，
   // 避免刚打开控制台或新建/删库后页面处于“全禁用等待选库”的空白状态。

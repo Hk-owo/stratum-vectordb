@@ -222,7 +222,6 @@ func TestMockIndexManager_RefCountProtectsFromEviction(t *testing.T) {
 func TestMockIndexManager_ConcurrentSearchTriggersOneBuildOnly(t *testing.T) {
 	deps := newTestDeps()
 	setupSimpleKB(deps, "kb1", 1)
-	m := NewMockIndexManager(deps.deps(), 16, time.Second)
 
 	var buildCount int32
 	var wg sync.WaitGroup
@@ -239,7 +238,7 @@ func TestMockIndexManager_ConcurrentSearchTriggersOneBuildOnly(t *testing.T) {
 			return origDeps.ReadChunkVector(ctx, kbID, chunkID)
 		},
 	}
-	m = NewMockIndexManager(countingDeps, 16, time.Second)
+	m := NewMockIndexManager(countingDeps, 16, time.Second)
 
 	if err := m.TriggerBuild(context.Background(), "kb1", 1); err != nil {
 		t.Fatalf("TriggerBuild: %v", err)

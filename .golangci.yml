@@ -1,0 +1,139 @@
+version: "2"
+
+run:
+  timeout: 5m
+  build-tags:
+    - docker
+
+linters:
+  default: standard
+  enable:
+    - depguard
+    - misspell
+    - unconvert
+  settings:
+    depguard:
+      rules:
+        no-cmd-import:
+          deny:
+            - pkg: stratum/cmd
+              desc: "禁止任何包反向依赖 cmd 入口层"
+        api-boundary:
+          files:
+            - "**/api/**"
+          deny:
+            - pkg: stratum/internal
+              desc: "api/ 协议层禁止依赖 internal/"
+            - pkg: stratum/service
+              desc: "api/ 协议层禁止依赖 service/"
+            - pkg: stratum/client
+              desc: "api/ 协议层禁止依赖 client/"
+        examples-boundary:
+          files:
+            - "**/examples/**"
+          deny:
+            - pkg: stratum/internal
+              desc: "examples/ 应通过 client/ 调用，禁止直接依赖 internal/"
+            - pkg: stratum/service
+              desc: "examples/ 应通过 client/ 调用，禁止直接依赖 service/"
+        client-boundary:
+          list-mode: lax
+          files:
+            - "**/client/**"
+            - "!$test"
+          allow:
+            - stratum/internal/rpcpool
+          deny:
+            - pkg: stratum/service
+              desc: "client/ SDK 禁止依赖 service/ 服务端实现"
+            - pkg: stratum/internal
+              desc: "client/ SDK 除 internal/rpcpool 外禁止依赖服务端内部包"
+        internal-isolation:
+          files:
+            - "**/internal/**"
+          deny:
+            - pkg: stratum/service
+              desc: "internal/ 禁止反向依赖 service/ 编排层"
+            - pkg: stratum/client
+              desc: "internal/ 禁止反向依赖 client/ SDK"
+            - pkg: stratum/examples
+              desc: "internal/ 禁止依赖 examples/"
+        no-coordinator-upward:
+          files:
+            - "**/internal/**"
+            - "!**/internal/coordinator/**"
+          deny:
+            - pkg: stratum/internal/coordinator
+              desc: "除 coordinator 自身外，internal/ 下其他包禁止反向依赖 coordinator"
+        foundation-isolation:
+          files:
+            - "**/internal/types/**"
+            - "**/internal/errors/**"
+            - "**/internal/fsutil/**"
+            - "**/internal/pebbleutil/**"
+            - "**/internal/bloom/**"
+            - "**/internal/authmeta/**"
+            - "**/internal/nodestate/**"
+            - "**/internal/owner/**"
+          deny:
+            - pkg: stratum/internal
+              desc: "基础底层包禁止依赖其他 internal/ 模块，防止耦合与循环依赖"
+        storage-no-upward:
+          files:
+            - "**/internal/storage/**"
+            - "**/internal/wal/**"
+            - "**/internal/kvstorage/**"
+            - "**/internal/chunkdoc/**"
+            - "**/internal/docstore/**"
+            - "**/internal/tombstone/**"
+            - "**/internal/versiondoc/**"
+            - "**/internal/versionview/**"
+            - "**/internal/rpcpool/**"
+            - "**/internal/chunkstore/**"
+            - "**/internal/embed/**"
+            - "**/internal/splitter/**"
+            - "**/internal/wire/**"
+            - "**/internal/index/**"
+          deny:
+            - pkg: stratum/internal/raft
+              desc: "底层存储/数据组件禁止依赖 raft 共识层"
+            - pkg: stratum/internal/kvraft
+              desc: "底层存储/数据组件禁止依赖 kvraft 共识层"
+            - pkg: stratum/internal/plane
+              desc: "底层存储/数据组件禁止依赖 plane 控制面"
+            - pkg: stratum/internal/router
+              desc: "底层存储/数据组件禁止依赖 router 路由层"
+            - pkg: stratum/internal/sync
+              desc: "底层存储/数据组件禁止依赖 sync 同步层"
+    errcheck:
+      exclude-functions:
+        - (io.Closer).Close
+        - (net.Conn).Close
+        - (net.Listener).Close
+        - (*google.golang.org/grpc.ClientConn).Close
+        - os.Remove
+        - os.RemoveAll
+    staticcheck:
+      checks:
+        - all
+        - -QF*
+        - -SA1019
+        - -ST1016
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - std-error-handling
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+      - path: ^api/proto/
+        linters:
+          - all
+
+# 注意：golangci-lint v2 中 formatters 仅由 `golangci-lint fmt` 使用，
+# `golangci-lint run` 不执行格式检查；CI 与 Makefile 通过 `gofmt -l .` 强制校验格式。
+formatters:
+  enable:
+    - gofmt

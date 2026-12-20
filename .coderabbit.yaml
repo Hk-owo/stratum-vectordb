@@ -1,0 +1,63 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "zh-CN"
+early_access: false
+
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+  path_filters:
+    - "!api/proto/**/*.pb.go"
+    - "!web/src/api/gen/**"
+    - "!**/package-lock.json"
+    - "!**/Cargo.lock"
+    - "!go.sum"
+    - "!assets/**"
+  path_instructions:
+    - path: "internal/{raft,kvraft,plane,sync,storage,index}/**/*.go"
+      instructions: |
+        重点检查并发与竞态条件、锁顺序以及 Stratum 核心不变量：
+        1. 严禁在 Raft apply 路径发起 RPC；
+        2. 写/删路径须在写 WAL 提交记录前先 flush vecstore，WAL 中间损坏不得跳过；
+        3. 仅数据侧终态可触发物理回收，索引构建失败不得删除数据；
+        4. durable 宣布权归 quorum，追赶节点不得单方宣布 durable；
+        5. 严格遵守 .golangci.yml 的分层依赖边界，internal/plane 不泄漏节点身份或本地路径。
+    - path: "{cmd/stratum-router,cmd/stratum-gateway,internal/router}/**/*.go"
+      instructions: |
+        重点检查服务站无状态边界、HMAC 信任标记与鉴权一致性、跨进程结构化错误（确保 errors.Is 成立）、
+        以及存储退化门控（判不出时放行，避免 leader 换届误熔断）。
+    - path: "vecstore/**/*.{h,cpp}"
+      instructions: |
+        重点检查 vecstore 分层隔离（include/ 不得反向依赖 src/ 或泄漏 faiss/rocksdb/grpcpp/pb 头文件）、
+        内存与生命周期安全、gRPC cancellation 传播及旁车文件 CRC-32C 校验。
+    - path: "web/**/*.{ts,tsx}"
+      instructions: |
+        重点检查 TypeScript 类型安全、React Hooks 依赖完整性与异常边界；避免手改 web/src/api/gen/ 生成类型。
+  tools:
+    golangci-lint:
+      enabled: true
+    shellcheck:
+      enabled: true
+    oxc:
+      enabled: true
+    actionlint:
+      enabled: true
+    gitleaks:
+      enabled: true
+
+chat:
+  auto_reply: true
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"

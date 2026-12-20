@@ -267,7 +267,7 @@ func TestLagCatchup_FindsHoldersBeforeEnsure(t *testing.T) {
 }
 
 func TestLagCatchup_SyncActiveOnCaughtUpAndAfterCatchUp(t *testing.T) {
-	var syncErr error = errors.New("standby pull transient failure")
+	syncErr := errors.New("standby pull transient failure")
 	var mu sync.Mutex
 	var syncCalls []string
 	caughtUpCh := make(chan string, 4)

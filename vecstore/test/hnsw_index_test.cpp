@@ -51,7 +51,8 @@ float CosineSimilarity(const std::vector<float>& a, const std::vector<float>& b)
     norm_a += static_cast<double>(a[i]) * a[i];
     norm_b += static_cast<double>(b[i]) * b[i];
   }
-  if (norm_a == 0 || norm_b == 0) return 0.0f;
+  if (norm_a == 0 || norm_b == 0)
+    return 0.0f;
   return static_cast<float>(dot / (std::sqrt(norm_a) * std::sqrt(norm_b)));
 }
 
@@ -59,7 +60,7 @@ float CosineSimilarity(const std::vector<float>& a, const std::vector<float>& b)
 // query by exact cosine similarity, used as ground truth for the recall
 // test.
 std::vector<std::string> BruteForceTopK(const std::vector<ChunkVector>& chunks,
-                                         const std::vector<float>& query, int top_k) {
+                                        const std::vector<float>& query, int top_k) {
   std::vector<std::pair<float, std::string>> scored;
   scored.reserve(chunks.size());
   for (const auto& c : chunks) {
@@ -102,10 +103,12 @@ void WriteLines(const std::string& path, const std::vector<std::string>& lines) 
 // in for a torn write, bit rot, or a corrupted copy between nodes.
 bool FlipOneByteInMiddle(const std::string& path) {
   std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
-  if (!f) return false;
+  if (!f)
+    return false;
   f.seekg(0, std::ios::end);
   const std::streamoff size = f.tellg();
-  if (size < 2) return false;
+  if (size < 2)
+    return false;
   const std::streamoff pos = size / 2;
   f.seekg(pos);
   char c = 0;
@@ -166,14 +169,14 @@ TEST_F(HNSWVectorIndexTest, BuildThenSearchRecallAboveThreshold) {
     auto ground_truth = BruteForceTopK(chunks, query, kTopK);
     for (const auto& id : ground_truth) {
       total_expected++;
-      if (got_ids.count(id)) total_hits++;
+      if (got_ids.count(id))
+        total_hits++;
     }
   }
 
   double recall = static_cast<double>(total_hits) / total_expected;
-  EXPECT_GT(recall, 0.95) << "HNSW recall = " << recall
-                           << " (" << total_hits << "/" << total_expected
-                           << "), want > 0.95 vs brute-force ground truth";
+  EXPECT_GT(recall, 0.95) << "HNSW recall = " << recall << " (" << total_hits << "/"
+                          << total_expected << "), want > 0.95 vs brute-force ground truth";
 }
 
 TEST_F(HNSWVectorIndexTest, SearchResultsIncludeExactMatchAtTop) {
@@ -245,8 +248,7 @@ TEST_F(HNSWVectorIndexTest, LoadRejectsCorruptedIndexFile) {
   ASSERT_TRUE(FlipOneByteInMiddle(save_path_)) << "could not corrupt " << save_path_;
 
   HNSWVectorIndex loaded;
-  EXPECT_FALSE(loaded.Load(save_path_).ok())
-      << "a corrupted index file must not load";
+  EXPECT_FALSE(loaded.Load(save_path_).ok()) << "a corrupted index file must not load";
 }
 
 // A sidecar listing a different number of chunk ids than the index holds
@@ -339,9 +341,8 @@ TEST_F(HNSWVectorIndexTest, LoadAcceptsLegacySidecarWithoutChecksum) {
   const auto checked = ReadLines(save_path_ + ".ids");
   ASSERT_GE(checked.size(), 4u);
   size_t ids_begin = 4;
-  while (ids_begin < checked.size() &&
-         (checked[ids_begin].rfind("graph_free ", 0) == 0 ||
-          checked[ids_begin].rfind("trained ", 0) == 0)) {
+  while (ids_begin < checked.size() && (checked[ids_begin].rfind("graph_free ", 0) == 0 ||
+                                        checked[ids_begin].rfind("trained ", 0) == 0)) {
     ++ids_begin;
   }
   std::vector<std::string> legacy{checked[1], checked[2]};
@@ -349,8 +350,7 @@ TEST_F(HNSWVectorIndexTest, LoadAcceptsLegacySidecarWithoutChecksum) {
   WriteLines(save_path_ + ".ids", legacy);
 
   HNSWVectorIndex loaded;
-  ASSERT_TRUE(loaded.Load(save_path_).ok())
-      << "legacy sidecars must keep loading";
+  ASSERT_TRUE(loaded.Load(save_path_).ok()) << "legacy sidecars must keep loading";
   auto results = loaded.Search(RandomVector(rng), 5);
   ASSERT_TRUE(results.ok());
   EXPECT_EQ(results->size(), 5u);
@@ -383,7 +383,8 @@ TEST_F(HNSWVectorIndexTest, ResetThenSearchReturnsEmpty) {
 TEST_F(HNSWVectorIndexTest, BuildOnAlreadyBuiltIndexReplacesContents) {
   std::mt19937 rng(55);
   auto first_chunks = MakeRandomChunks(50, rng);
-  auto second_chunks = MakeRandomChunks(50, rng);  // disjoint chunk_ids would collide names; rename:
+  auto second_chunks =
+      MakeRandomChunks(50, rng);  // disjoint chunk_ids would collide names; rename:
   for (auto& c : second_chunks) c.chunk_id = "second-" + c.chunk_id;
 
   HNSWVectorIndex index;
@@ -424,12 +425,10 @@ void WriteChunksToStore(ChunkStorage* storage, const std::string& kb_id,
 // neighbors is a recall property of the quantizer — tuned in stage ④, not
 // asserted here (Faiss HNSW search never exhausts the graph, so even
 // candidate_n ≥ corpus size does not guarantee full coverage).
-void ExpectRerankIsExactOnCandidates(HNSWVectorIndex* index,
-                                     ChunkStorage* storage,
+void ExpectRerankIsExactOnCandidates(HNSWVectorIndex* index, ChunkStorage* storage,
                                      const std::string& kb_id,
                                      const std::vector<ChunkVector>& chunks,
-                                     const std::vector<float>& query,
-                                     int top_k, int candidate_n) {
+                                     const std::vector<float>& query, int top_k, int candidate_n) {
   auto cand_or = index->SearchCandidates(query, candidate_n);
   ASSERT_TRUE(cand_or.ok()) << cand_or.status();
 
@@ -451,27 +450,22 @@ void ExpectRerankIsExactOnCandidates(HNSWVectorIndex* index,
     exact.resize(top_k);
   }
 
-  auto result_or =
-      index->SearchWithRerank(storage, kb_id, query, top_k, candidate_n);
+  auto result_or = index->SearchWithRerank(storage, kb_id, query, top_k, candidate_n);
   ASSERT_TRUE(result_or.ok()) << result_or.status();
   const auto& results = result_or.value();
   ASSERT_EQ(results.size(), exact.size())
-      << "rerank returned " << results.size() << " results, want "
-      << exact.size();
+      << "rerank returned " << results.size() << " results, want " << exact.size();
   for (size_t i = 0; i < exact.size(); ++i) {
     EXPECT_EQ(results[i].chunk_id, exact[i].second) << "rank=" << i;
-    EXPECT_NEAR(results[i].score, exact[i].first, 1e-4)
-        << "score mismatch at rank=" << i;
+    EXPECT_NEAR(results[i].score, exact[i].first, 1e-4) << "score mismatch at rank=" << i;
   }
 }
 
 // RunQuantizedTwoStageMechanism builds a quantized index with chunks
 // persisted in a real chunk store, then checks the two-stage mechanism
 // across num_queries random queries.
-void RunQuantizedTwoStageMechanism(const QuantizerConfig& cfg,
-                                   std::mt19937* rng,
-                                   const fs::path& store_dir,
-                                   const std::string& save_path,
+void RunQuantizedTwoStageMechanism(const QuantizerConfig& cfg, std::mt19937* rng,
+                                   const fs::path& store_dir, const std::string& save_path,
                                    int num_queries) {
   constexpr int kNumChunks = 300;
   constexpr int kTopK = 5;
@@ -487,9 +481,8 @@ void RunQuantizedTwoStageMechanism(const QuantizerConfig& cfg,
 
   for (int q = 0; q < num_queries; ++q) {
     auto query = RandomVector(*rng);
-    ExpectRerankIsExactOnCandidates(&index, storage_or.value().get(),
-                                    "kb-quant", chunks, query, kTopK,
-                                    kNumChunks + 10);
+    ExpectRerankIsExactOnCandidates(&index, storage_or.value().get(), "kb-quant", chunks, query,
+                                    kTopK, kNumChunks + 10);
   }
 }
 
@@ -497,18 +490,17 @@ TEST_F(HNSWVectorIndexTest, QuantizedSQ8SearchWithRerankMechanism) {
   std::mt19937 rng(4242);
   QuantizerConfig cfg;
   cfg.type = QuantizerType::kSQ8;
-  RunQuantizedTwoStageMechanism(cfg, &rng, test_dir_ / "sq8_rocksdb",
-                                save_path_, /*num_queries=*/10);
+  RunQuantizedTwoStageMechanism(cfg, &rng, test_dir_ / "sq8_rocksdb", save_path_,
+                                /*num_queries=*/10);
 }
 
 TEST_F(HNSWVectorIndexTest, QuantizedPQSearchWithRerankMechanism) {
   std::mt19937 rng(4243);
   QuantizerConfig cfg;
   cfg.type = QuantizerType::kPQ;
-  cfg.pq_m = 8;       // divides kDim=32
-  cfg.pq_nbits = 4;   // 16 centroids per subspace; 300 training samples ≫ 16
-  RunQuantizedTwoStageMechanism(cfg, &rng, test_dir_ / "pq_rocksdb",
-                                save_path_, /*num_queries=*/4);
+  cfg.pq_m = 8;      // divides kDim=32
+  cfg.pq_nbits = 4;  // 16 centroids per subspace; 300 training samples ≫ 16
+  RunQuantizedTwoStageMechanism(cfg, &rng, test_dir_ / "pq_rocksdb", save_path_, /*num_queries=*/4);
 }
 
 // A PQ codebook needs 2^pq_nbits centroids, and faiss refuses to train below
@@ -541,8 +533,7 @@ TEST_F(HNSWVectorIndexTest, PQTrainingShortfallIsReportedNotThrown) {
   HNSWVectorIndex flat_index(flat_cfg);
   auto flat_status = flat_index.Build(chunks, MetricType::COSINE);
   ASSERT_FALSE(flat_status.ok());
-  EXPECT_EQ(flat_status.code(), absl::StatusCode::kInvalidArgument)
-      << flat_status;
+  EXPECT_EQ(flat_status.code(), absl::StatusCode::kInvalidArgument) << flat_status;
 }
 
 TEST_F(HNSWVectorIndexTest, QuantizedSaveLoadRestoresRerankBehavior) {
@@ -570,8 +561,8 @@ TEST_F(HNSWVectorIndexTest, QuantizedSaveLoadRestoresRerankBehavior) {
   // route through the two-stage search.
   HNSWVectorIndex loaded;
   ASSERT_TRUE(loaded.Load(index_path).ok());
-  ExpectRerankIsExactOnCandidates(&loaded, storage_or.value().get(), "kb-q",
-                                  chunks, query, kTopK, kNumChunks + 10);
+  ExpectRerankIsExactOnCandidates(&loaded, storage_or.value().get(), "kb-q", chunks, query, kTopK,
+                                  kNumChunks + 10);
 }
 
 TEST_F(HNSWVectorIndexTest, FlatSearchWithRerankIsSingleStageWithoutStorage) {
@@ -733,11 +724,9 @@ TEST_F(HNSWVectorIndexTest, GraphFreeEstimateOmitsTheGraph) {
   const int64_t graphed_bytes = with_graph.EstimatedMemoryBytes();
   const int64_t graphfree_bytes = without_graph.EstimatedMemoryBytes();
   EXPECT_GT(without_graph.SideTableMemoryBytes(), 0);
-  EXPECT_EQ(with_graph.SideTableMemoryBytes(),
-            without_graph.SideTableMemoryBytes());
-  EXPECT_EQ(graphfree_bytes,
-            static_cast<int64_t>(kChunks) * kDim * sizeof(float) +
-                without_graph.SideTableMemoryBytes());
+  EXPECT_EQ(with_graph.SideTableMemoryBytes(), without_graph.SideTableMemoryBytes());
+  EXPECT_EQ(graphfree_bytes, static_cast<int64_t>(kChunks) * kDim * sizeof(float) +
+                                 without_graph.SideTableMemoryBytes());
   EXPECT_GT(graphed_bytes, graphfree_bytes);
 
   // Quantized: the same SQ8 codes on both sides, so the gap is still only the
@@ -896,8 +885,7 @@ TEST_F(HNSWVectorIndexTest, LoadForAppendContinuesABuildFromAnArtifact) {
     // 知道自己接手了多少向量（从而算出本版本不再需要的"墓碑"有多少）。
     EXPECT_EQ(v2.TotalVectors(), static_cast<int64_t>(base_chunks.size()));
     ASSERT_TRUE(v2.AddChunks(delta_chunks).ok());  // BUILDING：追加被允许
-    EXPECT_EQ(v2.TotalVectors(),
-              static_cast<int64_t>(base_chunks.size() + delta_chunks.size()));
+    EXPECT_EQ(v2.TotalVectors(), static_cast<int64_t>(base_chunks.size() + delta_chunks.size()));
     ASSERT_TRUE(v2.Save(next_path).ok());
   }
 
@@ -910,7 +898,8 @@ TEST_F(HNSWVectorIndexTest, LoadForAppendContinuesABuildFromAnArtifact) {
   // 不假定它一定排第一）。
   const auto contains = [](const std::vector<SearchResult>& hits, const std::string& id) {
     for (const auto& hit : hits) {
-      if (hit.chunk_id == id) return true;
+      if (hit.chunk_id == id)
+        return true;
     }
     return false;
   };
@@ -934,7 +923,8 @@ TEST_F(HNSWVectorIndexTest, LoadForAppendContinuesABuildFromAnArtifact) {
 // FindSidecarLine 返回第一条以 prefix 开头的行；没有就返回空串。
 std::string FindSidecarLine(const std::vector<std::string>& lines, const std::string& prefix) {
   for (const auto& l : lines) {
-    if (l.rfind(prefix, 0) == 0) return l;
+    if (l.rfind(prefix, 0) == 0)
+      return l;
   }
   return "";
 }
@@ -999,13 +989,15 @@ TEST_F(HNSWVectorIndexTest, SidecarRecordsCodebookBaselineAndInheritsItOnAppend)
     auto lines = ReadLines(third_path + ".ids");
     std::vector<std::string> pruned;
     for (const auto& l : lines) {
-      if (l.rfind("trained ", 0) != 0) pruned.push_back(l);
+      if (l.rfind("trained ", 0) != 0)
+        pruned.push_back(l);
     }
     ASSERT_EQ(pruned.size(), lines.size() - 1);
     WriteLines(third_path + ".ids", pruned);
 
     HNSWVectorIndex legacy_loaded;
-    EXPECT_TRUE(legacy_loaded.Load(third_path).ok()) << "a missing baseline line must read as unknown, not as an error";
+    EXPECT_TRUE(legacy_loaded.Load(third_path).ok())
+        << "a missing baseline line must read as unknown, not as an error";
 
     HNSWVectorIndex legacy_append;
     ASSERT_TRUE(legacy_append.LoadForAppend(third_path).ok());
@@ -1028,8 +1020,7 @@ TEST_F(HNSWVectorIndexTest, SidecarRecordsCodebookBaselineAndInheritsItOnAppend)
     const std::string rebuilt_path = (test_dir_ / "baseline-rebuilt.bin").string();
     ASSERT_TRUE(rebuilt.Save(rebuilt_path).ok());
     auto lines = ReadLines(rebuilt_path + ".ids");
-    EXPECT_EQ(FindSidecarLine(lines, "trained "),
-              "trained " + std::to_string(all.size()) + " 0");
+    EXPECT_EQ(FindSidecarLine(lines, "trained "), "trained " + std::to_string(all.size()) + " 0");
   }
 }
 
@@ -1060,7 +1051,8 @@ TEST_F(HNSWVectorIndexTest, RemoveChunksCompactsGraphFreeIndexAndKeepsTheMapping
 
   const auto contains = [](const std::vector<SearchResult>& hits, const std::string& id) {
     for (const auto& hit : hits) {
-      if (hit.chunk_id == id) return true;
+      if (hit.chunk_id == id)
+        return true;
     }
     return false;
   };
@@ -1251,24 +1243,18 @@ class CountingChunkStorage : public ChunkStorage {
 
   int read_multi_calls() const { return read_multi_calls_; }
 
-  absl::Status Write(const std::string& key,
-                     const std::vector<float>& vector) override {
+  absl::Status Write(const std::string& key, const std::vector<float>& vector) override {
     return inner_->Write(key, vector);
   }
   absl::StatusOr<std::vector<float>> Read(const std::string& key) override {
     return inner_->Read(key);
   }
-  absl::StatusOr<MultiReadResult> ReadMulti(
-      const std::vector<std::string>& keys) override {
+  absl::StatusOr<MultiReadResult> ReadMulti(const std::vector<std::string>& keys) override {
     ++read_multi_calls_;
     return inner_->ReadMulti(keys);
   }
-  absl::StatusOr<bool> Exists(const std::string& key) override {
-    return inner_->Exists(key);
-  }
-  absl::Status Delete(const std::string& key) override {
-    return inner_->Delete(key);
-  }
+  absl::StatusOr<bool> Exists(const std::string& key) override { return inner_->Exists(key); }
+  absl::Status Delete(const std::string& key) override { return inner_->Delete(key); }
   absl::Status DeleteByPrefix(const std::string& prefix) override {
     return inner_->DeleteByPrefix(prefix);
   }
@@ -1329,8 +1315,7 @@ TEST_F(HNSWVectorIndexTest, CancelledRerankStopsAtTheNextSeam) {
   // start.
   {
     const int reads_before = counting.read_multi_calls();
-    auto r = index.SearchWithRerank(&counting, kb_id, query, kTopK, kNumChunks,
-                                    cancels_after(0));
+    auto r = index.SearchWithRerank(&counting, kb_id, query, kTopK, kNumChunks, cancels_after(0));
     ASSERT_FALSE(r.ok());
     EXPECT_EQ(r.status().code(), absl::StatusCode::kCancelled) << r.status();
     EXPECT_EQ(counting.read_multi_calls(), reads_before)
@@ -1341,8 +1326,7 @@ TEST_F(HNSWVectorIndexTest, CancelledRerankStopsAtTheNextSeam) {
   // avoided, so it must not happen.
   {
     const int reads_before = counting.read_multi_calls();
-    auto r = index.SearchWithRerank(&counting, kb_id, query, kTopK, kNumChunks,
-                                    cancels_after(1));
+    auto r = index.SearchWithRerank(&counting, kb_id, query, kTopK, kNumChunks, cancels_after(1));
     ASSERT_FALSE(r.ok());
     EXPECT_EQ(r.status().code(), absl::StatusCode::kCancelled) << r.status();
     EXPECT_EQ(counting.read_multi_calls(), reads_before)
@@ -1354,8 +1338,7 @@ TEST_F(HNSWVectorIndexTest, CancelledRerankStopsAtTheNextSeam) {
   // cheap".
   {
     const int reads_before = counting.read_multi_calls();
-    auto r = index.SearchWithRerank(&counting, kb_id, query, kTopK, kNumChunks,
-                                    cancels_after(2));
+    auto r = index.SearchWithRerank(&counting, kb_id, query, kTopK, kNumChunks, cancels_after(2));
     ASSERT_FALSE(r.ok());
     EXPECT_EQ(r.status().code(), absl::StatusCode::kCancelled) << r.status();
     EXPECT_EQ(counting.read_multi_calls(), reads_before + 1);
@@ -1376,8 +1359,8 @@ TEST_F(HNSWVectorIndexTest, CancelledRerankStopsAtTheNextSeam) {
   // A predicate that never fires is not a different code path: the default argument
   // and an explicit always-false check must agree.
   {
-    auto r = index.SearchWithRerank(&counting, kb_id, query, kTopK, kNumChunks,
-                                    []() { return false; });
+    auto r =
+        index.SearchWithRerank(&counting, kb_id, query, kTopK, kNumChunks, []() { return false; });
     ASSERT_TRUE(r.ok()) << r.status();
     ASSERT_EQ(r->size(), baseline->size());
     for (size_t i = 0; i < r->size(); ++i) {

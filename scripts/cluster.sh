@@ -259,7 +259,7 @@ build_storage_image() {
   # 加载器随库一起走：宿主 glibc 比基础镜像新，二进制必须在宿主的加载器下、
   # 配着宿主这一套 libc 运行（见 Dockerfile.storage）。
   cp -L /lib64/ld-linux-x86-64.so.2 "$LIBS/"
-  log "    $(ls -1 "$LIBS" | wc -l) 个库，$(du -sh "$LIBS" | cut -f1)"
+  log "    $(find "$LIBS" -maxdepth 1 -mindepth 1 | wc -l) 个库，$(du -sh "$LIBS" | cut -f1)"
 
   log "构建存储镜像 $STORAGE_IMAGE …"
   docker build -t "$STORAGE_IMAGE" -f "$ROOT/integration/docker/Dockerfile.storage" "$ROOT"
@@ -730,12 +730,14 @@ cmd_restart() {
 cmd_down() {
   # 只删本拓扑的容器：两种拓扑共用 stratum-node 前缀（单层 stratum-node1、
   # 两层 stratum-node-control1），不加区分会把另一套也一起删掉。
-  local filter ids
+  local filter ids_text
+  local -a ids=()
   if is_two_tier; then filter="^/${CONTAINER_PREFIX}-(control|storage)"; else filter="^/${CONTAINER_PREFIX}[0-9]"; fi
-  ids="$(docker ps -aq --filter "name=$filter" 2>/dev/null || true)"
-  if [[ -n "$ids" ]]; then
-    docker rm -f $ids >/dev/null
-    log "已删除容器：$ids"
+  ids_text="$(docker ps -aq --filter "name=$filter" 2>/dev/null || true)"
+  if [[ -n "$ids_text" ]]; then
+    mapfile -t ids <<< "$ids_text"
+    docker rm -f "${ids[@]}" >/dev/null
+    log "已删除容器：$ids_text"
   else
     log "没有需要删除的节点容器"
   fi
@@ -766,7 +768,8 @@ cmd_clean() {
     done
   else
     vecstore_stop
-    local VECSTORE_DIR="$(run_dir)/vecstore"
+    local VECSTORE_DIR
+    VECSTORE_DIR="$(run_dir)/vecstore"
     rm -rf "$VECSTORE_DIR" && log "删除 vecstore 数据目录 $VECSTORE_DIR"
     # 删除旧命名数据卷（bind mount 迁移前的遗留）
     for ((i = 1; i <= 32; i++)); do
@@ -952,7 +955,7 @@ vecstore_start() {
   local id port
   for id in $(vecstore_ids); do
     port="$(vecstore_port "$id")"
-    if ss -tlnp 2>/dev/null | grep -q ":$port "; then
+    if grep -q ":$port " < <(ss -tlnp 2>/dev/null); then
       log "vecstore-$id 已在运行（:${port}）"
       continue
     fi
@@ -969,7 +972,7 @@ vecstore_start() {
   local ok=1
   for id in $(vecstore_ids); do
     port="$(vecstore_port "$id")"
-    if ! ss -tlnp 2>/dev/null | grep -q ":$port "; then
+    if ! grep -q ":$port " < <(ss -tlnp 2>/dev/null); then
       warn "vecstore-$id 未监听 :${port}（见 $(log_dir)/vecstore-node${id}.log）"
       ok=0
     fi
@@ -998,7 +1001,7 @@ vecstore_status() {
   local id port
   for id in $(vecstore_ids); do
     port="$(vecstore_port "$id")"
-    if ss -tlnp 2>/dev/null | grep -q ":$port "; then
+    if grep -q ":$port " < <(ss -tlnp 2>/dev/null); then
       echo "vecstore-$id  running  :${port}  $(run_dir)/vecstore/node${id}"
     else
       echo "vecstore-$id  stopped  :${port}"

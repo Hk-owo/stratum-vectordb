@@ -98,18 +98,15 @@ absl::StatusOr<std::unique_ptr<RocksDBChunkStorage>> RocksDBChunkStorage::Open(
   rocksdb::DB* raw_db = nullptr;
   rocksdb::Status status = rocksdb::DB::Open(options, path, &raw_db);
   if (!status.ok()) {
-    return absl::InternalError("rocksdb_storage: open " + path + ": " +
-                                status.ToString());
+    return absl::InternalError("rocksdb_storage: open " + path + ": " + status.ToString());
   }
 
   return std::unique_ptr<RocksDBChunkStorage>(
       new RocksDBChunkStorage(std::unique_ptr<rocksdb::DB>(raw_db)));
 }
 
-absl::Status RocksDBChunkStorage::Write(const std::string& key,
-                                         const std::vector<float>& vector) {
-  rocksdb::Status status =
-      db_->Put(rocksdb::WriteOptions(), key, EncodeVector(vector));
+absl::Status RocksDBChunkStorage::Write(const std::string& key, const std::vector<float>& vector) {
+  rocksdb::Status status = db_->Put(rocksdb::WriteOptions(), key, EncodeVector(vector));
   return ToAbslStatus(status);
 }
 
@@ -128,8 +125,7 @@ absl::Status RocksDBChunkStorage::FlushWAL() {
   return ToAbslStatus(db_->FlushWAL(/*sync=*/true));
 }
 
-absl::StatusOr<std::vector<float>> RocksDBChunkStorage::Read(
-    const std::string& key) {
+absl::StatusOr<std::vector<float>> RocksDBChunkStorage::Read(const std::string& key) {
   std::string raw;
   rocksdb::Status status = db_->Get(rocksdb::ReadOptions(), key, &raw);
   if (!status.ok()) {
@@ -173,9 +169,9 @@ absl::StatusOr<ChunkStorage::MultiReadResult> RocksDBChunkStorage::ReadMulti(
 
 absl::StatusOr<bool> RocksDBChunkStorage::Exists(const std::string& key) {
   std::string raw;  // unused; RocksDB has no cheap existence-only check
-                     // that's simpler than Get for this use case, since
-                     // KeyMayExist() can still false-positive and would
-                     // need a Get to confirm anyway.
+                    // that's simpler than Get for this use case, since
+                    // KeyMayExist() can still false-positive and would
+                    // need a Get to confirm anyway.
   rocksdb::Status status = db_->Get(rocksdb::ReadOptions(), key, &raw);
   if (status.ok()) {
     return true;

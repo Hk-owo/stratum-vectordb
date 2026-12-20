@@ -12,7 +12,7 @@ import (
 
 	"stratum/internal/chunkdoc"
 	stratumerrors "stratum/internal/errors"
-	stratinternalsync "stratum/internal/sync"
+	stratinternalsync "stratum/internal/sync" //nolint:depguard // 跨包一致性测试：校验 ComputeDocIDSetHash 与 internal/sync 一致
 	"stratum/internal/versiondoc"
 	"stratum/internal/versionview"
 )

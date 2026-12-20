@@ -29,8 +29,8 @@
 //     anything": the client is long gone and the server still stops;
 //   - no cancellation at all: the same call answers normally, so the checks are
 //     not simply refusing everything.
-#include <condition_variable>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -41,9 +41,9 @@
 #include <vector>
 
 #include "absl/status/statusor.h"
-#include "gtest/gtest.h"
 #include "grpcpp/grpcpp.h"
 #include "grpcpp/support/server_interceptor.h"
+#include "gtest/gtest.h"
 #include "vecstore.grpc.pb.h"
 #include "vecstore/include/key_codec.h"
 #include "vecstore/src/grpc_service.h"
@@ -112,8 +112,7 @@ class BlockingChunkStorage final : public ChunkStorage {
     return read_multi_calls_;
   }
 
-  absl::StatusOr<MultiReadResult> ReadMulti(
-      const std::vector<std::string>& keys) override {
+  absl::StatusOr<MultiReadResult> ReadMulti(const std::vector<std::string>& keys) override {
     {
       std::unique_lock<std::mutex> lock(mu_);
       ++read_multi_calls_;
@@ -124,19 +123,14 @@ class BlockingChunkStorage final : public ChunkStorage {
     return inner_->ReadMulti(keys);
   }
 
-  absl::Status Write(const std::string& key,
-                     const std::vector<float>& vector) override {
+  absl::Status Write(const std::string& key, const std::vector<float>& vector) override {
     return inner_->Write(key, vector);
   }
   absl::StatusOr<std::vector<float>> Read(const std::string& key) override {
     return inner_->Read(key);
   }
-  absl::StatusOr<bool> Exists(const std::string& key) override {
-    return inner_->Exists(key);
-  }
-  absl::Status Delete(const std::string& key) override {
-    return inner_->Delete(key);
-  }
+  absl::StatusOr<bool> Exists(const std::string& key) override { return inner_->Exists(key); }
+  absl::Status Delete(const std::string& key) override { return inner_->Delete(key); }
   absl::Status DeleteByPrefix(const std::string& prefix) override {
     return inner_->DeleteByPrefix(prefix);
   }
@@ -189,8 +183,7 @@ class StatusRecorder {
 // That is not hypothetical — it is exactly how this test first failed, reporting OK
 // for a search whose seam check had in fact fired.
 const std::string SearchMethod() {
-  return std::string("/") + ::vecstore::VectorIndexService::service_full_name() +
-         "/Search";
+  return std::string("/") + ::vecstore::VectorIndexService::service_full_name() + "/Search";
 }
 
 class RecorderInterceptor final : public grpc::experimental::Interceptor {
@@ -209,8 +202,7 @@ class RecorderInterceptor final : public grpc::experimental::Interceptor {
   StatusRecorder* recorder_;
 };
 
-class RecorderFactory final
-    : public grpc::experimental::ServerInterceptorFactoryInterface {
+class RecorderFactory final : public grpc::experimental::ServerInterceptorFactoryInterface {
  public:
   explicit RecorderFactory(StatusRecorder* recorder) : recorder_(recorder) {}
 
@@ -248,8 +240,7 @@ class CancellationE2ETest : public ::testing::Test {
     int port = 0;
     builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
     builder.RegisterService(service_.get());
-    std::vector<std::unique_ptr<grpc::experimental::ServerInterceptorFactoryInterface>>
-        creators;
+    std::vector<std::unique_ptr<grpc::experimental::ServerInterceptorFactoryInterface>> creators;
     creators.push_back(std::make_unique<RecorderFactory>(&recorder_));
     builder.experimental().SetInterceptorCreators(std::move(creators));
     server_ = builder.BuildAndStart();
@@ -292,8 +283,7 @@ class CancellationE2ETest : public ::testing::Test {
       ASSERT_TRUE(blocking_->Write(EncodeKey(kb_id_, chunk_id), v).ok());
     }
     ::vecstore::BuildIndexResponse build_resp;
-    ASSERT_TRUE(stub_->Build(&build_ctx, build, &build_resp).ok())
-        << build_resp.DebugString();
+    ASSERT_TRUE(stub_->Build(&build_ctx, build, &build_resp).ok()) << build_resp.DebugString();
 
     grpc::ClientContext save_ctx;
     ::vecstore::SaveIndexRequest save;

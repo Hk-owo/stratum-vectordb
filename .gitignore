@@ -55,8 +55,9 @@ __pycache__/
 
 # === 本地设计文档 / 开发日志 ===
 # 与代码同目录维护、仅供本地阅读,不随本仓库发布(见 README "文档索引")。
-# 根目录下唯一要发布的 Markdown 是 README.md。
+# 根目录下随仓库发布的 Markdown 仅限 README.md 与 AGENTS.md。
 /*.md
 !/README.md
+!/AGENTS.md
 # docs/ 整体同上：设计稿与开发日志只在本地维护,不随本仓库发布。
 /docs/
