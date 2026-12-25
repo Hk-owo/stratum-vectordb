@@ -21,6 +21,7 @@
 #include "absl/status/statusor.h"
 #include "faiss/IndexFlat.h"
 #include "faiss/IndexHNSW.h"
+#include "faiss/IndexIVF.h"
 #include "faiss/index_io.h"
 #include "grpcpp/grpcpp.h"
 #include "gtest/gtest.h"
@@ -237,6 +238,52 @@ TEST_F(GrpcServiceTest, VectorIndexRejectsZeroDimensionChunks) {
   status = index_stub_->AddChunks(&add_ctx, add_req, &add_resp);
   EXPECT_FALSE(status.ok());
   EXPECT_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+}
+
+TEST_F(GrpcServiceTest, IVFAcrossSmallRPCs) {
+  ::vecstore::BuildIndexRequest build;
+  build.set_kb_id("ivf");
+  build.set_version_id(1);
+  build.set_ivf_hnsw(true);
+  build.set_nlist(4);
+  build.set_nprobe(2);
+  build.set_expected_total(200);
+  build.set_quantizer(::vecstore::QUANTIZER_SQ8);
+  ::vecstore::AddChunksRequest add;
+  add.set_kb_id("ivf");
+  add.set_version_id(1);
+  for (int i = 0; i < 200; ++i) {
+    auto* c = i < 10 ? build.add_chunks() : add.add_chunks();
+    c->set_chunk_id(std::to_string(i));
+    c->add_vector(static_cast<float>(i));
+    c->add_vector(1.f);
+  }
+  grpc::ClientContext a, b, c, d;
+  ::vecstore::BuildIndexResponse built;
+  ASSERT_TRUE(index_stub_->Build(&a, build, &built).ok());
+  EXPECT_GT(built.mem_bytes(), 0);
+  ::vecstore::AddChunksResponse added;
+  ASSERT_TRUE(index_stub_->AddChunks(&b, add, &added).ok());
+  EXPECT_GT(added.mem_bytes(), built.mem_bytes());
+  ::vecstore::SaveIndexRequest save;
+  save.set_kb_id("ivf");
+  save.set_version_id(1);
+  save.set_path((test_dir_ / "ivf.index").string());
+  ::vecstore::SaveIndexResponse sealed;
+  ASSERT_TRUE(index_stub_->Save(&c, save, &sealed).ok());
+  EXPECT_GT(sealed.mem_bytes(), 0);
+  std::unique_ptr<faiss::Index> raw(faiss::read_index(save.path().c_str()));
+  auto* ivf = dynamic_cast<faiss::IndexIVF*>(raw.get());
+  ASSERT_NE(ivf, nullptr);
+  EXPECT_EQ(ivf->nprobe, 2u);
+  EXPECT_EQ(ivf->nlist, 4u);
+  ::vecstore::LoadIndexRequest load;
+  load.set_kb_id("ivf");
+  load.set_version_id(2);
+  load.set_path(save.path());
+  ::vecstore::LoadIndexResponse loaded;
+  ASSERT_TRUE(index_stub_->Load(&d, load, &loaded).ok());
+  EXPECT_GT(loaded.mem_bytes(), 0);
 }
 
 TEST_F(GrpcServiceTest, VectorIndexBuildThenSearchRoundTrip) {

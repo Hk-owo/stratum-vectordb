@@ -181,3 +181,83 @@ func (im *IndexManagerImpl) shapeGraphFree(kbID string, versionID int64) (graphF
 	}
 	return im.artifactGraphFree(kbID, versionID)
 }
+
+type indexShape uint8
+
+const (
+	shapeUnknown indexShape = iota
+	shapeFlat
+	shapeHNSW
+	shapeIVF
+)
+
+func (im *IndexManagerImpl) chooseShape(ctx context.Context, kbID string, version int64, policy string, n int, cold bool) indexShape {
+	switch policy {
+	case "FLAT", "INDEX_TYPE_FLAT":
+		return shapeFlat
+	case "IVF", "INDEX_TYPE_IVF":
+		return shapeIVF
+	case "HNSW", "INDEX_TYPE_HNSW":
+		return shapeHNSW
+	}
+	if cold {
+		return shapeFlat
+	}
+	threshold := im.cfg.IVFThresholdChunks
+	minLists := int(im.cfg.IVFLists)
+	if minLists <= 0 {
+		minLists = 64
+	}
+	if threshold <= 0 {
+		return shapeHNSW
+	}
+	if n/39 >= minLists {
+		if n >= threshold {
+			return shapeIVF
+		}
+		if n >= threshold-threshold/5 && im.versionParent != nil {
+			parent, err := im.versionParent(ctx, kbID, version)
+			if err == nil && parent > 0 && parent != version && im.artifactShape(kbID, parent) == shapeIVF {
+				return shapeIVF
+			}
+		}
+	}
+	if n <= im.cfg.FlatThresholdChunks && im.cfg.FlatThresholdChunks > 0 {
+		return shapeFlat
+	}
+	return shapeHNSW
+}
+
+// Only consult immutable KB policy when traffic suggests a transition.
+// Cache pinned shapes for the lifetime of this resident snapshot.
+func (im *IndexManagerImpl) canReshape(ctx context.Context, key indexKey) bool {
+	im.mu.Lock()
+	entry := im.loaded[key]
+	fixed := entry != nil && entry.fixedShape
+	im.mu.Unlock()
+	if fixed {
+		return false
+	}
+	if im.kbMetaGetter != nil {
+		kb, err := im.kbMetaGetter(ctx, key.kbID)
+		if err != nil {
+			return false
+		}
+		fixed = kb.IndexType != "" && kb.IndexType != "AUTO"
+	}
+	if !fixed && im.cfg.IVFThresholdChunks > 0 && im.cfg.FlatThresholdChunks > 0 {
+		n, err := im.artifactChunkCount(key.kbID, key.versionID)
+		fixed = err == nil && n <= im.cfg.FlatThresholdChunks
+	}
+	if fixed && entry != nil {
+		im.mu.Lock()
+		entry.fixedShape = true
+		im.mu.Unlock()
+	}
+	return !fixed
+}
+
+func (im *IndexManagerImpl) removableShape(kbID string, versionID int64) (bool, bool) {
+	flat, known := im.shapeGraphFree(kbID, versionID)
+	return flat || im.artifactShape(kbID, versionID) == shapeIVF, known
+}

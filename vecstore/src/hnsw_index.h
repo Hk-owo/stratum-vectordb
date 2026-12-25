@@ -162,6 +162,8 @@ class HNSWVectorIndex : public VectorIndex {
   // Lock-free implementations. Callers must already hold state_mu_
   // (exclusive for *Locked; shared for SearchTopN / ExactScore).
   absl::Status ResetLocked();
+  absl::Status TrainIVF(int hint = 0);
+  std::vector<float> pending_;
   absl::Status AddChunksLocked(const std::vector<ChunkVector>& chunks);
   // LoadLocked is the shared body of Load and LoadForAppend, leaving the
   // index in final_state (READY / BUILDING). op names the caller for error

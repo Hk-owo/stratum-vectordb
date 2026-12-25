@@ -52,6 +52,8 @@ type mockVectorIndexClient struct {
 	removedChunkIDs   []string
 	removeChunksErr   error
 	// last Build RPC's quantizer fields, for asserting config forwarding.
+	lastBuildRequest   *vecstorepb.BuildIndexRequest
+	sealedBytes        int64
 	lastBuildQuantizer vecstorepb.QuantizerTypeProto
 	lastBuildPqM       int32
 	lastBuildPqNbits   int32
@@ -86,6 +88,7 @@ func (m *mockVectorIndexClient) Build(_ context.Context, in *vecstorepb.BuildInd
 	}
 	m.built[key] = results
 	m.buildCalls++
+	m.lastBuildRequest = in
 	m.lastBuildQuantizer = in.Quantizer
 	m.lastBuildPqM = in.PqM
 	m.lastBuildPqNbits = in.PqNbits
@@ -158,7 +161,7 @@ func (m *mockVectorIndexClient) Search(_ context.Context, in *vecstorepb.SearchI
 }
 
 func (m *mockVectorIndexClient) Save(_ context.Context, _ *vecstorepb.SaveIndexRequest, _ ...grpc.CallOption) (*vecstorepb.SaveIndexResponse, error) {
-	return &vecstorepb.SaveIndexResponse{}, nil
+	return &vecstorepb.SaveIndexResponse{MemBytes: m.sealedBytes}, nil
 }
 
 func (m *mockVectorIndexClient) Load(_ context.Context, in *vecstorepb.LoadIndexRequest, _ ...grpc.CallOption) (*vecstorepb.LoadIndexResponse, error) {

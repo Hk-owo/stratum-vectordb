@@ -5,7 +5,7 @@
 [![Go 1.24](https://img.shields.io/badge/Go-1.24-00ADD8?logo=go&logoColor=white)](https://go.dev/doc/go1.24)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**为 RAG 构建的分布式、版本化向量知识库。** 每次文档更新都产出一个可回滚、可审计的 MVCC 版本；元数据由自研 Raft 强一致复制，向量由 C++ Faiss HNSW 索引。
+**为 RAG 构建的分布式、版本化向量知识库。** 每次文档更新都产出一个可回滚、可审计的 MVCC 版本；元数据由自研 Raft 强一致复制，向量由 C++ Faiss 索引。
 
 ---
 
@@ -48,7 +48,7 @@ Stratum 只做 RAG 管线的**存储与检索层**；聊天历史、会话与 pr
   Raft 复制的元数据：       全部物理事实：文档(MVCC) · chunk ·
   知识库 · 版本链 ·         每版本索引 · 复制 · 追赶与修复
   活跃版本 · 副本可用性            │ gRPC
-                            C++ vecstore：Faiss HNSW（L0 内存）
+                            C++ vecstore：Faiss FLAT、HNSW、IVF-HNSW（L0 内存）
                             · .index 产物（L1 磁盘）· RocksDB 全精度向量（L2）
 ```
 
@@ -78,7 +78,8 @@ Stratum 只做 RAG 管线的**存储与检索层**；聊天历史、会话与 pr
 
 ### 3. 每版本一份索引 + owner 分片 + 按需拉取
 
-- **做法**：每个 (知识库, 版本) 一份独立 HNSW 索引，版本之间零干扰；索引**不在所有副本上复制**，而是按 (知识库, 版本) 确定性算出 owner 集（活跃版本所有副本都是 owner，非活跃版本按近期是否被查询加档）。需要索引的副本向持有者**拉取**产物直接装载，拉不到再自建；同一版本的并发拉取会合并成一次读盘。
+- **做法**：每个 (知识库, 版本) 一份独立 Faiss 索引，版本之间零干扰；索引**不在所有副本上复制**，而是按 (知识库, 版本) 确定性算出 owner 集（活跃版本所有副本都是 owner，非活跃版本按近期是否被查询加档）。需要索引的副本向持有者**拉取**产物直接装载，拉不到再自建；同一版本的并发拉取会合并成一次读盘。
+- **索引选型**：建库省略 `index_type` 时使用 AUTO。启用冷策略后冷版本使用 FLAT。按规模选择时默认不超过 1024 个向量使用 FLAT，达到 20 万切到 IVF-HNSW，其余使用 HNSW。本机父快照为 IVF 时，子版本达到 16 万即可保留。显式 `INDEX_TYPE_HNSW`、`INDEX_TYPE_FLAT`、`INDEX_TYPE_IVF` 优先。配置见 [configs/config1.yaml](configs/config1.yaml) 的 `index_manager`。将 `ivf_threshold_chunks` 设为 0 可关闭规模切换。显式 IVF 默认至少需要 2496 条向量，覆盖 `ivf_nlist` 后至少需要其 39 倍。
 - **调度**：构建池是两级优先队列——有人在等的实时构建永远先于后台补建，补建积压再多也挡不住一次实时写入。
 - **代价**：构建总成本随**版本数**超线性增长（3+5 每库 3 副本下 8 批 → 20 批：53.3 s → 4 m 42.1 s）。owner 分片减少的是持有份数，而非单份成本；纯追加的版本会以父版本产物为起点只追加新 chunk 来缓解。
 
@@ -243,7 +244,7 @@ scripts/t4-integration.sh -s 5 --no-up
 | `internal/sync` | 节点间数据推送 / 拉取 / 增量流、心跳与在线迁移导出/安装 |
 | `internal/wire` · `authmeta` · `errors` · `rpcpool` · `fsutil` | 控制/存储协议编解码、服务站 HMAC 信任标记、跨进程错误码、gRPC 长连接池与原子文件工具 |
 | `service/` | 对外 gRPC 服务实现（含 `StorageAdminService`）与 `/metrics` gRPC 计数指标 |
-| `vecstore/` | C++17 向量存储：Faiss HNSW / 量化粗筛 + RocksDB 全精度向量（CRC-32C 旁车） |
+| `vecstore/` | C++17 向量存储：Faiss FLAT、HNSW、IVF-HNSW 量化粗筛 + RocksDB 全精度向量（CRC-32C 旁车） |
 | `cmd/stratum-gateway` · `web/` | HTTP 网关、运维台与 Web 控制台 |
 | `integration/` | 进程内集成测试与 Docker 集群测试（含 3+5 放置与迁移验收） |
 
@@ -271,7 +272,7 @@ scripts/t4-integration.sh -s 5 --no-up
 - **保留**：每个知识库保留 `gc.version_retention_count`（默认 50）个最新版本的产物。**访问保护**另外保留窗口内（默认 24 h）被查询过的版本，上限默认同为 50，访问时间写在旁车文件里，重启后仍有效。`RebuildIndex` / `WarmupVersion` 也会登记访问。
 - **冷版本免图分层**：版本连续 `cold_threshold_ms`（默认 0 = 关闭）未被查询时，以"量化码 + 暴力扫描"的免图形态构建，查询语义不变；在阈值一半内被查询则重建回带图形态，两阈值之间是迟滞带。形态随产物旁车走，拉取或重启后都能正确识别。
 - **纯追加复用**：版本 N 只是 N−1 的纯追加且父产物在本地时，以父产物为起点只追加新 chunk；墓碑占比超过 `append_max_dead_ratio`（默认 0.2）时改为全量重建。
-- **墓碑回收**：默认开启的滚动回收——一次只动一个副本，该副本临时退出服务池（查询返回可重试哨兵，服务站换候选）。墓碑占比超过 `gc_ratio_threshold`（默认 0.3）时触发；收集前确认"除我之外至少还有 `serving_replica_min`（默认 1）个副本在服务"，否则以 `gc_blocked_versions` 上报。回收门槛必须高于复用门槛，否则追加路径总会抢先重建、回收永远看不到候选——这一约束由测试钉住。带图形态只能整图重建（Faiss HNSW 不支持删点），阈值 `graph_rebuild_ratio` 默认 0.5。
+- **墓碑回收**：默认开启的滚动回收——一次只动一个副本，该副本临时退出服务池（查询返回可重试哨兵，服务站换候选）。墓碑占比超过 `gc_ratio_threshold`（默认 0.3）时触发；收集前确认"除我之外至少还有 `serving_replica_min`（默认 1）个副本在服务"，否则以 `gc_blocked_versions` 上报。回收门槛必须高于复用门槛，否则追加路径总会抢先重建、回收永远看不到候选——这一约束由测试钉住。FLAT 和 IVF-HNSW 可原地删除。普通 HNSW 只能整图重建（Faiss HNSW 不支持删点），阈值 `graph_rebuild_ratio` 默认 0.5。
 - **码本重训**：对 `SQ8` / `PQ`，自上次训练以来新增向量超过基线的 `max_codebook_drift_ratio`（默认 0.25）或追加次数超过 `max_codebook_appends`（默认 50）时全量重建；免训练类型不参与判定。
 - **残留回收**：构建失败留下的临时文件按 mtime 超过 `build_abandon_timeout_ms`（默认 30 分钟）回收；同一版本产物的读写另有分片锁。
 - **vecstore 生命周期**：每个索引实例显式区分 `EMPTY` / `BUILDING` / `READY`，读锁贯穿查询（含 rerank 磁盘 IO），写锁保护构建、加载与重置，避免并发下的 use-after-free 与错位结果。

@@ -50,12 +50,12 @@ enum FailureSide {
   FAILURE_SIDE_INDEX = 1; // the index side
 }
 
-// IndexType mirrors KnowledgeBaseMeta.IndexType. Only HNSW has a real
-// implementation today; IVF / FLAT are reserved for later iterations.
+// Omitted creation policy selects AUTO. Existing numeric values stay stable.
 enum IndexType {
   INDEX_TYPE_HNSW = 0;
   INDEX_TYPE_IVF = 1;
   INDEX_TYPE_FLAT = 2;
+  INDEX_TYPE_AUTO = 3;
 }
 
 // Similarity mirrors KnowledgeBaseMeta.Similarity.
@@ -217,7 +217,7 @@ message CreateKnowledgeBaseRequest {
   string name = 1;
   int32 chunk_window_size = 2;
   int32 chunk_overlap_size = 3;
-  IndexType index_type = 4;   // optional; defaults to HNSW
+  optional IndexType index_type = 4;
   Similarity similarity = 5;  // optional; defaults to COSINE
   EmbedConfig embed_config = 6;
   QuantizerType quantizer = 7;  // optional; defaults to QUANTIZER_OFF

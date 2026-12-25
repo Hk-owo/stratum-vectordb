@@ -417,9 +417,8 @@ type VectorIndexServiceClient interface {
 	// instead of trusting that a build-completion callback was delivered.
 	ExistsIndex(ctx context.Context, in *ExistsIndexRequest, opts ...grpc.CallOption) (*ExistsIndexResponse, error)
 	// RemoveChunks drops the named chunks' vectors from the index and compacts
-	// the storage. Only graph-free shapes can do this: faiss compacts
-	// IndexFlatCodes (the *_FLAT family) but cannot repair an HNSW graph, so a
-	// graphed index answers FAILED_PRECONDITION. The index must still be open —
+	// the storage. Flat and IVF-HNSW can remove vectors in place. Plain
+	// HNSW answers FAILED_PRECONDITION. The index must still be open —
 	// Save seals a build (BUILDING -> READY), so a sealed index has to be
 	// reopened with LoadForAppend before it can be modified. Used by §8.6(c)'s
 	// deletion path to drop the vectors a version no longer needs, instead of
@@ -583,9 +582,8 @@ type VectorIndexServiceServer interface {
 	// instead of trusting that a build-completion callback was delivered.
 	ExistsIndex(context.Context, *ExistsIndexRequest) (*ExistsIndexResponse, error)
 	// RemoveChunks drops the named chunks' vectors from the index and compacts
-	// the storage. Only graph-free shapes can do this: faiss compacts
-	// IndexFlatCodes (the *_FLAT family) but cannot repair an HNSW graph, so a
-	// graphed index answers FAILED_PRECONDITION. The index must still be open —
+	// the storage. Flat and IVF-HNSW can remove vectors in place. Plain
+	// HNSW answers FAILED_PRECONDITION. The index must still be open —
 	// Save seals a build (BUILDING -> READY), so a sealed index has to be
 	// reopened with LoadForAppend before it can be modified. Used by §8.6(c)'s
 	// deletion path to drop the vectors a version no longer needs, instead of

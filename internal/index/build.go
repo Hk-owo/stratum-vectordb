@@ -228,6 +228,9 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 			im.loadedBytes += sizeBytes
 			// Remember which shape is now on disk, so a version whose
 			// shape already matches its traffic is not rebuilt (§8.6a).
+			if actual, known := im.artifactGraphFree(kbID, versionID); known {
+				graphFree = actual
+			}
 			im.builtGraphFree[key] = graphFree
 			// A version nobody has searched yet has no access record;
 			// seed one so the cold policy has a baseline to age from
@@ -394,7 +397,14 @@ func (im *IndexManagerImpl) buildWithRetry(kbID string, versionID int64, graphFr
 func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID int64, graphFree bool, skipReuse bool) (int64, error) {
 	// Forward the KB-level quantizer config with every Build RPC; OFF
 	// (default) keeps the historical full-precision index type.
-	quantizerType, pqM, pqNBits := im.buildQuantizerFromKB(ctx, kbID, graphFree)
+	var kb types.KnowledgeBaseMeta
+	if im.kbMetaGetter != nil {
+		meta, err := im.kbMetaGetter(ctx, kbID)
+		if err != nil {
+			return 0, fmt.Errorf("index: KB metadata: %w", err)
+		}
+		kb = meta
+	}
 	// Last reported in-memory estimate from the vecstore (0 = unreported).
 	reportedMemBytes := int64(0)
 
@@ -418,6 +428,17 @@ func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID in
 		if err != nil {
 			return 0, fmt.Errorf("index: ListChunkIDsByDocs: %w", err)
 		}
+	}
+
+	shape := im.chooseShape(ctx, kbID, versionID, kb.IndexType, len(chunkIDs), graphFree)
+	graphFree = shape == shapeFlat
+	quantizerType, pqM, pqNBits := quantizerForKB(kb, graphFree)
+	metric := vecstorepb.MetricTypeProto_COSINE
+	switch kb.Similarity {
+	case "EUCLIDEAN", "SIMILARITY_EUCLIDEAN":
+		metric = vecstorepb.MetricTypeProto_EUCLIDEAN
+	case "INNER_PRODUCT", "SIMILARITY_INNER_PRODUCT":
+		metric = vecstorepb.MetricTypeProto_INNER_PRODUCT
 	}
 
 	// 码本刷新判定（docs/已实施/codebook-refresh-plan.md §3）：只在"追加复用本来会发生"
@@ -449,8 +470,8 @@ func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID in
 	// re-encoded under a new codebook in place, so a full rebuild is the only
 	// way to refresh it).
 	if !skipReuse {
-		if parentID, delta, dead, ok := im.appendBase(ctx, kbID, versionID, graphFree, chunkIDs); ok {
-			size, appendErr := im.buildFromBase(ctx, kbID, versionID, parentID, delta, dead, len(chunkIDs), graphFree)
+		if parentID, delta, dead, ok := im.appendBase(ctx, kbID, versionID, shape, chunkIDs); ok {
+			size, appendErr := im.buildFromBase(ctx, kbID, versionID, parentID, delta, dead, len(chunkIDs), shape != shapeHNSW)
 			if appendErr == nil {
 				im.warmVersionView(kbID, versionID, docIDs, chunkToDocs)
 				im.logger.Info("index: built by appending to the parent version's artifact (§8.6c)",
@@ -565,13 +586,17 @@ func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID in
 		}
 		if i == 0 {
 			resp, buildErr := im.vectorIndexClient.Build(ctx, &vecstorepb.BuildIndexRequest{
-				KbId:      kbID,
-				VersionId: versionID,
-				Chunks:    chunks,
-				Metric:    vecstorepb.MetricTypeProto_COSINE,
-				Quantizer: quantizerType,
-				PqM:       pqM,
-				PqNbits:   pqNBits,
+				KbId:          kbID,
+				VersionId:     versionID,
+				Chunks:        chunks,
+				Metric:        metric,
+				IvfHnsw:       shape == shapeIVF,
+				ExpectedTotal: int64(len(chunkIDs)),
+				Nlist:         im.cfg.IVFLists,
+				Nprobe:        im.cfg.IVFProbes,
+				Quantizer:     quantizerType,
+				PqM:           pqM,
+				PqNbits:       pqNBits,
 			})
 			if buildErr != nil {
 				return 0, fmt.Errorf("index: Build RPC: %w", buildErr)
@@ -596,7 +621,7 @@ func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID in
 	// over the 4×d×n vector-payload estimate (which is only right for
 	// full-precision OFF indexes). OFF KBs and unreported quantized
 	// builds keep the historical sizeBytes estimate.
-	if quantizerType != vecstorepb.QuantizerTypeProto_QUANTIZER_OFF && reportedMemBytes > 0 {
+	if (shape == shapeIVF || quantizerType != vecstorepb.QuantizerTypeProto_QUANTIZER_OFF) && reportedMemBytes > 0 {
 		sizeBytes = reportedMemBytes
 	}
 
@@ -604,8 +629,12 @@ func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID in
 	// status is derived from. A failed save means the build is not
 	// durable, so it is reported as a build failure (the caller marks the
 	// version FAILED instead of READY).
-	if err := im.saveToDisk(ctx, kbID, versionID); err != nil {
+	sealed, err := im.saveToDisk(ctx, kbID, versionID)
+	if err != nil {
 		return sizeBytes, err
+	}
+	if shape == shapeIVF && sealed > 0 {
+		sizeBytes = sealed
 	}
 	im.warmVersionView(kbID, versionID, docIDs, chunkToDocs)
 	return sizeBytes, nil
@@ -644,7 +673,7 @@ type chunkVec struct {
 //     wants — extending a graph-free artifact into a graphed index would have
 //     to rebuild anyway (and vice versa), and right after a restart nothing is
 //     known, so the conservative answer there is "no";
-//   - at least one chunk to append (with none, reuse is a copy, not a saving).
+//   - at least one chunk to append, except IVF can also reuse for deletion-only versions.
 //
 // Deletions do NOT disqualify the reuse: HNSW cannot remove vectors, so a
 // version that deletes documents leaves dead vectors in the base — but they
@@ -654,7 +683,7 @@ type chunkVec struct {
 // the base is dead is only known after the base is loaded (its `ntotal`),
 // which is why buildFromBase checks the ratio and may still fall back.
 func (im *IndexManagerImpl) appendBase(
-	ctx context.Context, kbID string, versionID int64, graphFree bool, chunkIDs []string,
+	ctx context.Context, kbID string, versionID int64, shape indexShape, chunkIDs []string,
 ) (parentID int64, delta []string, dead []string, ok bool) {
 	if im.versionParent == nil || im.cfg.IndexDataDir == "" || len(chunkIDs) == 0 {
 		return 0, nil, nil, false
@@ -679,7 +708,8 @@ func (im *IndexManagerImpl) appendBase(
 	// be read (a sidecar written before §8.6a) stays unknown, and this returns
 	// false: the old conservative rebuild.
 	parentGraphFree, known := im.shapeGraphFree(kbID, parent)
-	if !known || parentGraphFree != graphFree {
+	graphFree := shape == shapeFlat
+	if !known || parentGraphFree != graphFree || (im.artifactShape(kbID, parent) == shapeIVF) != (shape == shapeIVF) {
 		im.buildLogger().Debug("index: §8.6c reuse skipped — the parent's shape is not usable here",
 			zap.String("kb_id", kbID), zap.Int64("version_id", versionID),
 			zap.Int64("parent_version_id", parent),
@@ -710,7 +740,7 @@ func (im *IndexManagerImpl) appendBase(
 			delta = append(delta, id)
 		}
 	}
-	if len(delta) == 0 {
+	if len(delta) == 0 && shape != shapeIVF {
 		// Nothing new: the parent's artifact already describes this version's
 		// chunk set (or is a superset of it), so reusing it would be a copy at
 		// best — and if this version deleted anything, the dead vectors would
@@ -718,8 +748,8 @@ func (im *IndexManagerImpl) appendBase(
 		return 0, nil, nil, false
 	}
 	// Chunks the parent holds and this version no longer does: the deletions of
-	// this step. A graph-free base can drop their vectors outright (§8.6c's
-	// RemoveChunks); a graphed one has to carry them as tombstones until the
+	// this step. Flat and IVF bases can drop their vectors outright (§8.6c's
+	// RemoveChunks); plain HNSW has to carry them as tombstones until the
 	// dead-vector ratio forces a rebuild.
 	dead = make([]string, 0)
 	for _, id := range parentChunkIDs {
@@ -737,7 +767,7 @@ func (im *IndexManagerImpl) appendBase(
 // reuses a base whose shape matches the build's target.
 func (im *IndexManagerImpl) buildFromBase(
 	ctx context.Context, kbID string, versionID, parentID int64, delta, dead []string,
-	totalChunks int, graphFree bool,
+	totalChunks int, removable bool,
 ) (int64, error) {
 	resp, err := im.vectorIndexClient.LoadForAppend(ctx, &vecstorepb.LoadIndexForAppendRequest{
 		KbId: kbID, VersionId: versionID, Path: im.indexPath(kbID, parentID),
@@ -747,12 +777,12 @@ func (im *IndexManagerImpl) buildFromBase(
 	}
 	baseNtotal := resp.GetBaseNtotal()
 
-	// §8.6(c) deletions, cheap path: a graph-free base can drop the vectors
+	// §8.6(c) deletions, cheap path: a flat or IVF base can drop the vectors
 	// this version no longer needs, so they never become tombstones at all
-	// (faiss compacts IndexFlatCodes; a graphed index cannot remove). The
+	// (only plain HNSW cannot remove individual vectors). The
 	// build is still open here — Save is what seals it — which is exactly the
 	// window RemoveChunks requires.
-	if graphFree && len(dead) > 0 {
+	if removable && len(dead) > 0 {
 		removed, removeErr := im.removeDeadChunks(ctx, kbID, versionID, dead)
 		if removeErr != nil {
 			return 0, fmt.Errorf("index: RemoveChunks RPC (append reuse): %w", removeErr)
@@ -799,8 +829,12 @@ func (im *IndexManagerImpl) buildFromBase(
 		reportedMemBytes = addResp.GetMemBytes()
 	}
 
-	if err := im.saveToDisk(ctx, kbID, versionID); err != nil {
+	sealed, err := im.saveToDisk(ctx, kbID, versionID)
+	if err != nil {
 		return 0, err
+	}
+	if sealed > 0 {
+		return sealed, nil
 	}
 	// Memory accounting: prefer what the vecstore reports for the whole
 	// resident structure (base + delta); otherwise the parent's recorded

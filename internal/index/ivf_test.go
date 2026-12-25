@@ -1,0 +1,113 @@
+package index
+
+import (
+	"context"
+	"testing"
+
+	vecstorepb "stratum/api/proto/vecstore"
+	"stratum/internal/types"
+)
+
+func TestIVFPolicyAndSidecar(t *testing.T) {
+	dir := t.TempDir()
+	im := newGCCollectManager(t, IndexManagerConfig{IndexDataDir: dir, IVFThresholdChunks: 10000, FlatThresholdChunks: 100}, WithVersionParentGetter(func(context.Context, string, int64) (int64, error) { return 1, nil }))
+	defer im.Close()
+	ctx := context.Background()
+	for _, tc := range []struct {
+		policy string
+		n      int
+		cold   bool
+		want   indexShape
+	}{
+		{"AUTO", 100, false, shapeFlat}, {"", 101, false, shapeHNSW}, {"AUTO", 9999, false, shapeHNSW}, {"AUTO", 10000, false, shapeIVF}, {"AUTO", 10000, true, shapeFlat},
+		{"IVF", 9000, true, shapeIVF}, {"HNSW", 10000, true, shapeHNSW}, {"FLAT", 10000, false, shapeFlat},
+	} {
+		if got := im.chooseShape(ctx, "kb", 2, tc.policy, tc.n, tc.cold); got != tc.want {
+			t.Errorf("%+v got %d", tc, got)
+		}
+	}
+	for line, want := range map[string]indexShape{"graph_free 0": shapeHNSW, "graph_free 1": shapeFlat, "shape ivf_hnsw": shapeIVF} {
+		gcArtifact(t, dir, "kb", 1, append(gcHeader(), line, "trained 10000 1"), []string{gcChunkID(1)})
+		if im.artifactShape("kb", 1) != want || looksLikeChunkID(line) {
+			t.Fatal(line)
+		}
+		if (im.chooseShape(ctx, "kb", 2, "AUTO", 8000, false) == shapeIVF) != (want == shapeIVF) {
+			t.Fatal("hold only an IVF parent")
+		}
+		if im.chooseShape(ctx, "kb", 2, "AUTO", 7999, false) != shapeHNSW {
+			t.Fatal("below hysteresis band")
+		}
+	}
+	gcArtifact(t, dir, "kb", 1, append(gcHeader(), "shape ivf_hnsw", "trained 10000 1"), nil)
+	needed, _, _ := im.codebookRefreshNeeded(ctx, "kb", 2, vecstorepb.QuantizerTypeProto_QUANTIZER_OFF, 13000)
+	if !needed {
+		t.Fatal("IVF-Flat centroids must retrain even with quantization off")
+	}
+	im.cfg.IVFThresholdChunks = 0
+	if im.chooseShape(ctx, "kb", 2, "AUTO", 20000, false) != shapeHNSW {
+		t.Fatal("disabled IVF")
+	}
+}
+
+func TestIVFBuildRPC(t *testing.T) {
+	im := newIndexManagerWithData(t, WithKBMetaGetter(func(context.Context, string) (types.KnowledgeBaseMeta, error) {
+		return types.KnowledgeBaseMeta{IndexType: "IVF", QuantizerType: "SQ8", Similarity: "EUCLIDEAN"}, nil
+	}))
+	defer im.Close()
+	im.cfg.IVFLists = 64
+	im.cfg.IVFProbes = 9
+	vc := im.vectorIndexClient.(*mockVectorIndexClient)
+	vc.sealedBytes = 54321
+	size, err := im.buildWithRetry("kb", 1, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := vc.lastBuildRequest
+	if !r.GetIvfHnsw() || r.GetNlist() != 64 || r.GetNprobe() != 9 || r.GetExpectedTotal() != 1 || r.GetMetric() != vecstorepb.MetricTypeProto_EUCLIDEAN || r.GetQuantizer() != vecstorepb.QuantizerTypeProto_QUANTIZER_SQ8 || size != 54321 {
+		t.Fatalf("build %v size %d", r, size)
+	}
+}
+
+func TestIVFGCUsesInPlaceRemoval(t *testing.T) {
+	dir := t.TempDir()
+	ids := []string{gcChunkID(1), gcChunkID(2), gcChunkID(3)}
+	gcArtifact(t, dir, "kb", 1, append(gcHeader(), "shape ivf_hnsw", "trained 3 0"), ids)
+	im := newGCManager(t, dir, map[int64][]string{1: ids[:2]}, map[string]int64{"kb": 1}, WithGCReplicaCounter(&gcCountingCounter{others: 3}, 11))
+	defer im.Close()
+	im.cfg.GCEnabled = true
+	vc := newMockVectorIndexClient()
+	im.vectorIndexClient = vc
+	vc.sealedBytes = 123
+	ctx := context.Background()
+	im.collectCandidates(ctx, im.scanGCCandidates(ctx))
+	if vc.loadForAppendCalls != 1 || vc.removeChunksCalls != 1 || vc.buildCalls != 0 || len(vc.removedChunkIDs) != 1 || vc.removedChunkIDs[0] != ids[2] || im.inMaintenance(indexKey{"kb", 1}) || im.readSizeSidecar("kb", 1) != 123 {
+		t.Fatalf("load %d remove %v build %d", vc.loadForAppendCalls, vc.removedChunkIDs, vc.buildCalls)
+	}
+}
+
+func TestIVFDeletionOnlyAndShapeBoundary(t *testing.T) {
+	for _, parent := range []string{"shape ivf_hnsw", "graph_free 0", "graph_free 1"} {
+		t.Run(parent, func(t *testing.T) {
+			ds := newDocSource()
+			ds.addDoc(1, "before", []string{"a", "b"}, map[string][]float32{"a": {1, 0}, "b": {0, 1}})
+			ds.addDoc(2, "after", []string{"b"}, map[string][]float32{"b": {0, 1}})
+			vc, im := appendTestCase(t, ds)
+			defer im.Close()
+			im.kbMetaGetter = func(context.Context, string) (types.KnowledgeBaseMeta, error) {
+				return types.KnowledgeBaseMeta{IndexType: "IVF"}, nil
+			}
+			gcArtifact(t, im.cfg.IndexDataDir, "kb-1", 1, append(gcHeader(), parent, "trained 2 0"), []string{"a", "b"})
+			vc.loadForAppendBaseNtotal = 2
+			if _, err := im.buildWithRetry("kb-1", 2, false); err != nil {
+				t.Fatal(err)
+			}
+			if parent == "shape ivf_hnsw" {
+				if vc.loadForAppendCalls != 1 || vc.buildCalls != 0 || vc.addChunksCalls != 0 || len(vc.removedChunkIDs) != 1 || vc.removedChunkIDs[0] != "a" {
+					t.Fatalf("unexpected deletion-only build: load=%d build=%d add=%d removed=%v", vc.loadForAppendCalls, vc.buildCalls, vc.addChunksCalls, vc.removedChunkIDs)
+				}
+			} else if vc.loadForAppendCalls != 0 || vc.buildCalls != 1 || !vc.lastBuildRequest.GetIvfHnsw() {
+				t.Fatal("shape change must train a fresh IVF")
+			}
+		})
+	}
+}

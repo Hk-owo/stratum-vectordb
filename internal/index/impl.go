@@ -19,6 +19,9 @@ import (
 // IndexManagerConfig holds the configuration knobs for IndexManagerImpl,
 // corresponding directly to the index_manager section of the node config.
 type IndexManagerConfig struct {
+	IVFThresholdChunks  int
+	FlatThresholdChunks int
+	IVFLists, IVFProbes int32
 	// LRUCapacity is the maximum number of indexes to keep in memory.
 	LRUCapacity int
 
@@ -534,6 +537,7 @@ type IndexManagerImpl struct {
 }
 
 type loadedIndex struct {
+	fixedShape bool
 	refCount   int
 	lastAccess time.Time
 }

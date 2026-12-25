@@ -20,6 +20,7 @@
 #include "faiss/Index.h"
 #include "faiss/IndexFlat.h"
 #include "faiss/IndexHNSW.h"
+#include "faiss/IndexIVF.h"
 #include "faiss/impl/IDSelector.h"
 #include "faiss/index_io.h"
 #include "gtest/gtest.h"
@@ -1440,6 +1441,82 @@ TEST_F(HNSWVectorIndexTest, KnownChunkIDsReleasedOnSaveAndOmittedOnLoad) {
   std::vector<ChunkVector> dup_batch = {raw_chunks[0]};
   ASSERT_TRUE(reopened.AddChunks(dup_batch).ok());
   EXPECT_EQ(reopened.TotalVectors(), 12);
+}
+
+TEST_F(HNSWVectorIndexTest, IVFBatchedRoundTripRemoveAndRerank) {
+  std::mt19937 rng(17);
+  auto chunks = MakeRandomChunks(400, rng);
+  auto db = RocksDBChunkStorage::Open((test_dir_ / "db").string());
+  ASSERT_TRUE(db.ok());
+  WriteChunksToStore(db->get(), "kb", chunks);
+  const auto& q = chunks.back().vector;
+  for (auto type :
+       {QuantizerType::kOff, QuantizerType::kSQ8, QuantizerType::kSQFP16, QuantizerType::kPQ}) {
+    for (auto metric : {MetricType::COSINE, MetricType::EUCLIDEAN, MetricType::INNER_PRODUCT}) {
+      QuantizerConfig cfg;
+      cfg.ivf_hnsw = true;
+      cfg.nlist = 8;
+      cfg.nprobe = 8;
+      cfg.type = type;
+      cfg.pq_m = 4;
+      cfg.pq_nbits = 3;
+      cfg.expected_total = type == QuantizerType::kOff ? 0 : 400;
+      HNSWVectorIndex idx(cfg);
+      ASSERT_TRUE(idx.Build({chunks.front()}, metric).ok());
+      ASSERT_TRUE(idx.AddChunks({chunks.begin(), chunks.begin() + 150}).ok());
+      EXPECT_EQ(idx.TotalVectors(), 150);
+      EXPECT_GT(idx.EstimatedMemoryBytes(), 0);
+      ASSERT_TRUE(idx.AddChunks({chunks.begin() + 150, chunks.end()}).ok());
+      auto status = idx.Save(save_path_);
+      ASSERT_TRUE(status.ok()) << status;
+      EXPECT_EQ(idx.KnownChunkIDCount(), 0u);
+      HNSWVectorIndex reopened;
+      ASSERT_TRUE(reopened.LoadForAppend(save_path_).ok());
+      auto removed = reopened.RemoveChunks({chunks[1].chunk_id, chunks[7].chunk_id});
+      ASSERT_TRUE(removed.ok());
+      EXPECT_EQ(*removed, 2u);
+      ASSERT_TRUE(reopened.AddChunks({chunks[1], chunks.back()}).ok());
+      EXPECT_EQ(reopened.KnownChunkIDCount(), 399u);
+      ASSERT_TRUE(reopened.Save(save_path_).ok());
+      HNSWVectorIndex loaded;
+      ASSERT_TRUE(loaded.Load(save_path_).ok());
+      EXPECT_GT(loaded.EstimatedMemoryBytes(),
+                loaded.SideTableMemoryBytes() + 399 * 8 + 8 * kDim * 4);
+      auto result = loaded.SearchWithRerank(db->get(), "kb", q, 399, 400);
+      ASSERT_TRUE(result.ok()) << result.status();
+      ASSERT_EQ(result->size(), 399u);
+      EXPECT_EQ(result->front().chunk_id, chunks.back().chunk_id);
+      float target = metric == MetricType::COSINE ? 1.f : 0.f;
+      if (metric == MetricType::INNER_PRODUCT)
+        for (float x : q) target += x * x;
+      EXPECT_NEAR(result->front().score, target, 1e-4);
+      std::set<std::string> ids;
+      for (const auto& r : *result) ids.insert(r.chunk_id);
+      EXPECT_EQ(ids.size(), 399u);
+      EXPECT_EQ(ids.count(chunks[7].chunk_id), 0u);
+      if (type != QuantizerType::kOff) {
+        auto cancelled = loaded.SearchWithRerank(db->get(), "kb", q, 10, 80, [] { return true; });
+        EXPECT_EQ(cancelled.status().code(), absl::StatusCode::kCancelled);
+      }
+    }
+  }
+}
+
+TEST_F(HNSWVectorIndexTest, IVFAutoTrainingSize) {
+  QuantizerConfig cfg;
+  cfg.ivf_hnsw = true;
+  std::mt19937 rng(20);
+  HNSWVectorIndex idx(cfg);
+  ASSERT_TRUE(idx.Build(MakeRandomChunks(100, rng), MetricType::COSINE).ok());
+  EXPECT_EQ(idx.Save(save_path_).code(), absl::StatusCode::kInvalidArgument);
+  ASSERT_TRUE(idx.Build(MakeRandomChunks(2500, rng), MetricType::COSINE).ok());
+  ASSERT_TRUE(idx.Save(save_path_).ok());
+  std::unique_ptr<faiss::Index> raw(faiss::read_index(save_path_.c_str()));
+  auto* ivf = dynamic_cast<faiss::IndexIVF*>(raw.get());
+  ASSERT_NE(ivf, nullptr);
+  EXPECT_EQ(ivf->nlist, 64u);
+  EXPECT_EQ(ivf->nprobe, 8u);
+  EXPECT_NE(dynamic_cast<faiss::IndexHNSWFlat*>(ivf->quantizer), nullptr);
 }
 
 }  // namespace

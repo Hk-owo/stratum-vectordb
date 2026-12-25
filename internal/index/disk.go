@@ -22,9 +22,9 @@ import (
 // side's Save writes both files. Idempotent: a repeat save overwrites.
 // With an empty IndexDataDir (unconfigured, as in in-process tests) the
 // save is skipped and the index stays in-memory only.
-func (im *IndexManagerImpl) saveToDisk(ctx context.Context, kbID string, versionID int64) error {
+func (im *IndexManagerImpl) saveToDisk(ctx context.Context, kbID string, versionID int64) (int64, error) {
 	if im.cfg.IndexDataDir == "" {
-		return nil // persistence not configured
+		return 0, nil // persistence not configured
 	}
 	// The same shard lock InstallIndex and ReadIndexFiles take (installShards).
 	// A build and an install of one version are two writers of the same pair of
@@ -43,10 +43,10 @@ func (im *IndexManagerImpl) saveToDisk(ctx context.Context, kbID string, version
 	// MkdirAll 的权限位会被进程 umask(022) 收窄，故创建后显式 Chmod。
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o777); err != nil {
-		return fmt.Errorf("index: save mkdir: %w", err)
+		return 0, fmt.Errorf("index: save mkdir: %w", err)
 	}
 	if err := os.Chmod(dir, 0o777); err != nil {
-		return fmt.Errorf("index: save chmod: %w", err)
+		return 0, fmt.Errorf("index: save chmod: %w", err)
 	}
 	// The INTERMEDIATE level is shared as well. MkdirAll applies its mode only to
 	// the leaves it creates, and umask narrows it further, so <IndexDataDir>/index
@@ -55,14 +55,15 @@ func (im *IndexManagerImpl) saveToDisk(ctx context.Context, kbID string, version
 	// first (which it does), but it contradicts what the mode above promises, and
 	// it silently breaks any path where the vecstore side makes a directory itself.
 	if err := os.Chmod(filepath.Dir(dir), 0o777); err != nil {
-		return fmt.Errorf("index: save chmod parent: %w", err)
+		return 0, fmt.Errorf("index: save chmod parent: %w", err)
 	}
-	if _, err := im.vectorIndexClient.Save(ctx, &vecstorepb.SaveIndexRequest{
+	resp, err := im.vectorIndexClient.Save(ctx, &vecstorepb.SaveIndexRequest{
 		KbId: kbID, VersionId: versionID, Path: path,
-	}); err != nil {
-		return fmt.Errorf("index: Save RPC: %w", err)
+	})
+	if err != nil {
+		return 0, fmt.Errorf("index: Save RPC: %w", err)
 	}
-	return nil
+	return resp.GetMemBytes(), nil
 }
 
 // indexPath returns the on-disk path of (kbID, versionID)'s persisted

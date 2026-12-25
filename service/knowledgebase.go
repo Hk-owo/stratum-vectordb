@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -235,14 +236,14 @@ func (s *KnowledgeBaseServiceImpl) CreateKnowledgeBase(ctx context.Context, req 
 		return nil, status.Error(codes.Internal, "knowledgebase: could not mint a knowledge base id")
 	}
 
-	indexType := req.IndexType.String()
-	if req.IndexType == pb.IndexType_INDEX_TYPE_HNSW || indexType == "" || indexType == "INDEX_TYPE_HNSW" {
-		indexType = "HNSW"
+	indexType := "AUTO"
+	if req.IndexType != nil {
+		if _, ok := pb.IndexType_name[int32(req.GetIndexType())]; !ok {
+			return nil, status.Error(codes.InvalidArgument, "unknown index type")
+		}
+		indexType = strings.TrimPrefix(req.GetIndexType().String(), "INDEX_TYPE_")
 	}
-	similarity := req.Similarity.String()
-	if similarity == "" || similarity == "SIMILARITY_COSINE" {
-		similarity = "COSINE"
-	}
+	similarity := strings.TrimPrefix(req.Similarity.String(), "SIMILARITY_")
 	quantizer := quantizerFromProto(req.Quantizer)
 	if req.Quantizer == pb.QuantizerType_QUANTIZER_OFF && s.defaultQuantizer != "" && s.defaultQuantizer != "OFF" {
 		quantizer = s.defaultQuantizer
@@ -653,9 +654,11 @@ func kbToProto(kb types.KnowledgeBaseMeta) *pb.KnowledgeBaseInfo {
 
 func indexTypeToProto(s string) pb.IndexType {
 	switch s {
-	case "IVF":
+	case "AUTO":
+		return pb.IndexType_INDEX_TYPE_AUTO
+	case "IVF", "INDEX_TYPE_IVF":
 		return pb.IndexType_INDEX_TYPE_IVF
-	case "FLAT":
+	case "FLAT", "INDEX_TYPE_FLAT":
 		return pb.IndexType_INDEX_TYPE_FLAT
 	default:
 		return pb.IndexType_INDEX_TYPE_HNSW

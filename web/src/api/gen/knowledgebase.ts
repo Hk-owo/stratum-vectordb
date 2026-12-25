@@ -75,14 +75,12 @@ export enum FailureSide {
   UNRECOGNIZED = "UNRECOGNIZED",
 }
 
-/**
- * IndexType mirrors KnowledgeBaseMeta.IndexType. Only HNSW has a real
- * implementation today; IVF / FLAT are reserved for later iterations.
- */
+/** Omitted creation policy selects AUTO. Existing numeric values stay stable. */
 export enum IndexType {
   INDEX_TYPE_HNSW = "INDEX_TYPE_HNSW",
   INDEX_TYPE_IVF = "INDEX_TYPE_IVF",
   INDEX_TYPE_FLAT = "INDEX_TYPE_FLAT",
+  INDEX_TYPE_AUTO = "INDEX_TYPE_AUTO",
   UNRECOGNIZED = "UNRECOGNIZED",
 }
 
@@ -283,8 +281,9 @@ export interface CreateKnowledgeBaseRequest {
   name: string;
   chunk_window_size: number;
   chunk_overlap_size: number;
-  /** optional; defaults to HNSW */
-  index_type: IndexType;
+  index_type?:
+    | IndexType
+    | undefined;
   /** optional; defaults to COSINE */
   similarity: Similarity;
   embed_config:

@@ -86,7 +86,7 @@ func (im *IndexManagerImpl) Search(ctx context.Context, kbID string, versionID i
 	// stamps "now", and the question is how long it had been since the PREVIOUS
 	// query. With the stamp already written every version would look hot and the
 	// reheat would fire on every query.
-	if im.needsReshape(kbID, versionID) {
+	if im.needsReshape(kbID, versionID) && im.canReshape(ctx, indexKey{kbID, versionID}) {
 		im.loggerOrNop().Info("index: version's shape no longer matches its traffic; rebuilding (§8.6a)",
 			zap.String("kb_id", kbID), zap.Int64("version_id", versionID))
 		if err := im.TriggerBuild(ctx, kbID, versionID); err != nil {

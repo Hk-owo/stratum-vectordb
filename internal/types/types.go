@@ -313,7 +313,7 @@ type KnowledgeBaseMeta struct {
 	ChunkMinSize int    // cdc mode: minimum chunk size, in bytes.
 	ChunkMaxSize int    // cdc mode: maximum chunk size, in bytes.
 	ChunkAvgBits int    // cdc mode: target average size, 2^ChunkAvgBits bytes.
-	IndexType    string // HNSW / IVF / FLAT; immutable after creation.
+	IndexType    string // AUTO / HNSW / IVF / FLAT; immutable after creation.
 	// Only HNSW has a real implementation today.
 	Similarity string // COSINE / EUCLIDEAN / INNER_PRODUCT; immutable after
 	// creation; defaults to COSINE.

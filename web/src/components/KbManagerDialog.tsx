@@ -42,7 +42,7 @@ export function KbManagerDialog({
   const [name, setName] = useState('')
   const [windowSize, setWindowSize] = useState('512')
   const [overlapSize, setOverlapSize] = useState('64')
-  const [indexType, setIndexType] = useState<IndexType>(IndexType.INDEX_TYPE_HNSW)
+  const [indexType, setIndexType] = useState<IndexType>(IndexType.INDEX_TYPE_AUTO)
   const [similarity, setSimilarity] = useState<Similarity>(Similarity.SIMILARITY_COSINE)
   const [quantizer, setQuantizer] = useState<QuantizerType>(QuantizerType.QUANTIZER_SQ8)
   const [pqM, setPqM] = useState('96')
@@ -286,6 +286,7 @@ export function KbManagerDialog({
                   value={indexType}
                   onChange={(e) => setIndexType(e.target.value as IndexType)}
                 >
+                  <option value={IndexType.INDEX_TYPE_AUTO}>自动</option>
                   <option value={IndexType.INDEX_TYPE_HNSW}>HNSW</option>
                   <option value={IndexType.INDEX_TYPE_IVF}>IVF</option>
                   <option value={IndexType.INDEX_TYPE_FLAT}>FLAT</option>

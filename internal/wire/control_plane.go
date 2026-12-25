@@ -155,6 +155,8 @@ func QuantizerFromProto(q pb.QuantizerType) string {
 
 func indexTypeFromProto(t pb.IndexType) string {
 	switch t {
+	case pb.IndexType_INDEX_TYPE_AUTO:
+		return "AUTO"
 	case pb.IndexType_INDEX_TYPE_IVF:
 		return "IVF"
 	case pb.IndexType_INDEX_TYPE_FLAT:

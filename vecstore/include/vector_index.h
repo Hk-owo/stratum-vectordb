@@ -158,11 +158,11 @@ class VectorIndex {
   virtual int64_t TotalVectors() const = 0;
 
   // RemoveChunks drops the named chunks' vectors and compacts the storage,
-  // returning how many were actually present. Only graph-free shapes can do
+  // returning how many were actually present. Flat and IVF-HNSW shapes can do
   // this — faiss compacts IndexFlatCodes but cannot repair an HNSW graph — and
   // only while the index is still open (BUILDING): Save seals a build, so a
   // sealed index must be reopened with LoadForAppend first. This is what lets
-  // §8.6(c)'s deletion path reclaim a graph-free index's dead vectors instead
+  // §8.6(c)'s deletion path reclaim a removable index's dead vectors instead
   // of carrying them until a rebuild.
   virtual absl::StatusOr<size_t> RemoveChunks(const std::vector<std::string>& chunk_ids) = 0;
 };

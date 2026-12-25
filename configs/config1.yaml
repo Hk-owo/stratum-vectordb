@@ -171,6 +171,11 @@ index_manager:
   # 集——在 owner 之外的节点上构建产物，永远不会有查询到达）。形态变化后的产物
   # 与新建索引同路：需要它的副本按需 FetchIndexData 拉取。
   cold_threshold_ms: 86400000
+  # AUTO only. Set ivf_threshold_chunks to 0 to disable size switching.
+  flat_threshold_chunks: 1024
+  ivf_threshold_chunks: 200000
+  ivf_nlist: 0
+  ivf_nprobe: 0
   # §8.6(c) 的增量复用门槛与 §8.6(d) 的回收报告门槛。**2026-10 起两者分开**：
   # 复用门槛 append_max_dead_ratio 默认 0.2，回收报告门槛 gc_ratio_threshold
   # 默认 0.3。相等时（都曾是 0.2）§8.6(c) 恰好会在 §8.6(d) 开始关心的那一刻

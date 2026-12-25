@@ -298,8 +298,8 @@ func TestKnowledgeBaseService_CreateKnowledgeBase_Defaults(t *testing.T) {
 	if kb.ChunkWindowSize <= 0 {
 		t.Error("expected default ChunkWindowSize")
 	}
-	if kb.IndexType != "HNSW" {
-		t.Errorf("expected default IndexType=HNSW, got %s", kb.IndexType)
+	if kb.IndexType != "AUTO" {
+		t.Errorf("expected default IndexType=AUTO, got %s", kb.IndexType)
 	}
 	if kb.Similarity != "COSINE" {
 		t.Errorf("expected default Similarity=COSINE, got %s", kb.Similarity)
@@ -825,5 +825,20 @@ func TestKnowledgeBaseService_WithDefaultQuantizer(t *testing.T) {
 	}
 	if kbExplicit.QuantizerType != "SQ_FP16" {
 		t.Fatalf("explicit QuantizerType = %q, want SQ_FP16", kbExplicit.QuantizerType)
+	}
+}
+
+func TestCreateKBExplicitIndexType(t *testing.T) {
+	for _, policy := range []pb.IndexType{pb.IndexType_INDEX_TYPE_HNSW, pb.IndexType_INDEX_TYPE_IVF, pb.IndexType_INDEX_TYPE_FLAT, pb.IndexType_INDEX_TYPE_AUTO} {
+		h := newKBSvcTestHarness()
+		req := &pb.CreateKnowledgeBaseRequest{Name: "policy", EmbedConfig: &pb.EmbedConfig{ServiceAddr: "localhost:8080", ModelId: "m1"}, IndexType: policy.Enum()}
+		resp, err := h.svc.CreateKnowledgeBase(context.Background(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kb, err := h.raftNode.GetKB(context.Background(), resp.KnowledgeBaseId)
+		if err != nil || "INDEX_TYPE_"+kb.IndexType != policy.String() || indexTypeToProto(kb.IndexType) != policy {
+			t.Fatalf("policy %v stored as %q err %v", policy, kb.IndexType, err)
+		}
 	}
 }

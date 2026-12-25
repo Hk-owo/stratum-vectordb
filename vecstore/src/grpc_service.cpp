@@ -444,8 +444,12 @@ grpc::Status VectorIndexServiceImpl::Build(grpc::ServerContext* context,
     }
 
     IndexKey key{request->kb_id(), request->version_id()};
-    const QuantizerConfig config =
+    QuantizerConfig config =
         FromProtoQuantizer(request->quantizer(), request->pq_m(), request->pq_nbits());
+    config.ivf_hnsw = request->ivf_hnsw();
+    config.expected_total = request->expected_total();
+    config.nlist = request->nlist();
+    config.nprobe = request->nprobe();
     if (const absl::Status bad = ValidateChunkVectors(chunks, "Build"); !bad.ok()) {
       return ToGrpcStatus(bad);
     }
@@ -552,7 +556,7 @@ grpc::Status VectorIndexServiceImpl::Search(grpc::ServerContext* context,
 
 grpc::Status VectorIndexServiceImpl::Save(grpc::ServerContext* context,
                                           const ::vecstore::SaveIndexRequest* request,
-                                          ::vecstore::SaveIndexResponse* /*response*/) {
+                                          ::vecstore::SaveIndexResponse* response) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("Save");
   }
@@ -571,7 +575,10 @@ grpc::Status VectorIndexServiceImpl::Save(grpc::ServerContext* context,
                           "no index built or loaded for kb_id=" + request->kb_id() +
                               " version_id=" + std::to_string(request->version_id()));
     }
-    return ToGrpcStatus(index->Save(request->path()));
+    auto status = index->Save(request->path());
+    if (status.ok())
+      response->set_mem_bytes(index->EstimatedMemoryBytes());
+    return ToGrpcStatus(status);
   });
 }
 

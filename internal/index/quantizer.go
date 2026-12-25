@@ -56,19 +56,6 @@ func graphFreeVariant(q vecstorepb.QuantizerTypeProto, graphFree bool) vecstorep
 	}
 }
 
-// buildQuantizerFromKB returns the vecstore Build RPC quantizer fields
-// for kbID, consulting kbMetaGetter when set (default OFF otherwise).
-func (im *IndexManagerImpl) buildQuantizerFromKB(ctx context.Context, kbID string, graphFree bool) (vecstorepb.QuantizerTypeProto, int32, int32) {
-	if im.kbMetaGetter == nil {
-		return graphFreeVariant(vecstorepb.QuantizerTypeProto_QUANTIZER_OFF, graphFree), 0, 0
-	}
-	kb, err := im.kbMetaGetter(ctx, kbID)
-	if err != nil {
-		return graphFreeVariant(vecstorepb.QuantizerTypeProto_QUANTIZER_OFF, graphFree), 0, 0
-	}
-	return quantizerForKB(kb, graphFree)
-}
-
 // appendMaxDeadRatio is the dead-vector share above which appendBase's reuse is
 // abandoned in favour of a full rebuild. <= 0 means DefaultAppendMaxDeadRatio;
 // 1.0 disables the check (always reuse when the reuse is otherwise legal).
@@ -166,7 +153,7 @@ func (im *IndexManagerImpl) codebookRefreshNeeded(
 	ctx context.Context, kbID string, versionID int64,
 	quantizerType vecstorepb.QuantizerTypeProto, totalChunks int,
 ) (needed bool, reason string, cumulativeRatio float64) {
-	if !quantizerNeedsTraining(quantizerType) || im.versionParent == nil {
+	if im.versionParent == nil {
 		return false, "", 0
 	}
 	parent, err := im.versionParent(ctx, kbID, versionID)
@@ -184,6 +171,10 @@ func (im *IndexManagerImpl) codebookRefreshNeeded(
 	if !fileExists(im.indexPath(kbID, parent)) || !fileExists(im.sidecarPath(kbID, parent)) {
 		return false, "", 0
 	}
+	ivf := im.artifactShape(kbID, parent) == shapeIVF
+	if !ivf && !quantizerNeedsTraining(quantizerType) {
+		return false, "", 0
+	}
 	trainedNtotal, appends, known := im.artifactTrainedBaseline(kbID, parent)
 	if !known || trainedNtotal <= 0 {
 		return true, "baseline unknown", 0
@@ -192,6 +183,9 @@ func (im *IndexManagerImpl) codebookRefreshNeeded(
 		return true, "appends since training", 0
 	}
 	ratio := (float64(totalChunks) - float64(trainedNtotal)) / float64(trainedNtotal)
+	if ivf && ratio < 0 {
+		ratio = -ratio
+	}
 	if floor := im.minCodebookBaselineVectors(); trainedNtotal < floor {
 		// Baseline too small for the ratio to mean anything (see
 		// minCodebookBaselineVectors): report the ratio, decide nothing.
