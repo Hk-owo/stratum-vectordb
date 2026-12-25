@@ -2,7 +2,7 @@
 
 Stratum 是面向 RAG 的分布式、版本化（MVCC）向量知识库：Go 负责元数据 Raft 共识、集群协调、路由与网关，C++ `vecstore` 负责 Faiss HNSW 检索与 RocksDB 全精度向量存储。
 
-> 本文件只记录**结构地图、架构红线、核心不变量与验证命令**。系统背景见 `README.md`，历史设计与决策索引见 `docs/README.md`。
+> 本文件只记录**结构地图、架构红线、核心不变量与验证命令**。项目展示见 `README.md`，现行架构总览见 `docs/architecture.md`，决策与演进索引见 `docs/README.md`。
 
 ---
 
@@ -23,7 +23,7 @@ Stratum 是面向 RAG 的分布式、版本化（MVCC）向量知识库：Go 负
 
 ## 2. 架构分层与依赖红线
 
-以下边界由 `.golangci.yml`（`depguard`）和 `scripts/check-cpp-arch.py` 强制校验，编码时直接遵守：
+以下边界由 `.golangci.yml`（`depguard`）、`archtest/arch_test.go`（Go AST 架构测试）和 `scripts/check-cpp-arch.py` 强制校验，编码时直接遵守：
 
 ### Go 分层
 1. **入口与协议隔离**：任何包禁止反向依赖 `cmd/`；`api/` 禁止依赖 `internal/`、`service/`、`client/`。
@@ -76,6 +76,9 @@ make lint-web     # cd web && npm run lint (oxlint --deny-warnings)
 make lint-rust    # cargo fmt --check + cargo clippy -D warnings
 make lint-sh      # shellcheck
 
+# 架构测试（Go AST 架构不变量 + C++ 头文件边界）
+make arch-test
+
 # 日常单测（非 integration 的 Go 单测 + web vitest）
 make test
 
@@ -95,6 +98,6 @@ go test ./integration/ -timeout 600s -count=1
 
 ## 5. 文档查阅与安全边界
 
-- **先查演进链再看旧文档**：涉及架构与一致性改动时，先看 `docs/README.md` 顶部的「ADR 演进 / 替代关系」，避免参考已被替代的旧 ADR（`0005` / `0006` / `0009` / `0012`）。
-- **按需补文档**：仅当改动架构边界、持久化格式、共识/并发语义或引入不可逆权衡时，参照 `docs/templates/` 补充设计文档或 ADR；普通 bugfix 与小功能不强造文档。
+- **先看现行架构与演进链**：涉及跨模块或一致性改动时，先读 `docs/architecture.md` 掌握现行全貌，再查 `docs/README.md` 顶部的「ADR 演进 / 替代关系」，避免参考已被替代的旧 ADR（`0005` / `0006` / `0009` / `0012`）或历史阶段设计稿。
+- **按需补文档**：仅当改动架构边界、持久化格式、共识/并发语义或引入不可逆权衡时，同步更新 `docs/architecture.md` 并参照 `docs/templates/adr-template.zh.md` 补充 ADR；普通 bugfix 与小功能不强造文档。
 - **敏感文件红线**：仓库根目录的 `.github_token` 及 `run/` 下的运行时密钥（`station-secret`、`console-token` 等）**严禁读取、打印、写入日志或提交到 Git**。

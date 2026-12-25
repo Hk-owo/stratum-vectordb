@@ -16,9 +16,13 @@ CPP_FILES := vecstore/include/*.h vecstore/src/*.h vecstore/src/*.cpp vecstore/c
 CPP_SRCS  := vecstore/src/*.cpp vecstore/cmd/*.cpp
 SH_FILES  := scripts/*.sh scripts/ops/*.sh integration/docker/entrypoint-storage.sh
 
-.PHONY: lint lint-go lint-web lint-rust lint-sh lint-cpp fmt test
+.PHONY: lint lint-go lint-web lint-rust lint-sh lint-cpp arch-test fmt test
 
 lint: lint-go lint-web lint-rust lint-sh lint-cpp
+
+arch-test:
+	go test -v ./archtest -count=1
+	python3 scripts/check-cpp-arch.py
 
 lint-go:
 	@unformatted="$$(gofmt -l .)"; \
