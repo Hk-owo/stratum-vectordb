@@ -9,6 +9,7 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"os"
 	vecstorepb "stratum/api/proto/vecstore"
 	stratumerrors "stratum/internal/errors"
 	"stratum/internal/types"
@@ -381,7 +382,18 @@ func (im *IndexManagerImpl) IndexExists(ctx context.Context, kbID string, versio
 	if err != nil {
 		return false, fmt.Errorf("index: ExistsIndex RPC: %w", err)
 	}
-	return resp.GetExists(), nil
+	if !resp.GetExists() || im.kbMetaGetter == nil {
+		return resp.GetExists(), nil
+	}
+	f, err := os.Open(im.sidecarPath(kbID, versionID))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+	return im.matchesSnapshotMetric(ctx, kbID, f)
 }
 
 // Resident implements IndexManager: loaded, or a build/load in flight.

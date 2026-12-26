@@ -62,6 +62,10 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 		im.mu.Unlock()
 		return stratumerrors.ErrNotKBReplica
 	}
+	if im.maintenance[key] {
+		im.mu.Unlock()
+		return stratumerrors.ErrIndexMaintenance
+	}
 	if im.loading[key] {
 		im.mu.Unlock()
 		return nil // build already in progress
@@ -395,15 +399,9 @@ func (im *IndexManagerImpl) buildWithRetry(kbID string, versionID int64, graphFr
 // persisted to disk (see saveToDisk), so a failed save surfaces as a
 // build failure.
 func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID int64, graphFree bool, skipReuse bool) (int64, error) {
-	// Forward the KB-level quantizer config with every Build RPC; OFF
-	// (default) keeps the historical full-precision index type.
-	var kb types.KnowledgeBaseMeta
-	if im.kbMetaGetter != nil {
-		meta, err := im.kbMetaGetter(ctx, kbID)
-		if err != nil {
-			return 0, fmt.Errorf("index: KB metadata: %w", err)
-		}
-		kb = meta
+	kb, err := im.buildMetadata(ctx, kbID)
+	if err != nil {
+		return 0, err
 	}
 	// Last reported in-memory estimate from the vecstore (0 = unreported).
 	reportedMemBytes := int64(0)
@@ -433,13 +431,15 @@ func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID in
 	shape := im.chooseShape(ctx, kbID, versionID, kb.IndexType, len(chunkIDs), graphFree)
 	graphFree = shape == shapeFlat
 	quantizerType, pqM, pqNBits := quantizerForKB(kb, graphFree)
-	metric := vecstorepb.MetricTypeProto_COSINE
-	switch kb.Similarity {
-	case "EUCLIDEAN", "SIMILARITY_EUCLIDEAN":
-		metric = vecstorepb.MetricTypeProto_EUCLIDEAN
-	case "INNER_PRODUCT", "SIMILARITY_INNER_PRODUCT":
-		metric = vecstorepb.MetricTypeProto_INNER_PRODUCT
-	}
+	metric := snapshotMetric(kb)
+	// A failed append may fall back to a full build. Clean up only if the
+	// whole attempt exits with an open or indeterminate vecstore object.
+	dirty := false
+	defer func() {
+		if dirty {
+			im.abortRewrite(indexKey{kbID, versionID}, metric)
+		}
+	}()
 
 	// 码本刷新判定（docs/已实施/codebook-refresh-plan.md §3）：只在"追加复用本来会发生"
 	// 时才需要 —— 判定成立就把它关掉，让下面走全量重建，而全量重建正是重训码本
@@ -471,8 +471,10 @@ func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID in
 	// way to refresh it).
 	if !skipReuse {
 		if parentID, delta, dead, ok := im.appendBase(ctx, kbID, versionID, shape, chunkIDs); ok {
-			size, appendErr := im.buildFromBase(ctx, kbID, versionID, parentID, delta, dead, len(chunkIDs), shape != shapeHNSW)
+			dirty = true
+			size, appendErr := im.buildFromBase(ctx, kbID, versionID, parentID, delta, dead, len(chunkIDs), shape != shapeHNSW, metric)
 			if appendErr == nil {
+				dirty = false
 				im.warmVersionView(kbID, versionID, docIDs, chunkToDocs)
 				im.logger.Info("index: built by appending to the parent version's artifact (§8.6c)",
 					zap.String("kb_id", kbID), zap.Int64("version_id", versionID),
@@ -515,6 +517,17 @@ func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID in
 
 	// 分批读取并发送：单条 Build/AddChunks RPC 的载荷必须小于 gRPC 默认
 	// 4 MiB 上限。第一批用 Build 全量建索引，后续批用 AddChunks 增量追加。
+	// Only fresh training requires a minimum population. Deletion-only
+	// snapshots may still reuse a trained parent below this threshold.
+	if shape == shapeIVF && len(chunkIDs) > 0 {
+		lists := im.cfg.IVFLists
+		if lists == 0 {
+			lists = 64
+		}
+		if lists < 0 || im.cfg.IVFProbes < 0 || len(chunkIDs)/39 < int(lists) {
+			return 0, status.Errorf(codes.InvalidArgument, "index: IVF needs 39 samples per list and nonnegative configuration (n=%d, lists=%d, probes=%d)", len(chunkIDs), lists, im.cfg.IVFProbes)
+		}
+	}
 	batches, sizeBytes, err := im.collectChunkBatches(ctx, kbID, chunkIDs)
 	if err != nil {
 		return 0, err
@@ -579,6 +592,7 @@ func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID in
 		return 0, nil
 	}
 
+	dirty = true
 	for i, batch := range batches {
 		chunks := make([]*vecstorepb.ChunkVectorProto, 0, len(batch))
 		for _, cv := range batch {
@@ -633,6 +647,7 @@ func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID in
 	if err != nil {
 		return sizeBytes, err
 	}
+	dirty = false
 	if shape == shapeIVF && sealed > 0 {
 		sizeBytes = sealed
 	}
@@ -767,10 +782,10 @@ func (im *IndexManagerImpl) appendBase(
 // reuses a base whose shape matches the build's target.
 func (im *IndexManagerImpl) buildFromBase(
 	ctx context.Context, kbID string, versionID, parentID int64, delta, dead []string,
-	totalChunks int, removable bool,
+	totalChunks int, removable bool, metric vecstorepb.MetricTypeProto,
 ) (int64, error) {
 	resp, err := im.vectorIndexClient.LoadForAppend(ctx, &vecstorepb.LoadIndexForAppendRequest{
-		KbId: kbID, VersionId: versionID, Path: im.indexPath(kbID, parentID),
+		KbId: kbID, VersionId: versionID, Path: im.indexPath(kbID, parentID), ExpectedMetric: &metric,
 	})
 	if err != nil {
 		return 0, fmt.Errorf("index: LoadForAppend RPC: %w", err)

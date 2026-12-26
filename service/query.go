@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"sync"
 	"time"
@@ -650,8 +651,8 @@ func (s *QueryServiceImpl) Query(ctx context.Context, req *pb.QueryRequest) (*pb
 		return nil, stratumerrors.ToGRPCStatus(searchErr)
 	}
 
-	// Filter by threshold.
-	threshold := float32(0)
+	// Omitted thresholds admit negative scores, including nonzero L2 distances.
+	threshold := float32(math.Inf(-1))
 	if req.Threshold != nil {
 		threshold = *req.Threshold
 	}

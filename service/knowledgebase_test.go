@@ -14,6 +14,7 @@ import (
 	"stratum/internal/raft"
 	"stratum/internal/types"
 	"stratum/internal/wal"
+	"stratum/internal/wire"
 )
 
 // kbSvcTestHarness bundles the dependencies for KnowledgeBaseService tests.
@@ -839,6 +840,25 @@ func TestCreateKBExplicitIndexType(t *testing.T) {
 		kb, err := h.raftNode.GetKB(context.Background(), resp.KnowledgeBaseId)
 		if err != nil || "INDEX_TYPE_"+kb.IndexType != policy.String() || indexTypeToProto(kb.IndexType) != policy {
 			t.Fatalf("policy %v stored as %q err %v", policy, kb.IndexType, err)
+		}
+	}
+}
+
+func TestLegacySimilarityRoundTrip(t *testing.T) {
+	for _, metric := range []string{"EUCLIDEAN", "INNER_PRODUCT"} {
+		h := newKBSvcTestHarness()
+		ctx := context.Background()
+		legacy := types.KnowledgeBaseMeta{KBID: "legacy", Name: "legacy", Similarity: "SIMILARITY_" + metric, Status: types.KBStatusActive}
+		if err := h.raftNode.ProposeCreateKB(ctx, legacy); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := h.svc.GetKnowledgeBase(ctx, &pb.GetKnowledgeBaseRequest{KnowledgeBaseId: legacy.KBID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		kb, err := wire.KnowledgeBaseFromInfo(resp.GetKnowledgeBase())
+		if err != nil || kb.Similarity != metric || kb.Similarity != types.CanonicalSimilarity(legacy.Similarity) {
+			t.Fatalf("legacy %s became %s: %v", metric, kb.Similarity, err)
 		}
 	}
 }

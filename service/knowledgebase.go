@@ -243,7 +243,7 @@ func (s *KnowledgeBaseServiceImpl) CreateKnowledgeBase(ctx context.Context, req 
 		}
 		indexType = strings.TrimPrefix(req.GetIndexType().String(), "INDEX_TYPE_")
 	}
-	similarity := strings.TrimPrefix(req.Similarity.String(), "SIMILARITY_")
+	similarity := types.CanonicalSimilarity(req.Similarity.String())
 	quantizer := quantizerFromProto(req.Quantizer)
 	if req.Quantizer == pb.QuantizerType_QUANTIZER_OFF && s.defaultQuantizer != "" && s.defaultQuantizer != "OFF" {
 		quantizer = s.defaultQuantizer
@@ -666,7 +666,7 @@ func indexTypeToProto(s string) pb.IndexType {
 }
 
 func similarityToProto(s string) pb.Similarity {
-	switch s {
+	switch types.CanonicalSimilarity(s) {
 	case "EUCLIDEAN":
 		return pb.Similarity_SIMILARITY_EUCLIDEAN
 	case "INNER_PRODUCT":

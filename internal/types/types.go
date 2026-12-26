@@ -5,6 +5,13 @@
 // See docs/参考/历史/Stratum_接口设计v9.md "数据类型定义" for the authoritative definitions.
 package types
 
+import "strings"
+
+// CanonicalSimilarity accepts the enum names persisted by older control nodes.
+func CanonicalSimilarity(s string) string {
+	return strings.TrimPrefix(s, "SIMILARITY_")
+}
+
 // IndexStatus represents the build status of a version's vector index.
 type IndexStatus int
 

@@ -589,10 +589,10 @@ absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::SearchTopN(
     }
     float score = distances[i];
     if (metric_ == MetricType::EUCLIDEAN) {
-      // Faiss returns squared L2 distance (lower = more similar); negate
+      // Faiss returns squared L2 distance; return negative L2
       // so "higher score = more similar" holds across all metrics, per
       // the convention documented on HNSWVectorIndex.
-      score = -score;
+      score = -std::sqrt(std::max(score, 0.0f));
     }
     results.push_back(SearchResult{chunk_id_table_.Get(static_cast<size_t>(labels[i])), score});
   }
@@ -732,7 +732,7 @@ float HNSWVectorIndex::ExactScore(const std::vector<float>& query,
         double d = static_cast<double>(query[i]) - stored[i];
         sq += d * d;
       }
-      return static_cast<float>(-sq);  // negate: higher = more similar
+      return static_cast<float>(-std::sqrt(sq));  // negate: higher = more similar
     }
     case MetricType::COSINE: {
       // Cosine of the raw vectors; equivalent to inner product over
@@ -759,6 +759,22 @@ float HNSWVectorIndex::ExactScore(const std::vector<float>& query,
 }
 
 absl::Status HNSWVectorIndex::TrainIVF(int hint) {
+  // A failed training prefix cannot be published or extended. Release it
+  // even if the caller loses the RPC response and never sends Drop.
+  absl::Status status;
+  try {
+    status = TrainIVFLocked(hint);
+  } catch (const std::exception& e) {
+    status = FaissRejected("TrainIVF", e);
+  }
+  if (!status.ok()) {
+    ResetLocked();
+    state_ = LifecycleState::kEmpty;
+  }
+  return status;
+}
+
+absl::Status HNSWVectorIndex::TrainIVFLocked(int hint) {
   const auto n = static_cast<faiss::idx_t>(chunk_id_table_.Size());
   const int lists = config_.nlist ? config_.nlist : (hint ? hint : AutoLists(n));
   if (lists < 1 || lists > n / 39 || (config_.nlist == 0 && lists < 64)) {
@@ -936,17 +952,18 @@ absl::Status HNSWVectorIndex::Save(const std::string& path) {
   return absl::OkStatus();
 }
 
-absl::Status HNSWVectorIndex::Load(const std::string& path) {
+absl::Status HNSWVectorIndex::Load(const std::string& path, std::optional<MetricType> expected) {
   std::lock_guard<std::shared_mutex> write_lock(state_mu_);
   if (state_ == LifecycleState::kBuilding) {
     return absl::FailedPreconditionError(
         "hnsw_index: Load: cannot load while the index is building; Reset "
         "first");
   }
-  return LoadLocked(path, "Load", LifecycleState::kReady);
+  return LoadLocked(path, "Load", LifecycleState::kReady, expected);
 }
 
-absl::Status HNSWVectorIndex::LoadForAppend(const std::string& path) {
+absl::Status HNSWVectorIndex::LoadForAppend(const std::string& path,
+                                            std::optional<MetricType> expected) {
   std::lock_guard<std::shared_mutex> write_lock(state_mu_);
   if (state_ == LifecycleState::kBuilding) {
     return absl::FailedPreconditionError(
@@ -955,7 +972,7 @@ absl::Status HNSWVectorIndex::LoadForAppend(const std::string& path) {
   }
   // Same read, different final state: the build stays open so AddChunks can
   // extend it (§8.6c pure-append reuse). Save is what seals it afterwards.
-  return LoadLocked(path, "LoadForAppend", LifecycleState::kBuilding);
+  return LoadLocked(path, "LoadForAppend", LifecycleState::kBuilding, expected);
 }
 
 // LoadLocked is the shared body of Load and LoadForAppend: it reads path and
@@ -963,7 +980,8 @@ absl::Status HNSWVectorIndex::LoadForAppend(const std::string& path) {
 // finished artifact, BUILDING for a build that will keep appending. Callers
 // must hold state_mu_ exclusively.
 absl::Status HNSWVectorIndex::LoadLocked(const std::string& path, const char* op,
-                                         LifecycleState final_state) {
+                                         LifecycleState final_state,
+                                         std::optional<MetricType> expected) {
   const std::string pre = std::string("hnsw_index: ") + op + ": ";
 
   std::ifstream sidecar(path + ".ids");
@@ -996,6 +1014,11 @@ absl::Status HNSWVectorIndex::LoadLocked(const std::string& path, const char* op
     if (!(sidecar >> metric_int)) {
       return absl::InternalError(pre + "malformed sidecar metric: " + path + ".ids");
     }
+  }
+  if (metric_int < static_cast<int>(MetricType::COSINE) ||
+      metric_int > static_cast<int>(MetricType::INNER_PRODUCT) ||
+      (expected && metric_int != static_cast<int>(*expected))) {
+    return absl::FailedPreconditionError(pre + "snapshot metric mismatch");
   }
   sidecar.ignore();  // consume the trailing newline before reading chunk_id lines
 
@@ -1074,6 +1097,10 @@ absl::Status HNSWVectorIndex::LoadLocked(const std::string& path, const char* op
   // The sidecar and the index must describe the same vectors: otherwise chunk
   // ids would be mapped onto the wrong positions and every hit would name the
   // wrong chunk.
+  if (raw->metric_type != ToFaissMetric(static_cast<MetricType>(metric_int))) {
+    delete raw;
+    return absl::InternalError(pre + "Faiss metric disagrees with sidecar");
+  }
   if (static_cast<size_t>(raw->ntotal) != ids.size()) {
     const size_t listed = ids.size();
     const int64_t ntotal = static_cast<int64_t>(raw->ntotal);
@@ -1155,7 +1182,7 @@ absl::Status HNSWVectorIndex::Reset() {
   return absl::OkStatus();
 }
 
-absl::Status HNSWVectorIndex::ResetLocked() {
+void HNSWVectorIndex::ResetLocked() {
   std::vector<float>().swap(pending_);
   index_.reset();
   ResetChunkIDTable();
@@ -1165,7 +1192,6 @@ absl::Status HNSWVectorIndex::ResetLocked() {
   appends_since_train_ = 0;
   baseline_pending_ = false;
   loaded_for_append_ = false;
-  return absl::OkStatus();
 }
 
 void HNSWVectorIndex::ResetChunkIDTable() {

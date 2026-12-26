@@ -95,9 +95,7 @@ func (im *IndexManagerImpl) loadFromDisk(ctx context.Context, kbID string, versi
 	}
 	im.mu.Unlock()
 
-	resp, err := im.vectorIndexClient.Load(ctx, &vecstorepb.LoadIndexRequest{
-		KbId: kbID, VersionId: versionID, Path: im.indexPath(kbID, versionID),
-	})
+	resp, err := im.loadSnapshot(ctx, key)
 	if err != nil {
 		return fmt.Errorf("index: Load RPC: %w", err)
 	}

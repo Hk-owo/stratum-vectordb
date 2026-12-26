@@ -54,6 +54,13 @@ func TestIVFBuildRPC(t *testing.T) {
 		return types.KnowledgeBaseMeta{IndexType: "IVF", QuantizerType: "SQ8", Similarity: "EUCLIDEAN"}, nil
 	}))
 	defer im.Close()
+	im.listChunkIDsByDocs = func(context.Context, string, []string) ([]string, error) {
+		ids := make([]string, 2496)
+		for i := range ids {
+			ids[i] = gcChunkID(i)
+		}
+		return ids, nil
+	}
 	im.cfg.IVFLists = 64
 	im.cfg.IVFProbes = 9
 	vc := im.vectorIndexClient.(*mockVectorIndexClient)
@@ -63,7 +70,7 @@ func TestIVFBuildRPC(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := vc.lastBuildRequest
-	if !r.GetIvfHnsw() || r.GetNlist() != 64 || r.GetNprobe() != 9 || r.GetExpectedTotal() != 1 || r.GetMetric() != vecstorepb.MetricTypeProto_EUCLIDEAN || r.GetQuantizer() != vecstorepb.QuantizerTypeProto_QUANTIZER_SQ8 || size != 54321 {
+	if !r.GetIvfHnsw() || r.GetNlist() != 64 || r.GetNprobe() != 9 || r.GetExpectedTotal() != 2496 || r.GetMetric() != vecstorepb.MetricTypeProto_EUCLIDEAN || r.GetQuantizer() != vecstorepb.QuantizerTypeProto_QUANTIZER_SQ8 || size != 54321 {
 		t.Fatalf("build %v size %d", r, size)
 	}
 }
@@ -89,20 +96,27 @@ func TestIVFDeletionOnlyAndShapeBoundary(t *testing.T) {
 	for _, parent := range []string{"shape ivf_hnsw", "graph_free 0", "graph_free 1"} {
 		t.Run(parent, func(t *testing.T) {
 			ds := newDocSource()
-			ds.addDoc(1, "before", []string{"a", "b"}, map[string][]float32{"a": {1, 0}, "b": {0, 1}})
-			ds.addDoc(2, "after", []string{"b"}, map[string][]float32{"b": {0, 1}})
+			ids := make([]string, 41)
+			vecs := make(map[string][]float32)
+			for i := range ids {
+				ids[i] = gcChunkID(i)
+				vecs[ids[i]] = []float32{float32(i), 1}
+			}
+			ds.addDoc(1, "before", ids, vecs)
+			ds.addDoc(2, "after", ids[1:], nil)
 			vc, im := appendTestCase(t, ds)
 			defer im.Close()
+			im.cfg.IVFLists = 1
 			im.kbMetaGetter = func(context.Context, string) (types.KnowledgeBaseMeta, error) {
 				return types.KnowledgeBaseMeta{IndexType: "IVF"}, nil
 			}
-			gcArtifact(t, im.cfg.IndexDataDir, "kb-1", 1, append(gcHeader(), parent, "trained 2 0"), []string{"a", "b"})
-			vc.loadForAppendBaseNtotal = 2
+			gcArtifact(t, im.cfg.IndexDataDir, "kb-1", 1, append(gcHeader(), parent, "trained 41 0"), ids)
+			vc.loadForAppendBaseNtotal = 41
 			if _, err := im.buildWithRetry("kb-1", 2, false); err != nil {
 				t.Fatal(err)
 			}
 			if parent == "shape ivf_hnsw" {
-				if vc.loadForAppendCalls != 1 || vc.buildCalls != 0 || vc.addChunksCalls != 0 || len(vc.removedChunkIDs) != 1 || vc.removedChunkIDs[0] != "a" {
+				if vc.loadForAppendCalls != 1 || vc.buildCalls != 0 || vc.addChunksCalls != 0 || len(vc.removedChunkIDs) != 1 || vc.removedChunkIDs[0] != ids[0] {
 					t.Fatalf("unexpected deletion-only build: load=%d build=%d add=%d removed=%v", vc.loadForAppendCalls, vc.buildCalls, vc.addChunksCalls, vc.removedChunkIDs)
 				}
 			} else if vc.loadForAppendCalls != 0 || vc.buildCalls != 1 || !vc.lastBuildRequest.GetIvfHnsw() {

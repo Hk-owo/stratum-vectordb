@@ -15,6 +15,7 @@
 #define STRATUM_VECSTORE_VECTOR_INDEX_H_
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -130,7 +131,8 @@ class VectorIndex {
 
   // Load restores the index from a file previously written by Save,
   // replacing any current in-memory state.
-  virtual absl::Status Load(const std::string& path) = 0;
+  virtual absl::Status Load(const std::string& path,
+                            std::optional<MetricType> expected = std::nullopt) = 0;
 
   // LoadForAppend reads a file previously written by Save as the *starting
   // point* of a build rather than as a sealed artifact: afterwards the index
@@ -138,7 +140,8 @@ class VectorIndex {
   // it. This is the entry point §8.6(c)'s pure-append reuse needs — HNSW can
   // append to a graph that was written and read back, but Load deliberately
   // ends in READY (Save seals the build), where appending is rejected.
-  virtual absl::Status LoadForAppend(const std::string& path) = 0;
+  virtual absl::Status LoadForAppend(const std::string& path,
+                                     std::optional<MetricType> expected = std::nullopt) = 0;
 
   // Reset clears the index back to an empty, unbuilt state. After Reset,
   // Search must not be called until a subsequent Build or Load.

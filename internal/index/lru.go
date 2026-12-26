@@ -219,7 +219,7 @@ func (im *IndexManagerImpl) makeRoomLocked() []indexKey {
 		var oldestTime time.Time
 		found := false
 		for k, idx := range im.loaded {
-			if idx.refCount != 0 {
+			if idx.refCount != 0 || im.maintenance[k] || im.loading[k] {
 				continue
 			}
 			if !found || idx.lastAccess.Before(oldestTime) {
@@ -264,8 +264,8 @@ func (im *IndexManagerImpl) warnOnPinnedOverflowLocked(threshold int64) {
 	im.lastPinWarn = now
 
 	pinned := 0
-	for _, idx := range im.loaded {
-		if idx.refCount != 0 {
+	for k, idx := range im.loaded {
+		if idx.refCount != 0 || im.maintenance[k] || im.loading[k] {
 			pinned++
 		}
 	}
@@ -356,11 +356,7 @@ func (im *IndexManagerImpl) reloadAfterDrop(ctx context.Context, key indexKey) {
 	if im.cfg.IndexDataDir == "" {
 		return
 	}
-	if _, err := im.vectorIndexClient.Load(ctx, &vecstorepb.LoadIndexRequest{
-		KbId:      key.kbID,
-		VersionId: key.versionID,
-		Path:      im.indexPath(key.kbID, key.versionID),
-	}); err != nil {
+	if _, err := im.loadSnapshot(ctx, key); err != nil {
 		im.logger.Warn("index: could not reload an index a concurrent load re-added during a Drop",
 			zap.String("kb_id", key.kbID), zap.Int64("version_id", key.versionID), zap.Error(err))
 	}

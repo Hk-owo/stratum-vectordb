@@ -1502,6 +1502,60 @@ TEST_F(HNSWVectorIndexTest, IVFBatchedRoundTripRemoveAndRerank) {
   }
 }
 
+TEST_F(HNSWVectorIndexTest, RejectWrongSnapshotMetricBeforeReplacingResident) {
+  HNSWVectorIndex idx;
+  ASSERT_TRUE(idx.Build({{"a", {10, 0}}, {"b", {1, 1}}}, MetricType::COSINE).ok());
+  ASSERT_TRUE(idx.Save(save_path_).ok());
+  EXPECT_FALSE(idx.Load(save_path_, MetricType::INNER_PRODUCT).ok());
+  EXPECT_FALSE(idx.LoadForAppend(save_path_, MetricType::EUCLIDEAN).ok());
+  auto result = idx.Search({1, 0}, 1);
+  ASSERT_TRUE(result.ok());
+  ASSERT_EQ(result->size(), 1u);
+  EXPECT_EQ(result->front().chunk_id, "a");
+  ASSERT_TRUE(idx.Load(save_path_, MetricType::COSINE).ok());
+}
+
+TEST_F(HNSWVectorIndexTest, FailedIVFTrainingReleasesPrefix) {
+  std::mt19937 rng(19);
+  auto chunks = MakeRandomChunks(2495, rng);
+  for (auto hint : {0, 2495}) {
+    QuantizerConfig cfg;
+    cfg.ivf_hnsw = true;
+    cfg.expected_total = hint;
+    HNSWVectorIndex idx(cfg);
+    const auto before = idx.EstimatedMemoryBytes();
+    ASSERT_TRUE(idx.Build({chunks.front()}, MetricType::COSINE).ok());
+    auto status = idx.AddChunks({chunks.begin() + 1, chunks.end()});
+    if (!hint) {
+      ASSERT_TRUE(status.ok());
+      status = idx.Save(save_path_);
+    }
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_EQ(idx.TotalVectors(), 0);
+    EXPECT_EQ(idx.KnownChunkIDCount(), 0u);
+    EXPECT_EQ(idx.EstimatedMemoryBytes(), before);
+  }
+}
+
+TEST_F(HNSWVectorIndexTest, NegativeEuclideanDistanceAfterReload) {
+  auto db = RocksDBChunkStorage::Open((test_dir_ / "l2").string());
+  ASSERT_TRUE(db.ok());
+  std::vector<ChunkVector> chunks = {{"a", {1, 0}}, {"b", {5, 0}}};
+  WriteChunksToStore(db->get(), "kb", chunks);
+  for (auto type : {QuantizerType::kOffFlat, QuantizerType::kSQ8Flat}) {
+    QuantizerConfig cfg;
+    cfg.type = type;
+    HNSWVectorIndex idx(cfg);
+    ASSERT_TRUE(idx.Build(chunks, MetricType::EUCLIDEAN).ok());
+    ASSERT_TRUE(idx.Save(save_path_).ok());
+    ASSERT_TRUE(idx.Load(save_path_, MetricType::EUCLIDEAN).ok());
+    auto result = idx.SearchWithRerank(db->get(), "kb", {1, 2}, 1, 2);
+    ASSERT_TRUE(result.ok()) << result.status();
+    ASSERT_EQ(result->size(), 1u);
+    EXPECT_FLOAT_EQ(result->front().score, -2.f);
+  }
+}
+
 TEST_F(HNSWVectorIndexTest, IVFAutoTrainingSize) {
   QuantizerConfig cfg;
   cfg.ivf_hnsw = true;

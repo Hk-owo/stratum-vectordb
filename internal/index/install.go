@@ -91,6 +91,17 @@ func (im *IndexManagerImpl) InstallIndex(ctx context.Context, kbID string, versi
 	}
 	defer release()
 	ctx = guarded
+	// Resolve the immutable policy before taking the install lock. On storage
+	// nodes the metadata lookup can involve a control-plane RPC.
+	if im.kbMetaGetter != nil {
+		ok, err := im.matchesSnapshotMetric(ctx, kbID, bytes.NewReader(sidecarData))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("index: InstallIndex: snapshot metric mismatch for %s/%d", kbID, versionID)
+		}
+	}
 
 	shard := &im.installShards[installShardOf(indexKey{kbID, versionID})]
 	shard.Lock()

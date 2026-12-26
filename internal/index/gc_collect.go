@@ -56,14 +56,18 @@ func (im *IndexManagerImpl) inMaintenance(key indexKey) bool {
 }
 
 // setMaintenance marks a version as in service or out of it.
-func (im *IndexManagerImpl) setMaintenance(key indexKey, active bool) {
+func (im *IndexManagerImpl) setMaintenance(key indexKey, active bool) bool {
 	im.mu.Lock()
 	defer im.mu.Unlock()
 	if active {
+		if im.maintenance[key] || im.loading[key] || im.pausedKB[key.kbID] || im.deletedKBs[key.kbID] || im.deletedVersions[key] {
+			return false
+		}
 		im.maintenance[key] = true
-		return
+		return true
 	}
 	delete(im.maintenance, key)
+	return true
 }
 
 // collectCandidates turns scan candidates into collections, one at a time, each
@@ -206,7 +210,9 @@ func (im *IndexManagerImpl) rebuildGraphed(ctx context.Context, kbID string, ver
 		return errors.New("index: gc: no vecstore client is wired on this node")
 	}
 
-	im.setMaintenance(key, true)
+	if !im.setMaintenance(key, true) {
+		return stratumerrors.ErrIndexMaintenance
+	}
 	defer im.setMaintenance(key, false)
 
 	size, err := im.build(ctx, kbID, versionID, false, true)
@@ -330,12 +336,25 @@ func (im *IndexManagerImpl) collectRemovable(ctx context.Context, kbID string, v
 		return errors.New("index: gc: no vecstore client is wired on this node")
 	}
 
-	im.setMaintenance(key, true)
+	if !im.setMaintenance(key, true) {
+		return stratumerrors.ErrIndexMaintenance
+	}
 	defer im.setMaintenance(key, false)
 
+	kb, err := im.buildMetadata(ctx, kbID)
+	if err != nil {
+		return err
+	}
+	metric := snapshotMetric(kb)
+	sealed := false
+	defer func() {
+		if !sealed {
+			im.abortRewrite(key, metric)
+		}
+	}()
 	path := im.indexPath(kbID, versionID)
 	if _, err := im.vectorIndexClient.LoadForAppend(ctx, &vecstorepb.LoadIndexForAppendRequest{
-		KbId: kbID, VersionId: versionID, Path: path,
+		KbId: kbID, VersionId: versionID, Path: path, ExpectedMetric: &metric,
 	}); err != nil {
 		return fmt.Errorf("index: gc: LoadForAppend: %w", err)
 	}
@@ -348,6 +367,7 @@ func (im *IndexManagerImpl) collectRemovable(ctx context.Context, kbID string, v
 	if err != nil {
 		return fmt.Errorf("index: gc: Save: %w", err)
 	}
+	sealed = true
 	im.accountRewrite(key, size)
 	im.dropEvicted([]indexKey{key})
 	return nil

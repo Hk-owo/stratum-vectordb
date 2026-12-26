@@ -596,7 +596,10 @@ grpc::Status VectorIndexServiceImpl::Load(grpc::ServerContext* context,
     }
     IndexKey key{request->kb_id(), request->version_id()};
     std::shared_ptr<VectorIndex> index = GetOrCreate(key);
-    const absl::Status status = index->Load(request->path());
+    const absl::Status status = index->Load(
+        request->path(), request->has_expected_metric()
+                             ? std::make_optional(FromProtoMetric(request->expected_metric()))
+                             : std::nullopt);
     if (status.ok() && response != nullptr) {
       response->set_mem_bytes(index->EstimatedMemoryBytes());
     }
@@ -624,7 +627,10 @@ grpc::Status VectorIndexServiceImpl::LoadForAppend(
     // which does replace the object (see GetOrCreateForShape).
     IndexKey key{request->kb_id(), request->version_id()};
     std::shared_ptr<VectorIndex> index = GetOrCreate(key);
-    const absl::Status status = index->LoadForAppend(request->path());
+    const absl::Status status = index->LoadForAppend(
+        request->path(), request->has_expected_metric()
+                             ? std::make_optional(FromProtoMetric(request->expected_metric()))
+                             : std::nullopt);
     if (status.ok()) {
       // How big the base artifact is: the caller compares it with the chunk set
       // this version needs to see how many of those vectors became tombstones.
