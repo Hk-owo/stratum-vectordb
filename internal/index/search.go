@@ -5,6 +5,7 @@ package index
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -382,8 +383,20 @@ func (im *IndexManagerImpl) IndexExists(ctx context.Context, kbID string, versio
 	if err != nil {
 		return false, fmt.Errorf("index: ExistsIndex RPC: %w", err)
 	}
-	if !resp.GetExists() || im.kbMetaGetter == nil {
-		return resp.GetExists(), nil
+	if !resp.GetExists() {
+		return false, nil
+	}
+	err = im.withInstallShard(kbID, versionID, func() error {
+		return checkSnapshotCRC(im.indexPath(kbID, versionID))
+	})
+	if os.IsNotExist(err) || errors.Is(err, errCorruptSnapshot) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if im.kbMetaGetter == nil {
+		return true, nil
 	}
 	f, err := os.Open(im.sidecarPath(kbID, versionID))
 	if os.IsNotExist(err) {

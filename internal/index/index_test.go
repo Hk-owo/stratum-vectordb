@@ -1519,6 +1519,8 @@ func TestIndexManager_BuildPersistsAndExists(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 
+	// The mock Save RPC does not write files.
+	gcArtifact(t, cfg.IndexDataDir, "kb-1", 1, []string{sidecarMagic, "2", "0", fmt.Sprint(crc32.Checksum([]byte("index"), sidecarCastagnoliTable))}, nil)
 	exists, err := im.IndexExists(context.Background(), "kb-1", 1)
 	if err != nil {
 		t.Fatalf("IndexExists: %v", err)
@@ -3097,7 +3099,7 @@ func TestIndexManager_CodebookRefreshSkipsWhenParentArtifactIsAbsent(t *testing.
 	// 刻意不写 im.indexPath("kb-1", 1)：父产物不在本节点。
 
 	needed, reason, _ := im.codebookRefreshNeeded(context.Background(), "kb-1", 2,
-		vecstorepb.QuantizerTypeProto_QUANTIZER_SQ8, 4)
+		vecstorepb.QuantizerTypeProto_QUANTIZER_SQ8, 0, 4)
 	if needed {
 		t.Fatalf("codebookRefreshNeeded = true (reason %q), want false: an absent parent artifact is not a lost baseline", reason)
 	}

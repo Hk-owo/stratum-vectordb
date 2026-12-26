@@ -370,17 +370,25 @@ func (im *IndexManagerImpl) RemoveDiskArtifact(_ context.Context, kbID string, v
 		if isLoaded || isLoading {
 			return nil
 		}
-		for _, suffix := range []string{"", ".ids", ".mem", ".used"} {
-			path := im.indexPath(kbID, versionID) + suffix
-			if err := os.Remove(path); err != nil {
-				if !os.IsNotExist(err) {
-					return fmt.Errorf("index: RemoveDiskArtifact(%s,%d): remove %q: %w", kbID, versionID, filepath.Base(path), err)
-				}
-				continue
-			}
-			removed = true
-		}
-		return nil
+		var err error
+		removed, err = removeIndexFiles(im.indexPath(kbID, versionID))
+		return err
 	})
 	return removed, err
+}
+
+// Caller holds the install shard for this snapshot.
+func removeIndexFiles(base string) (bool, error) {
+	removed := false
+	for _, suffix := range []string{"", ".ids", ".mem", ".used"} {
+		if err := os.Remove(base + suffix); err != nil {
+			if !os.IsNotExist(err) {
+				return removed, err
+			}
+			continue
+		}
+		removed = true
+	}
+	return removed, nil
+
 }

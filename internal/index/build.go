@@ -445,7 +445,7 @@ func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID in
 	// 时才需要 —— 判定成立就把它关掉，让下面走全量重建，而全量重建正是重训码本
 	// 的唯一途径。放在 appendBase 之前，是为了不先白付一次 LoadForAppend。
 	if !skipReuse {
-		if needed, reason, ratio := im.codebookRefreshNeeded(ctx, kbID, versionID, quantizerType, len(chunkIDs)); needed {
+		if needed, reason, ratio := im.codebookRefreshNeeded(ctx, kbID, versionID, quantizerType, pqNBits, len(chunkIDs)); needed {
 			skipReuse = true
 			im.logger.Info("index: full rebuild to refresh the quantizer codebook (§3)",
 				zap.String("kb_id", kbID), zap.Int64("version_id", versionID),
@@ -517,15 +517,16 @@ func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID in
 
 	// 分批读取并发送：单条 Build/AddChunks RPC 的载荷必须小于 gRPC 默认
 	// 4 MiB 上限。第一批用 Build 全量建索引，后续批用 AddChunks 增量追加。
-	// Only fresh training requires a minimum population. Deletion-only
-	// snapshots may still reuse a trained parent below this threshold.
+	// A version must remain rebuildable after its parent snapshot is reclaimed.
+	// Keep a trained parent when possible, otherwise persist a full-precision
+	// flat snapshot until the version has enough samples for fresh training.
 	if shape == shapeIVF && len(chunkIDs) > 0 {
-		lists := im.cfg.IVFLists
-		if lists == 0 {
-			lists = 64
+		if im.cfg.IVFLists < 0 || im.cfg.IVFProbes < 0 {
+			return 0, status.Errorf(codes.InvalidArgument, "index: negative IVF configuration (lists=%d, probes=%d)", im.cfg.IVFLists, im.cfg.IVFProbes)
 		}
-		if lists < 0 || im.cfg.IVFProbes < 0 || len(chunkIDs)/39 < int(lists) {
-			return 0, status.Errorf(codes.InvalidArgument, "index: IVF needs 39 samples per list and nonnegative configuration (n=%d, lists=%d, probes=%d)", len(chunkIDs), lists, im.cfg.IVFProbes)
+		if !im.canTrainIVF(len(chunkIDs)) || pqSamplesShort(quantizerType, pqNBits, len(chunkIDs)) {
+			shape = shapeFlat
+			quantizerType, pqM, pqNBits = vecstorepb.QuantizerTypeProto_QUANTIZER_OFF_FLAT, 0, 0
 		}
 	}
 	batches, sizeBytes, err := im.collectChunkBatches(ctx, kbID, chunkIDs)

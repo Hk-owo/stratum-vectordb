@@ -39,7 +39,7 @@ func TestIVFPolicyAndSidecar(t *testing.T) {
 		}
 	}
 	gcArtifact(t, dir, "kb", 1, append(gcHeader(), "shape ivf_hnsw", "trained 10000 1"), nil)
-	needed, _, _ := im.codebookRefreshNeeded(ctx, "kb", 2, vecstorepb.QuantizerTypeProto_QUANTIZER_OFF, 13000)
+	needed, _, _ := im.codebookRefreshNeeded(ctx, "kb", 2, vecstorepb.QuantizerTypeProto_QUANTIZER_OFF, 0, 13000)
 	if !needed {
 		t.Fatal("IVF-Flat centroids must retrain even with quantization off")
 	}
@@ -123,5 +123,46 @@ func TestIVFDeletionOnlyAndShapeBoundary(t *testing.T) {
 				t.Fatal("shape change must train a fresh IVF")
 			}
 		})
+	}
+}
+
+func TestRefreshRequiresTrainingSamples(t *testing.T) {
+	im := newGCCollectManager(t, IndexManagerConfig{IndexDataDir: t.TempDir(), IVFLists: 1}, WithVersionParentGetter(func(context.Context, string, int64) (int64, error) { return 1, nil }))
+	defer im.Close()
+	for _, tc := range []struct {
+		shape string
+		q     vecstorepb.QuantizerTypeProto
+		bits  int32
+		floor int
+	}{
+		{"shape ivf_hnsw", vecstorepb.QuantizerTypeProto_QUANTIZER_OFF, 6, 39},
+		{"shape ivf_hnsw", vecstorepb.QuantizerTypeProto_QUANTIZER_PQ, 6, 64},
+		{"graph_free 1", vecstorepb.QuantizerTypeProto_QUANTIZER_PQ_FLAT, 6, 64},
+		{"graph_free 1", vecstorepb.QuantizerTypeProto_QUANTIZER_PQ_FLAT, 0, 256},
+	} {
+		for _, baseline := range []string{"trained 0 0", "trained 5000 999", "trained 5000 0"} {
+			gcArtifact(t, im.cfg.IndexDataDir, "kb", 1, append(gcHeader(), tc.shape, baseline), nil)
+			for _, n := range []int{tc.floor - 1, tc.floor} {
+				needed, _, _ := im.codebookRefreshNeeded(context.Background(), "kb", 2, tc.q, tc.bits, n)
+				want := n == tc.floor && (baseline != "trained 5000 0" || tc.shape == "shape ivf_hnsw")
+				if needed != want {
+					t.Errorf("%v %s n=%d refresh=%v", tc, baseline, n, needed)
+				}
+			}
+		}
+	}
+}
+
+func TestIVFIndependentSmallRebuild(t *testing.T) {
+	im := newIndexManagerWithData(t, WithKBMetaGetter(func(context.Context, string) (types.KnowledgeBaseMeta, error) {
+		return types.KnowledgeBaseMeta{IndexType: "IVF", QuantizerType: "PQ", QuantizerPQNBits: 8, QuantizerPQM: 1}, nil
+	}))
+	defer im.Close()
+	if _, err := im.buildWithRetry("kb", 2, false); err != nil {
+		t.Fatal(err)
+	}
+	r := im.vectorIndexClient.(*mockVectorIndexClient).lastBuildRequest
+	if r.GetIvfHnsw() || r.GetQuantizer() != vecstorepb.QuantizerTypeProto_QUANTIZER_OFF_FLAT {
+		t.Fatalf("expected exact FLAT fallback: %v", r)
 	}
 }

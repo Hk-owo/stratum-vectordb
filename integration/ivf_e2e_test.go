@@ -10,7 +10,6 @@ import (
 	"time"
 
 	pb "stratum/api/proto/stratum"
-	"stratum/internal/types"
 )
 
 func metricKB(t *testing.T, node *realNode, shape pb.IndexType) (string, int64) {
@@ -74,27 +73,10 @@ func TestRealStackIVFTrainingBoundary(t *testing.T) {
 		edits[i] = &pb.DocChange{Op: pb.ChangeOp_CHANGE_OP_ADD, DocId: text, Content: text}
 	}
 	small := create(root, edits[:2495]...)
-	if err := node.warmupViaLeader(ctx, id, small); err != nil {
-		t.Fatal(err)
-	}
-	for {
-		v, err := node.raftNode.GetVersion(ctx, id, small)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if v.IndexStatus == types.IndexStatusFailedPermanent && v.DataStatus == types.DataStatusDurable {
-			break
-		}
-		if ctx.Err() != nil {
-			t.Fatalf("index=%v data=%v", v.IndexStatus, v.DataStatus)
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if node.indexMgr.IsLoaded(id, small) {
-		t.Fatal("failed build remains resident")
-	}
-	if exists, err := node.indexMgr.IndexExists(ctx, id, small); err != nil || exists {
-		t.Fatalf("failed snapshot exists=%v err=%v", exists, err)
+	node.waitVersionReady(ctx, id, small)
+	_, side, err := node.indexMgr.ReadIndexFiles(id, small)
+	if err != nil || !bytes.Contains(side, []byte("graph_free 1\n")) {
+		t.Fatalf("v%d missing FLAT snapshot: %v", small, err)
 	}
 	large := create(small, edits[2495])
 	node.waitVersionReady(ctx, id, large)

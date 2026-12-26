@@ -129,6 +129,16 @@ func quantizerNeedsTraining(q vecstorepb.QuantizerTypeProto) bool {
 	return false
 }
 
+func pqSamplesShort(q vecstorepb.QuantizerTypeProto, bits int32, n int) bool {
+	if q != vecstorepb.QuantizerTypeProto_QUANTIZER_PQ && q != vecstorepb.QuantizerTypeProto_QUANTIZER_PQ_FLAT {
+		return false
+	}
+	if bits == 0 {
+		bits = 8
+	}
+	return bits > 0 && bits <= 16 && n < 1<<bits
+}
+
 // codebookRefreshNeeded decides whether this build should give up append reuse
 // and rebuild from scratch — the only path that retrains the quantizer
 // (docs/已实施/codebook-refresh-plan.md §3).
@@ -151,7 +161,7 @@ func quantizerNeedsTraining(q vecstorepb.QuantizerTypeProto) bool {
 // log how close a build is to the threshold.
 func (im *IndexManagerImpl) codebookRefreshNeeded(
 	ctx context.Context, kbID string, versionID int64,
-	quantizerType vecstorepb.QuantizerTypeProto, totalChunks int,
+	quantizerType vecstorepb.QuantizerTypeProto, pqNBits int32, totalChunks int,
 ) (needed bool, reason string, cumulativeRatio float64) {
 	if im.versionParent == nil {
 		return false, "", 0
@@ -173,6 +183,11 @@ func (im *IndexManagerImpl) codebookRefreshNeeded(
 	}
 	ivf := im.artifactShape(kbID, parent) == shapeIVF
 	if !ivf && !quantizerNeedsTraining(quantizerType) {
+		return false, "", 0
+	}
+	// Even an unknown baseline cannot justify abandoning a usable parent
+	// when a new codebook cannot be trained.
+	if (ivf && !im.canTrainIVF(totalChunks)) || pqSamplesShort(quantizerType, pqNBits, totalChunks) {
 		return false, "", 0
 	}
 	trainedNtotal, appends, known := im.artifactTrainedBaseline(kbID, parent)

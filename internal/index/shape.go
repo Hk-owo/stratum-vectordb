@@ -191,6 +191,14 @@ const (
 	shapeIVF
 )
 
+func (im *IndexManagerImpl) canTrainIVF(n int) bool {
+	lists := im.cfg.IVFLists
+	if lists == 0 {
+		lists = 64
+	}
+	return lists > 0 && im.cfg.IVFProbes >= 0 && n/39 >= int(lists)
+}
+
 func (im *IndexManagerImpl) chooseShape(ctx context.Context, kbID string, version int64, policy string, n int, cold bool) indexShape {
 	switch policy {
 	case "FLAT", "INDEX_TYPE_FLAT":
@@ -204,14 +212,10 @@ func (im *IndexManagerImpl) chooseShape(ctx context.Context, kbID string, versio
 		return shapeFlat
 	}
 	threshold := im.cfg.IVFThresholdChunks
-	minLists := int(im.cfg.IVFLists)
-	if minLists <= 0 {
-		minLists = 64
-	}
 	if threshold <= 0 {
 		return shapeHNSW
 	}
-	if n/39 >= minLists {
+	if im.canTrainIVF(n) {
 		if n >= threshold {
 			return shapeIVF
 		}

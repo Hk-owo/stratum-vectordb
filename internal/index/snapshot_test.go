@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"os"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -78,7 +80,7 @@ func TestIVFCollectionRollback(t *testing.T) {
 			im.loaded[key] = &loadedIndex{}
 			im.loadedBytes = 100
 			im.sizeByKey[key] = 100
-			gcArtifact(t, im.cfg.IndexDataDir, "kb", 1, []string{sidecarMagic, "4", "1", "0", "shape ivf_hnsw"}, []string{gcChunkID(1)})
+			gcArtifact(t, im.cfg.IndexDataDir, "kb", 1, []string{sidecarMagic, "4", "1", fmt.Sprint(crc32.Checksum([]byte("index"), sidecarCastagnoliTable)), "shape ivf_hnsw"}, []string{gcChunkID(1)})
 			v := &rewriteFaults{mockVectorIndexClient: newMockVectorIndexClient(), fail: fail, cancel: cancel}
 			im.vectorIndexClient = v
 			v.duringRecovery = func() {
@@ -210,13 +212,14 @@ func (v *rewriteFaults) Drop(ctx context.Context, in *vecstorepb.DropIndexReques
 	return resp, err
 }
 
-func TestIVFPreflightSkipsVectorReads(t *testing.T) {
+func TestInvalidIVFConfigSkipsVectorReads(t *testing.T) {
 	im := newIndexManagerWithData(t, WithKBMetaGetter(func(context.Context, string) (types.KnowledgeBaseMeta, error) {
 		return types.KnowledgeBaseMeta{IndexType: "IVF"}, nil
 	}))
 	defer im.Close()
+	im.cfg.IVFProbes = -1
 	im.readChunkVector = func(context.Context, string, string) ([]float32, error) {
-		t.Fatal("read before training size check")
+		t.Fatal("read before IVF config check")
 		return nil, nil
 	}
 	_, err := im.buildWithRetry("kb", 1, false)
@@ -240,5 +243,44 @@ func TestMetricLookupFailureDoesNotFallBackToCosine(t *testing.T) {
 	}
 	if _, err := im.buildWithRetry("kb", 1, false); !errors.Is(err, failure) {
 		t.Fatal(err)
+	}
+}
+
+func TestReloadAfterDropRevokesResidency(t *testing.T) {
+	im := newIndexManagerWithData(t, WithKBMetaGetter(legacyL2))
+	defer im.Close()
+	key := indexKey{"kb", 1}
+	im.loaded[key] = &loadedIndex{}
+	im.sizeByKey[key] = 100
+	im.loadedBytes = 100
+	v := &rewriteFaults{mockVectorIndexClient: newMockVectorIndexClient(), fail: "reload"}
+	im.vectorIndexClient = v
+	im.reloadAfterDrop(context.Background(), key)
+	if _, ok := im.sizeByKey[key]; ok || im.IsLoaded("kb", 1) || im.loadedBytes != 0 {
+		t.Fatal("stale residency after Drop")
+	}
+	v.fail = ""
+	if _, err := im.Search(context.Background(), "kb", 1, []float32{1, 0}, 1); err != nil || v.reloads != 2 {
+		t.Fatalf("retry loads=%d err=%v", v.reloads, err)
+	}
+}
+
+func TestTornSnapshotDiscoveryAndRollback(t *testing.T) {
+	im := newIndexManagerWithData(t, WithKBMetaGetter(legacyL2))
+	defer im.Close()
+	key := indexKey{"kb", 1}
+	v := &rewriteFaults{mockVectorIndexClient: newMockVectorIndexClient(), fail: "reload"}
+	im.vectorIndexClient = v
+	v.built[key] = nil
+	im.loaded[key] = &loadedIndex{}
+	gcArtifact(t, im.cfg.IndexDataDir, "kb", 1, []string{sidecarMagic, "2", "1", "0", "graph_free 1"}, nil)
+	if ok, err := im.IndexExists(context.Background(), "kb", 1); ok || err != nil {
+		t.Fatalf("torn pair exists=%v err=%v", ok, err)
+	}
+	im.abortRewrite(key, vecstorepb.MetricTypeProto_EUCLIDEAN)
+	for _, suffix := range []string{"", ".ids"} {
+		if _, err := os.Stat(im.indexPath("kb", 1) + suffix); !os.IsNotExist(err) {
+			t.Fatalf("corrupt file %q survived: %v", suffix, err)
+		}
 	}
 }

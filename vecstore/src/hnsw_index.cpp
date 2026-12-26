@@ -815,6 +815,10 @@ absl::Status HNSWVectorIndex::TrainIVFLocked(int hint) {
   ivf->clustering_index = nullptr;
   ivf->add(n, pending_.data());
   index_ = std::move(ivf);
+  // Later batches grow the index without retraining the centroids.
+  trained_ntotal_ = n;
+  appends_since_train_ = 0;
+  baseline_pending_ = false;
   std::vector<float>().swap(pending_);
   return absl::OkStatus();
 }

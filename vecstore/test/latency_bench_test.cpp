@@ -145,6 +145,8 @@ TEST(LatencyBenchmark, DISABLED_IVF768) {
   const bool use_ivf = std::getenv("BENCH_IVF") != nullptr;
   const float noise = std::getenv("BENCH_NOISE") ? std::stof(std::getenv("BENCH_NOISE")) : 1.f;
   const int n = std::getenv("BENCH_N") ? std::stoi(std::getenv("BENCH_N")) : 10000;
+  ASSERT_GT(n, 0);
+  const int k = std::min(10, n);
   constexpr int dim = 768;
   constexpr int queries = 200;
   std::mt19937 rng(42);
@@ -194,13 +196,13 @@ TEST(LatencyBenchmark, DISABLED_IVF768) {
       const auto& v = data[j].vector;
       truth.emplace_back(-std::inner_product(q.begin(), q.end(), v.begin(), 0.f), j);
     }
-    std::partial_sort(truth.begin(), truth.begin() + 10, truth.end());
+    std::partial_sort(truth.begin(), truth.begin() + k, truth.end());
     start = Clock::now();
-    auto results = idx.SearchWithRerank(db->get(), "kb", q, 10, 80);
+    auto results = idx.SearchWithRerank(db->get(), "kb", q, k, 80);
     latency.push_back(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
     ASSERT_TRUE(results.ok()) << results.status();
     for (const auto& r : *results)
-      for (int j = 0; j < 10; ++j) hits += r.chunk_id == data[truth[j].second].chunk_id;
+      for (int j = 0; j < k; ++j) hits += r.chunk_id == data[truth[j].second].chunk_id;
   }
   std::sort(latency.begin(), latency.end());
   std::ifstream status("/proc/self/status");
@@ -208,8 +210,8 @@ TEST(LatencyBenchmark, DISABLED_IVF768) {
   while (std::getline(status, line) && line.rfind("VmRSS:", 0) != 0) {
   }
   std::printf("ivf=%d n=%d build_s=%.3f recall=%.4f p50_ms=%.3f p99_ms=%.3f bytes=%lld %s\n",
-              use_ivf, n, build, hits / (10.0 * queries), latency[99], latency[197],
-              static_cast<long long>(idx.EstimatedMemoryBytes()), line.c_str());
+              use_ivf, n, build, hits / (static_cast<double>(k) * queries), latency[99],
+              latency[197], static_cast<long long>(idx.EstimatedMemoryBytes()), line.c_str());
   db->reset();
   fs::remove_all(dir);
 }

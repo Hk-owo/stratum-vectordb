@@ -3,8 +3,12 @@ package index
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
+	"os"
+	"stratum/internal/fsutil"
 	"strconv"
 	"strings"
 	"time"
@@ -50,7 +54,7 @@ func (im *IndexManagerImpl) loadWithMetric(ctx context.Context, key indexKey, me
 }
 
 // Called before releasing loading/maintenance ownership. Drop releases only
-// the in-memory object. Never discard the persisted snapshot or version data.
+// the in-memory object. Only discard a confirmed torn index pair.
 func (im *IndexManagerImpl) abortRewrite(key indexKey, metric vecstorepb.MetricTypeProto) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -64,10 +68,23 @@ func (im *IndexManagerImpl) abortRewrite(key indexKey, metric vecstorepb.MetricT
 			return
 		}
 	}
+	if err != nil && im.cfg.IndexDataDir != "" && fsutil.ValidatePathSegment(key.kbID) == nil {
+		// Recheck under the publication lock: a peer may already have repaired it.
+		cleanupErr := im.withInstallShard(key.kbID, key.versionID, func() error {
+			path := im.indexPath(key.kbID, key.versionID)
+			if !errors.Is(checkSnapshotCRC(path), errCorruptSnapshot) {
+				return nil
+			}
+			im.loggerOrNop().Error("index: removing corrupt snapshot after failed rewrite", zap.String("path", path), zap.Error(err))
+			_, removeErr := removeIndexFiles(path)
+			return removeErr
+		})
+		if cleanupErr != nil {
+			im.loggerOrNop().Error("index: corrupt snapshot cleanup failed", zap.Error(cleanupErr))
+		}
+	}
 	im.mu.Lock()
-	delete(im.loaded, key)
-	im.loadedBytes -= im.sizeByKey[key]
-	delete(im.sizeByKey, key)
+	im.forgetLoadedLocked(key)
 	delete(im.builtGraphFree, key)
 	im.mu.Unlock()
 	if err != nil {
@@ -94,4 +111,51 @@ func (im *IndexManagerImpl) matchesSnapshotMetric(ctx context.Context, kbID stri
 	}
 	metric, err := strconv.ParseInt(strings.TrimSpace(scanner.Text()), 10, 32)
 	return err == nil && metric == int64(snapshotMetric(kb)), nil
+}
+
+var errCorruptSnapshot = errors.New("index: invalid snapshot checksum")
+
+// checkSnapshotCRC streams the payload only for checksummed snapshots.
+// Distinguish a torn pair from an I/O failure, which must never trigger deletion.
+func checkSnapshotCRC(path string) error {
+	f, err := os.Open(path + ".ids")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	sc := bufio.NewScanner(io.LimitReader(f, 256))
+	if !sc.Scan() {
+		if err := sc.Err(); err != nil {
+			return err
+		}
+		return errCorruptSnapshot
+	}
+	if sc.Text() != sidecarMagic {
+		return nil
+	}
+	for range 3 {
+		if !sc.Scan() {
+			if err := sc.Err(); err != nil {
+				return err
+			}
+			return errCorruptSnapshot
+		}
+	}
+	want, err := strconv.ParseUint(strings.TrimSpace(sc.Text()), 10, 32)
+	if err != nil {
+		return errCorruptSnapshot
+	}
+	payload, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = payload.Close() }()
+	sum := crc32.New(sidecarCastagnoliTable)
+	if _, err = io.Copy(sum, payload); err != nil {
+		return err
+	}
+	if sum.Sum32() != uint32(want) {
+		return errCorruptSnapshot
+	}
+	return nil
 }

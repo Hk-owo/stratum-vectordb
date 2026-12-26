@@ -349,17 +349,25 @@ func (im *IndexManagerImpl) dropEvicted(keys []indexKey) {
 }
 
 // reloadAfterDrop re-materialises the vecstore-side object for a version that was
-// loaded again while its Drop was in flight (see dropEvicted). Best-effort: the
-// next query's load path retries it anyway, and the alternative — leaving the
-// node serving from an object the vecstore has dropped — is worse.
+// loaded again while its Drop was in flight (see dropEvicted). On failure, revoke
+// residency so the next query retries the persisted snapshot.
 func (im *IndexManagerImpl) reloadAfterDrop(ctx context.Context, key indexKey) {
 	if im.cfg.IndexDataDir == "" {
 		return
 	}
 	if _, err := im.loadSnapshot(ctx, key); err != nil {
+		im.mu.Lock()
+		im.forgetLoadedLocked(key)
+		im.mu.Unlock()
 		im.logger.Warn("index: could not reload an index a concurrent load re-added during a Drop",
 			zap.String("kb_id", key.kbID), zap.Int64("version_id", key.versionID), zap.Error(err))
 	}
+}
+
+func (im *IndexManagerImpl) forgetLoadedLocked(key indexKey) {
+	delete(im.loaded, key)
+	im.loadedBytes = max(0, im.loadedBytes-im.sizeByKey[key])
+	delete(im.sizeByKey, key)
 }
 
 // Evict implements IndexManager.

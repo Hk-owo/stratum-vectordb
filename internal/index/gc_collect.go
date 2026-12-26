@@ -316,12 +316,9 @@ func (im *IndexManagerImpl) BlockedCollections() []GCPressure {
 // collectRemovable edits a flat or IVF snapshot inside the maintenance window.
 // The IVF centroid graph stays intact while inverted lists lose dead labels.
 //
-// Failure is safe by construction. `Save` is the only step that makes the new
-// artifact visible, and it is atomic (.tmp + rename + CRC32), so an error before
-// it leaves the previous artifact exactly as it was — "it did not get collected
-// this time", not "it is broken now". The version IS out of service on this node
-// for the duration (see Search / ErrIndexMaintenance); that is why the caller
-// checked the serving count first, and why the flag is cleared on every path out.
+// Save publishes two files with separate renames. A crash between them leaves
+// a torn pair that discovery rejects by CRC so reconciliation can rebuild it.
+// Maintenance keeps local queries out until sealing or rollback finishes.
 func (im *IndexManagerImpl) collectRemovable(ctx context.Context, kbID string, versionID int64, dead []string) error {
 	key := indexKey{kbID, versionID}
 

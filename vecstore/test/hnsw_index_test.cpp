@@ -1556,6 +1556,28 @@ TEST_F(HNSWVectorIndexTest, NegativeEuclideanDistanceAfterReload) {
   }
 }
 
+TEST_F(HNSWVectorIndexTest, IVFRecordsTrainingPopulationAcrossAppend) {
+  std::mt19937 rng(32);
+  auto chunks = MakeRandomChunks(201, rng);
+  for (int hint : {0, 200}) {
+    QuantizerConfig cfg;
+    cfg.ivf_hnsw = true;
+    cfg.nlist = 2;
+    cfg.expected_total = hint;
+    HNSWVectorIndex idx(cfg);
+    ASSERT_TRUE(idx.Build({chunks.begin(), chunks.begin() + 130}, MetricType::COSINE).ok());
+    ASSERT_TRUE(idx.AddChunks({chunks.begin() + 130, chunks.end() - 1}).ok());
+    ASSERT_TRUE(idx.Save(save_path_).ok());
+    const std::string baseline = hint ? "trained 130 " : "trained 200 ";
+    EXPECT_EQ(FindSidecarLine(ReadLines(save_path_ + ".ids"), "trained "), baseline + "0");
+    HNSWVectorIndex child;
+    ASSERT_TRUE(child.LoadForAppend(save_path_).ok());
+    ASSERT_TRUE(child.AddChunks({chunks.back()}).ok());
+    ASSERT_TRUE(child.Save(save_path_).ok());
+    EXPECT_EQ(FindSidecarLine(ReadLines(save_path_ + ".ids"), "trained "), baseline + "1");
+  }
+}
+
 TEST_F(HNSWVectorIndexTest, IVFAutoTrainingSize) {
   QuantizerConfig cfg;
   cfg.ivf_hnsw = true;
