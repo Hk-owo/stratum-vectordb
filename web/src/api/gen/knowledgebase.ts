@@ -93,11 +93,9 @@ export enum Similarity {
 }
 
 /**
- * QuantizerType mirrors the vecstore-side QuantizerTypeProto
- * (docs/参考/历史/Stratum_设计文档v12.md 2.4): how the in-memory index stores vector
- * payloads. QUANTIZER_OFF keeps full-precision HNSW (single-stage exact
- * search); the others build quantized coarse retrievers whose results are
- * re-ranked against full-precision vectors on disk.
+ * QuantizerType selects the in-memory vector encoding. OFF uses FP32 values
+ * expanded from FP16 storage. All indexes return their own scores directly.
+ * Quantized scores are approximate and clients may rerank the returned documents.
  */
 export enum QuantizerType {
   QUANTIZER_OFF = "QUANTIZER_OFF",

@@ -27,6 +27,7 @@ import (
 
 	pb "stratum/api/proto/stratum"
 	"stratum/service"
+	"stratum/testutil/corpus"
 )
 
 // storageDataDir is where storage node i keeps its data inside its container.
@@ -90,30 +91,15 @@ type docUnit struct {
 	content string
 }
 
-// genDataVolumeDocs generates n documents of deterministic Chinese prose,
-// each roughly targetRunes runes long (≈1-2 chunks at window=512).
+// Each 4-document block averages targetRunes runes.
 func genDataVolumeDocs(n, targetRunes int) []docUnit {
-	sentences := []string{
-		"向量检索服务在十亿级规模下依然保持亚秒级查询延迟，并通过分层缓存进一步降低尾延迟。",
-		"RAG 流水线先对文档进行滑动窗口分块，再调用嵌入模型生成稠密向量并写入 HNSW 索引。",
-		"多版本并发控制允许同一知识库同时维护多个索引版本，用于灰度发布与 A/B 对比实验。",
-		"写入协调器通过两阶段提交与预写日志保证崩溃后数据一致，重启后可自动续传未完成版本。",
-		"查询服务按相似度降序返回结果，并对同一文档的多个命中分块做中位数聚合去重。",
-		"索引管理器采用 LRU 缓存与引用计数，冷版本按需加载，超出内存阈值时自动驱逐。",
-	}
+	return genVersionDocs(0, n, targetRunes)
+}
+
+func genVersionDocs(version, n, targetRunes int) []docUnit {
 	docs := make([]docUnit, n)
-	for i := 0; i < n; i++ {
-		var sb strings.Builder
-		for j := 0; ; j++ {
-			sb.WriteString(sentences[(i+j)%len(sentences)])
-			if len([]rune(sb.String())) >= targetRunes {
-				break
-			}
-		}
-		docs[i] = docUnit{
-			id:      fmt.Sprintf("doc-%06d", i),
-			content: sb.String(),
-		}
+	for i := range docs {
+		docs[i] = docUnit{id: fmt.Sprintf("doc-%06d", i), content: corpus.Document(version, i, targetRunes)}
 	}
 	return docs
 }
