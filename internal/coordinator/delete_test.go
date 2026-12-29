@@ -303,28 +303,37 @@ func (f *forgettingAnnouncements) ForgetKB(kbID string) {
 
 // === Tests ===
 
+type deleteFixture struct {
+	docs     *deleteTestDocStore
+	mappings *deleteTestChunkDocMapper
+	versions *deleteTestVersionDocList
+	chunks   *deleteTestChunkStore
+	index    *deleteTestIndexManager
+	raft     *deleteTestRaftNode
+	log      *wal.MockWAL
+}
+
+func newDeleteFixture() *deleteFixture {
+	return &deleteFixture{
+		docs: newDeleteTestDocStore(), mappings: newDeleteTestChunkDocMapper(), versions: newDeleteTestVersionDocList(),
+		chunks: newDeleteTestChunkStore(), index: newDeleteTestIndexManager(), raft: newDeleteTestRaftNode(), log: wal.NewMockWAL(),
+	}
+}
+
+func (f *deleteFixture) config() DeleteCoordinatorConfig {
+	return DeleteCoordinatorConfig{
+		MaxRetries: 2, RetryBaseIntervalMS: 10, WAL: f.log, RaftNode: f.raft, IndexManager: f.index,
+		DocStore: f.docs, ChunkStore: f.chunks, ChunkDocMapper: f.mappings, VersionDocList: f.versions,
+	}
+}
+
 func TestDeleteCoordinator_FullCleanup(t *testing.T) {
-	w := wal.NewMockWAL()
-	rn := newDeleteTestRaftNode()
-	ds := newDeleteTestDocStore()
-	cs := newDeleteTestChunkStore()
-	cdm := newDeleteTestChunkDocMapper()
-	vdl := newDeleteTestVersionDocList()
-	im := newDeleteTestIndexManager()
+	f := newDeleteFixture()
 	ann := &forgettingAnnouncements{}
 
-	coord := NewDeleteCoordinatorImpl(DeleteCoordinatorConfig{
-		MaxRetries:          2,
-		RetryBaseIntervalMS: 10,
-		WAL:                 w,
-		RaftNode:            rn,
-		IndexManager:        im,
-		DocStore:            ds,
-		ChunkStore:          cs,
-		ChunkDocMapper:      cdm,
-		VersionDocList:      vdl,
-		SourceAnnouncements: ann,
-	})
+	cfg := f.config()
+	cfg.SourceAnnouncements = ann
+	coord := NewDeleteCoordinatorImpl(cfg)
 
 	// The delete mark is written by Execute itself (Step 0), so the
 	// Service layer does not need to write it beforehand.
@@ -334,37 +343,37 @@ func TestDeleteCoordinator_FullCleanup(t *testing.T) {
 	}
 
 	// All stores should have been cleaned.
-	if len(ds.deleted) != 1 || ds.deleted[0] != "kb-1" {
+	if len(f.docs.deleted) != 1 || f.docs.deleted[0] != "kb-1" {
 		t.Error("DocStore.DeleteByKB should have been called for kb-1")
 	}
-	if len(cs.deleted) != 1 || cs.deleted[0] != "kb-1" {
+	if len(f.chunks.deleted) != 1 || f.chunks.deleted[0] != "kb-1" {
 		t.Error("ChunkStore.DeleteByKB should have been called for kb-1")
 	}
-	if len(cdm.deleted) != 1 || cdm.deleted[0] != "kb-1" {
+	if len(f.mappings.deleted) != 1 || f.mappings.deleted[0] != "kb-1" {
 		t.Error("ChunkDocMapper.DeleteByKB should have been called for kb-1")
 	}
-	if len(vdl.deleted) != 1 || vdl.deleted[0] != "kb-1" {
+	if len(f.versions.deleted) != 1 || f.versions.deleted[0] != "kb-1" {
 		t.Error("VersionDocList.DeleteByKB should have been called for kb-1")
 	}
-	if len(rn.removedMetadata) != 1 || rn.removedMetadata[0] != "kb-1" {
+	if len(f.raft.removedMetadata) != 1 || f.raft.removedMetadata[0] != "kb-1" {
 		t.Error("RaftNode.ProposeRemoveKBMeta should have been called for kb-1")
 	}
-	if len(im.evictedKB) != 1 || im.evictedKB[0] != "kb-1" {
+	if len(f.index.evictedKB) != 1 || f.index.evictedKB[0] != "kb-1" {
 		t.Error("IndexManager.EvictByKB should have been called for kb-1")
 	}
-	if len(im.deletedFilesKB) != 1 || im.deletedFilesKB[0] != "kb-1" {
+	if len(f.index.deletedFilesKB) != 1 || f.index.deletedFilesKB[0] != "kb-1" {
 		t.Error("IndexManager.DeleteFilesByKB should have been called for kb-1")
 	}
 	// Step 9 clears the knowledge base's records from the log, so the delete mark
 	// Step 0 wrote is gone by the time Execute returns. The final state is what the
 	// flow promises — a log with no trace of the knowledge base — and it is also why
 	// nothing is left to resume.
-	if w.IsDeleteMarked("kb-1") {
+	if f.log.IsDeleteMarked("kb-1") {
 		t.Error("the knowledge base's WAL records should be cleared once the flow completes")
 	}
 
 	// Nothing pending either: the mark and its completion record both went with it.
-	records, err := w.Recover(context.Background())
+	records, err := f.log.Recover(context.Background())
 	if err != nil {
 		t.Fatalf("Recover failed: %v", err)
 	}
@@ -384,13 +393,10 @@ func TestDeleteCoordinator_FullCleanup(t *testing.T) {
 // versionview.Store is wired, the cleanup removes its on-disk .vview files for
 // the KB.
 func TestDeleteCoordinator_DeletesVersionViewFiles(t *testing.T) {
-	w := wal.NewMockWAL()
-	rn := newDeleteTestRaftNode()
-	vdl := newDeleteTestVersionDocList()
-	im := newDeleteTestIndexManager()
+	f := newDeleteFixture()
 
 	dir := t.TempDir()
-	views := versionview.NewStore(versionview.Config{DataDir: dir, MaxEntries: 4, VersionDocList: vdl})
+	views := versionview.NewStore(versionview.Config{DataDir: dir, MaxEntries: 4, VersionDocList: f.versions})
 	if err := views.Warm("kb-1", 1, []string{"doc-a"}, map[string][]uint32{}); err != nil {
 		t.Fatalf("Warm: %v", err)
 	}
@@ -398,18 +404,9 @@ func TestDeleteCoordinator_DeletesVersionViewFiles(t *testing.T) {
 		t.Fatalf("vview file should exist before cleanup: %v", err)
 	}
 
-	coord := NewDeleteCoordinatorImpl(DeleteCoordinatorConfig{
-		MaxRetries:          2,
-		RetryBaseIntervalMS: 10,
-		WAL:                 w,
-		RaftNode:            rn,
-		IndexManager:        im,
-		DocStore:            newDeleteTestDocStore(),
-		ChunkStore:          newDeleteTestChunkStore(),
-		ChunkDocMapper:      newDeleteTestChunkDocMapper(),
-		VersionDocList:      vdl,
-		VersionViews:        views,
-	})
+	cfg := f.config()
+	cfg.VersionViews = views
+	coord := NewDeleteCoordinatorImpl(cfg)
 
 	if err := coord.Execute(context.Background(), "kb-1"); err != nil {
 		t.Fatalf("Execute failed: %v", err)
@@ -420,29 +417,15 @@ func TestDeleteCoordinator_DeletesVersionViewFiles(t *testing.T) {
 }
 
 func TestDeleteCoordinator_ProposeRemoveKBMetaIdempotent(t *testing.T) {
-	w := wal.NewMockWAL()
-	rn := newDeleteTestRaftNode()
+	f := newDeleteFixture()
 	// Simulate KB metadata already removed.
-	rn.removeErr = stratumerrors.ErrKnowledgeBaseNotFound // real impl treats this as success
-	ds := newDeleteTestDocStore()
-	cs := newDeleteTestChunkStore()
-	cdm := newDeleteTestChunkDocMapper()
-	vdl := newDeleteTestVersionDocList()
-	im := newDeleteTestIndexManager()
+	f.raft.removeErr = stratumerrors.ErrKnowledgeBaseNotFound // real impl treats this as success
 
-	coord := NewDeleteCoordinatorImpl(DeleteCoordinatorConfig{
-		MaxRetries:          2,
-		RetryBaseIntervalMS: 10,
-		WAL:                 w,
-		RaftNode:            rn,
-		IndexManager:        im,
-		DocStore:            ds,
-		ChunkStore:          cs,
-		ChunkDocMapper:      cdm,
-		VersionDocList:      vdl,
-	})
+	coord := NewDeleteCoordinatorImpl(f.config())
 
-	w.WriteDeleteMark(context.Background(), "kb-1")
+	if err := f.log.WriteDeleteMark(context.Background(), "kb-1"); err != nil {
+		t.Fatal(err)
+	}
 
 	// Should complete successfully even though ProposeRemoveKBMeta
 	// returns an error that indicates the KB is already gone.
@@ -453,34 +436,20 @@ func TestDeleteCoordinator_ProposeRemoveKBMetaIdempotent(t *testing.T) {
 }
 
 func TestDeleteCoordinator_WALDeleteComplete(t *testing.T) {
-	w := wal.NewMockWAL()
-	rn := newDeleteTestRaftNode()
-	ds := newDeleteTestDocStore()
-	cs := newDeleteTestChunkStore()
-	cdm := newDeleteTestChunkDocMapper()
-	vdl := newDeleteTestVersionDocList()
-	im := newDeleteTestIndexManager()
+	f := newDeleteFixture()
 
-	coord := NewDeleteCoordinatorImpl(DeleteCoordinatorConfig{
-		MaxRetries:          2,
-		RetryBaseIntervalMS: 10,
-		WAL:                 w,
-		RaftNode:            rn,
-		IndexManager:        im,
-		DocStore:            ds,
-		ChunkStore:          cs,
-		ChunkDocMapper:      cdm,
-		VersionDocList:      vdl,
-	})
+	coord := NewDeleteCoordinatorImpl(f.config())
 
-	w.WriteDeleteMark(context.Background(), "kb-1")
+	if err := f.log.WriteDeleteMark(context.Background(), "kb-1"); err != nil {
+		t.Fatal(err)
+	}
 	err := coord.Execute(context.Background(), "kb-1")
 	if err != nil {
 		t.Fatalf("Execute failed: %v", err)
 	}
 
 	// After Execute, no pending records should remain.
-	records, err := w.Recover(context.Background())
+	records, err := f.log.Recover(context.Background())
 	if err != nil {
 		t.Fatalf("Recover failed: %v", err)
 	}
@@ -490,27 +459,13 @@ func TestDeleteCoordinator_WALDeleteComplete(t *testing.T) {
 }
 
 func TestDeleteCoordinator_DiskFileNotExistIgnored(t *testing.T) {
-	w := wal.NewMockWAL()
-	rn := newDeleteTestRaftNode()
-	ds := newDeleteTestDocStore()
-	cs := newDeleteTestChunkStore()
-	cdm := newDeleteTestChunkDocMapper()
-	vdl := newDeleteTestVersionDocList()
-	im := newDeleteTestIndexManager()
+	f := newDeleteFixture()
 
-	coord := NewDeleteCoordinatorImpl(DeleteCoordinatorConfig{
-		MaxRetries:          2,
-		RetryBaseIntervalMS: 10,
-		WAL:                 w,
-		RaftNode:            rn,
-		IndexManager:        im,
-		DocStore:            ds,
-		ChunkStore:          cs,
-		ChunkDocMapper:      cdm,
-		VersionDocList:      vdl,
-	})
+	coord := NewDeleteCoordinatorImpl(f.config())
 
-	w.WriteDeleteMark(context.Background(), "kb-1")
+	if err := f.log.WriteDeleteMark(context.Background(), "kb-1"); err != nil {
+		t.Fatal(err)
+	}
 
 	// EvictByKB should succeed even with no loaded indexes (no-op).
 	// All prefix-scan deletes on empty stores should succeed.
@@ -520,42 +475,35 @@ func TestDeleteCoordinator_DiskFileNotExistIgnored(t *testing.T) {
 	}
 
 	// WAL should be clean.
-	records, _ := w.Recover(context.Background())
+	records, err := f.log.Recover(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(records) != 0 {
 		t.Errorf("expected clean WAL, got %d pending", len(records))
 	}
 }
 
 func TestDeleteCoordinator_PerStepCrashRecovery(t *testing.T) {
+	f := newDeleteFixture()
 	// Simulate crash after some cleanup steps are done but before completion.
 	// Recovery should be able to resume and finish cleanup.
-	w := wal.NewMockWAL()
-	rn := newDeleteTestRaftNode()
-	ds := newDeleteTestDocStore()
-	cs := newDeleteTestChunkStore()
-	cdm := newDeleteTestChunkDocMapper()
-	vdl := newDeleteTestVersionDocList()
-	im := newDeleteTestIndexManager()
 
-	w.WriteDeleteMark(context.Background(), "kb-1")
+	if err := f.log.WriteDeleteMark(context.Background(), "kb-1"); err != nil {
+		t.Fatal(err)
+	}
 
 	// Simulate that some steps already ran (e.g., EvictByKB and DocStore.DeleteByKB
 	// completed before a crash). The remaining steps should still work.
 	// We simulate this by calling partial steps directly, then running Execute.
-	im.EvictByKB(context.Background(), "kb-1")
-	ds.DeleteByKB(context.Background(), "kb-1")
+	if err := f.index.EvictByKB(context.Background(), "kb-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.docs.DeleteByKB(context.Background(), "kb-1"); err != nil {
+		t.Fatal(err)
+	}
 
-	coord := NewDeleteCoordinatorImpl(DeleteCoordinatorConfig{
-		MaxRetries:          2,
-		RetryBaseIntervalMS: 10,
-		WAL:                 w,
-		RaftNode:            rn,
-		IndexManager:        im,
-		DocStore:            ds,
-		ChunkStore:          cs,
-		ChunkDocMapper:      cdm,
-		VersionDocList:      vdl,
-	})
+	coord := NewDeleteCoordinatorImpl(f.config())
 
 	// Execute should complete the remaining steps.
 	err := coord.Execute(context.Background(), "kb-1")
@@ -564,47 +512,36 @@ func TestDeleteCoordinator_PerStepCrashRecovery(t *testing.T) {
 	}
 
 	// All stores should be cleaned.
-	if len(cs.deleted) != 1 || cs.deleted[0] != "kb-1" {
+	if len(f.chunks.deleted) != 1 || f.chunks.deleted[0] != "kb-1" {
 		t.Error("ChunkStore should be cleaned on resume")
 	}
 	// WAL should have DeleteComplete.
-	records, _ := w.Recover(context.Background())
+	records, err := f.log.Recover(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(records) != 0 {
 		t.Errorf("expected clean WAL after resume, got %d pending", len(records))
 	}
 }
 
 func TestDeleteCoordinator_RetryExhaustedMarksFailed(t *testing.T) {
-	w := wal.NewMockWAL()
-	rn := newDeleteTestRaftNode()
-	ds := newDeleteTestDocStore()
-	ds.deleteErr = errors.New("persistent disk error")
-	cs := newDeleteTestChunkStore()
-	cdm := newDeleteTestChunkDocMapper()
-	vdl := newDeleteTestVersionDocList()
-	im := newDeleteTestIndexManager()
+	f := newDeleteFixture()
+	f.docs.deleteErr = errors.New("persistent disk error")
 
-	coord := NewDeleteCoordinatorImpl(DeleteCoordinatorConfig{
-		MaxRetries:          2,
-		RetryBaseIntervalMS: 10,
-		WAL:                 w,
-		RaftNode:            rn,
-		IndexManager:        im,
-		DocStore:            ds,
-		ChunkStore:          cs,
-		ChunkDocMapper:      cdm,
-		VersionDocList:      vdl,
-	})
+	coord := NewDeleteCoordinatorImpl(f.config())
 
-	w.WriteDeleteMark(context.Background(), "kb-1")
+	if err := f.log.WriteDeleteMark(context.Background(), "kb-1"); err != nil {
+		t.Fatal(err)
+	}
 	err := coord.Execute(context.Background(), "kb-1")
 	if err == nil {
 		t.Fatal("expected error after retries exhausted")
 	}
 
 	// RaftNode should have been told to mark the KB as delete-failed.
-	if len(rn.deleteFailed) != 1 || rn.deleteFailed[0] != "kb-1" {
-		t.Errorf("expected ProposeMarkKBDeleteFailed to be called, got %v", rn.deleteFailed)
+	if len(f.raft.deleteFailed) != 1 || f.raft.deleteFailed[0] != "kb-1" {
+		t.Errorf("expected ProposeMarkKBDeleteFailed to be called, got %v", f.raft.deleteFailed)
 	}
 }
 
@@ -613,50 +550,41 @@ func TestDeleteCoordinator_RetryExhaustedMarksFailed(t *testing.T) {
 // reporting a cursor, and a deleted knowledge base has no replicas reporting one, so
 // its records would never qualify.
 func TestDeleteCoordinator_ClearsTheDeletedKnowledgeBasesWAL(t *testing.T) {
+	f := newDeleteFixture()
 	ctx := context.Background()
-	w := wal.NewMockWAL()
 
 	// What an earlier CreateVersion left behind for this knowledge base: the replay
 	// input a lagging peer would still ask for.
-	if err := w.WriteBegin(ctx, "kb-1", 0, []types.DocChange{{Op: types.ChangeOpAdd, DocID: "doc-1", Content: "body"}}); err != nil {
+	if err := f.log.WriteBegin(ctx, "kb-1", 0, []types.DocChange{{Op: types.ChangeOpAdd, DocID: "doc-1", Content: "body"}}); err != nil {
 		t.Fatalf("WriteBegin: %v", err)
 	}
-	if err := w.WriteVersionID(ctx, "kb-1", 1); err != nil {
+	if err := f.log.WriteVersionID(ctx, "kb-1", 1); err != nil {
 		t.Fatalf("WriteVersionID: %v", err)
 	}
-	if err := w.WriteCommit(ctx, 1); err != nil {
+	if err := f.log.WriteCommit(ctx, 1); err != nil {
 		t.Fatalf("WriteCommit: %v", err)
 	}
-	if err := w.WriteCursor(ctx, "kb-1", 1); err != nil {
+	if err := f.log.WriteCursor(ctx, "kb-1", 1); err != nil {
 		t.Fatalf("WriteCursor: %v", err)
 	}
 
-	coord := NewDeleteCoordinatorImpl(DeleteCoordinatorConfig{
-		MaxRetries:          2,
-		RetryBaseIntervalMS: 10,
-		WAL:                 w,
-		RaftNode:            newDeleteTestRaftNode(),
-		IndexManager:        newDeleteTestIndexManager(),
-		DocStore:            newDeleteTestDocStore(),
-		ChunkStore:          newDeleteTestChunkStore(),
-		ChunkDocMapper:      newDeleteTestChunkDocMapper(),
-		VersionDocList:      newDeleteTestVersionDocList(),
-	})
+	coord := NewDeleteCoordinatorImpl(f.config())
+
 	if err := coord.Execute(ctx, "kb-1"); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
 
-	if deltas, err := w.ChangesInRange(ctx, "kb-1", 0, 100); err != nil {
+	if deltas, err := f.log.ChangesInRange(ctx, "kb-1", 0, 100); err != nil {
 		t.Fatalf("ChangesInRange: %v", err)
 	} else if len(deltas) != 0 {
 		t.Errorf("the deleted knowledge base's replay input survived: %v", deltas)
 	}
-	if cursors, err := w.RecoverCursors(ctx); err != nil {
+	if cursors, err := f.log.RecoverCursors(ctx); err != nil {
 		t.Fatalf("RecoverCursors: %v", err)
 	} else if _, ok := cursors["kb-1"]; ok {
 		t.Errorf("the deleted knowledge base's cursor survived: %v", cursors)
 	}
-	recs, err := w.Recover(ctx)
+	recs, err := f.log.Recover(ctx)
 	if err != nil {
 		t.Fatalf("Recover: %v", err)
 	}

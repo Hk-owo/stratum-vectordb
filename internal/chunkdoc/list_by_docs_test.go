@@ -17,9 +17,9 @@ func TestPebbleChunkDocMapper_ListChunkIDsByDocsAcrossDocuments(t *testing.T) {
 
 	t.Run("documents asked for out of order still get their own chunks", func(t *testing.T) {
 		m := newTestPebbleChunkDocMapper(t)
-		mustWritePebble(t, m, "kb1", "chunk-a", "doc-1")
-		mustWritePebble(t, m, "kb1", "chunk-b", "doc-2")
-		mustWritePebble(t, m, "kb1", "chunk-c", "doc-3")
+		mustWrite(t, m, "kb1", "chunk-a", "doc-1")
+		mustWrite(t, m, "kb1", "chunk-b", "doc-2")
+		mustWrite(t, m, "kb1", "chunk-c", "doc-3")
 
 		// Reverse order: every SeekGE jumps FORWARD past the previous documents'
 		// entries, and nothing from them may leak into the result.
@@ -32,9 +32,9 @@ func TestPebbleChunkDocMapper_ListChunkIDsByDocsAcrossDocuments(t *testing.T) {
 
 	t.Run("a chunk shared by several documents appears once", func(t *testing.T) {
 		m := newTestPebbleChunkDocMapper(t)
-		mustWritePebble(t, m, "kb1", "shared", "doc-1")
-		mustWritePebble(t, m, "kb1", "shared", "doc-2")
-		mustWritePebble(t, m, "kb1", "own", "doc-2")
+		mustWrite(t, m, "kb1", "shared", "doc-1")
+		mustWrite(t, m, "kb1", "shared", "doc-2")
+		mustWrite(t, m, "kb1", "own", "doc-2")
 
 		got, err := m.ListChunkIDsByDocs(ctx, "kb1", []string{"doc-1", "doc-2", "doc-1"})
 		if err != nil {
@@ -48,8 +48,8 @@ func TestPebbleChunkDocMapper_ListChunkIDsByDocsAcrossDocuments(t *testing.T) {
 		// The reverse index encodes each id with its length, so "doc-1" cannot
 		// match "doc-10" — and the hand-rolled HasPrefix bound in the new scan has
 		// to agree with that.
-		mustWritePebble(t, m, "kb1", "chunk-1", "doc-1")
-		mustWritePebble(t, m, "kb1", "chunk-10", "doc-10")
+		mustWrite(t, m, "kb1", "chunk-1", "doc-1")
+		mustWrite(t, m, "kb1", "chunk-10", "doc-10")
 
 		got, err := m.ListChunkIDsByDocs(ctx, "kb1", []string{"doc-1"})
 		if err != nil {
@@ -60,8 +60,8 @@ func TestPebbleChunkDocMapper_ListChunkIDsByDocsAcrossDocuments(t *testing.T) {
 
 	t.Run("another knowledge base's entries are never scanned", func(t *testing.T) {
 		m := newTestPebbleChunkDocMapper(t)
-		mustWritePebble(t, m, "kb1", "mine", "doc-1")
-		mustWritePebble(t, m, "kb2", "theirs", "doc-1")
+		mustWrite(t, m, "kb1", "mine", "doc-1")
+		mustWrite(t, m, "kb2", "theirs", "doc-1")
 
 		got, err := m.ListChunkIDsByDocs(ctx, "kb1", []string{"doc-1"})
 		if err != nil {
@@ -72,7 +72,7 @@ func TestPebbleChunkDocMapper_ListChunkIDsByDocsAcrossDocuments(t *testing.T) {
 
 	t.Run("no documents at all is an empty result, not an error", func(t *testing.T) {
 		m := newTestPebbleChunkDocMapper(t)
-		mustWritePebble(t, m, "kb1", "chunk-a", "doc-1")
+		mustWrite(t, m, "kb1", "chunk-a", "doc-1")
 
 		got, err := m.ListChunkIDsByDocs(ctx, "kb1", nil)
 		if err != nil {
@@ -85,7 +85,7 @@ func TestPebbleChunkDocMapper_ListChunkIDsByDocsAcrossDocuments(t *testing.T) {
 
 	t.Run("an empty document id does not sweep the knowledge base", func(t *testing.T) {
 		m := newTestPebbleChunkDocMapper(t)
-		mustWritePebble(t, m, "kb1", "chunk-a", "doc-1")
+		mustWrite(t, m, "kb1", "chunk-a", "doc-1")
 
 		// encodeReversePrefix("kb1", "") is a valid prefix (the length-encoded empty
 		// string), so this must return nothing rather than every entry.
@@ -154,7 +154,7 @@ func TestChunkDocBatchMapper_MapChunksByDocs(t *testing.T) {
 
 	t.Run("PebbleChunkDocMapper", func(t *testing.T) {
 		m := newTestPebbleChunkDocMapper(t)
-		run(t, func(kbID, chunkID, docID string) { mustWritePebble(t, m, kbID, chunkID, docID) }, m)
+		run(t, func(kbID, chunkID, docID string) { mustWrite(t, m, kbID, chunkID, docID) }, m)
 	})
 
 	t.Run("MockChunkDocMapper", func(t *testing.T) {

@@ -7,9 +7,8 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
-	"stratum/internal/bloom"
 	"stratum/internal/types"
-	"stratum/internal/wal"
+	"stratum/testutil"
 )
 
 // TestWriteCoordinator_ExecuteReportsStageTimings pins stage 3's line — the half
@@ -35,11 +34,7 @@ func TestWriteCoordinator_ExecuteReportsStageTimings(t *testing.T) {
 		t.Fatalf("Execute: %v", err)
 	}
 
-	entry, ok := executeTimingsEntry(logs, "coordinator: write execute timings")
-	if !ok {
-		t.Fatalf("no execute-timings line was emitted; got %v", executeLogMessages(logs))
-	}
-	fields := entry.ContextMap()
+	fields := testutil.LogFields(t, logs, "coordinator: write execute timings")
 	if got := fields["kb_id"]; got != "kb-1" {
 		t.Errorf("kb_id = %v, want kb-1", got)
 	}
@@ -89,11 +84,7 @@ func TestWriteCoordinator_ExecuteReportsDispatchHandoff(t *testing.T) {
 	}
 	coord.dispatchWG.Wait()
 
-	entry, ok := executeTimingsEntry(logs, "coordinator: write execute timings")
-	if !ok {
-		t.Fatalf("no execute-timings line was emitted; got %v", executeLogMessages(logs))
-	}
-	fields := entry.ContextMap()
+	fields := testutil.LogFields(t, logs, "coordinator: write execute timings")
 	if got := fields["dispatched"]; got != true {
 		t.Errorf("dispatched = %v, want true", got)
 	}
@@ -112,43 +103,8 @@ func TestWriteCoordinator_ExecuteReportsDispatchHandoff(t *testing.T) {
 // in this package use, with a logger attached and an optional dispatcher.
 func newTimedWriteCoordinator(t *testing.T, logger *zap.Logger, dispatch func(context.Context, string, int64, int64, []types.DocChange) error) *WriteCoordinatorImpl {
 	t.Helper()
-	rn := newTestRaftNode()
-	rn.ProposeCreateKB(context.Background(), types.KnowledgeBaseMeta{
-		KBID: "kb-1", Name: "test",
-		ChunkWindowSize: 100, ChunkOverlapSize: 20,
-		EmbedConfig: types.EmbedConfig{ServiceAddr: "emb:8080", ModelID: "m1"},
-	})
-	return NewWriteCoordinatorImpl(WriteCoordinatorConfig{
-		MaxRetries:          2,
-		RetryBaseIntervalMS: 10,
-		WAL:                 wal.NewMockWAL(),
-		RaftNode:            rn,
-		Splitter:            &mockSplitter{windowSize: 100, overlapSize: 20},
-		EmbedClient:         &testEmbedClient{},
-		ChunkBloom:          bloom.NewMockBloomFilter(),
-		ChunkStore:          newTestChunkStore(),
-		ChunkDocMapper:      newTestChunkDocMapper(),
-		DocStore:            newTestDocStore(),
-		VersionDocList:      newTestVersionDocList(),
-		IndexManager:        newTestIndexManager(),
-		Dispatch:            dispatch,
-		Logger:              logger,
-	})
-}
-
-func executeTimingsEntry(logs *observer.ObservedLogs, message string) (observer.LoggedEntry, bool) {
-	for _, entry := range logs.All() {
-		if entry.Message == message {
-			return entry, true
-		}
-	}
-	return observer.LoggedEntry{}, false
-}
-
-func executeLogMessages(logs *observer.ObservedLogs) []string {
-	var out []string
-	for _, entry := range logs.All() {
-		out = append(out, entry.Message)
-	}
-	return out
+	return configuredWriteFixture(t, func(cfg *WriteCoordinatorConfig) {
+		cfg.Logger = logger
+		cfg.Dispatch = dispatch
+	}).WriteCoordinatorImpl
 }

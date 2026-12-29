@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"stratum/testutil"
 )
 
 // stubConfirmRecorder records one attempt per peer and can be told how to behave:
@@ -84,14 +86,9 @@ func shrinkConfirmTimings(t *testing.T, attempt, backoff time.Duration) {
 // awaitCondition polls until cond holds or the deadline passes.
 func awaitCondition(t *testing.T, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
+	if !testutil.Eventually(5*time.Second, cond) {
+		t.Fatal("condition never became true")
 	}
-	t.Fatal("condition never became true")
 }
 
 // A confirmation that does not land is retried, a bounded number of times. Before

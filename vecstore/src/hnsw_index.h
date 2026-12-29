@@ -72,7 +72,7 @@ enum class LifecycleState {
 //   - COSINE / INNER_PRODUCT: score is the raw (post-normalization, for
 //     COSINE) inner product.
 //   - EUCLIDEAN: Faiss returns squared L2 distance (lower = more similar);
-//     this class negates it so the same "higher = more similar"
+//     this class returns the negative square root so the same "higher = more similar"
 //     convention holds across all three metrics.
 class HNSWVectorIndex : public VectorIndex {
  public:
@@ -99,8 +99,10 @@ class HNSWVectorIndex : public VectorIndex {
       ChunkStorage* storage, const std::string& kb_id, const std::vector<float>& vector, int top_k,
       int candidate_n, const CancelCheck& cancelled = {}) override;
   absl::Status Save(const std::string& path) override;
-  absl::Status Load(const std::string& path) override;
-  absl::Status LoadForAppend(const std::string& path) override;
+  absl::Status Load(const std::string& path,
+                    std::optional<MetricType> expected = std::nullopt) override;
+  absl::Status LoadForAppend(const std::string& path,
+                             std::optional<MetricType> expected = std::nullopt) override;
   absl::Status Reset() override;
 
   // EstimatedMemoryBytes reports the index's in-memory footprint estimate
@@ -161,12 +163,16 @@ class HNSWVectorIndex : public VectorIndex {
  private:
   // Lock-free implementations. Callers must already hold state_mu_
   // (exclusive for *Locked; shared for SearchTopN / ExactScore).
-  absl::Status ResetLocked();
+  void ResetLocked();
+  absl::Status TrainIVF(int hint = 0);
+  absl::Status TrainIVFLocked(int hint);
+  std::vector<float> pending_;
   absl::Status AddChunksLocked(const std::vector<ChunkVector>& chunks);
   // LoadLocked is the shared body of Load and LoadForAppend, leaving the
   // index in final_state (READY / BUILDING). op names the caller for error
   // messages.
-  absl::Status LoadLocked(const std::string& path, const char* op, LifecycleState final_state);
+  absl::Status LoadLocked(const std::string& path, const char* op, LifecycleState final_state,
+                          std::optional<MetricType> expected);
 
   // ResetChunkIDTable / SetChunkIDTable are the only writers of
   // chunk_id_table_ (besides AddChunksLocked's append). build_known_set is
@@ -224,7 +230,7 @@ class HNSWVectorIndex : public VectorIndex {
   // 刻意不把"未知"折算成当期 ntotal：那等于宣告"刚训过"，会让机制就此失效。
   int64_t trained_ntotal_ = 0;
   int64_t appends_since_train_ = 0;
-  // baseline_pending_ 表示"本对象刚新建了索引 ⇒ 码本就是此刻训出来的"，
+  // baseline_pending_ 仅在新建索引且没有显式训练批次时保留，
   // Save 时据此把基线写成 (index_->ntotal, 0)。
   bool baseline_pending_ = false;
   // loaded_for_append_ 表示当前内容来自 LoadForAppend。Save 时它意味着

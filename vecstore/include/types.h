@@ -101,6 +101,10 @@ struct QuantizerConfig {
   QuantizerType type = QuantizerType::kOff;
   int pq_m = 96;     // PQ sub-vectors; must divide the vector dimension
   int pq_nbits = 8;  // PQ bits per sub-quantizer
+  bool ivf_hnsw = false;
+  int64_t expected_total = 0;
+  int nlist = 0;
+  int nprobe = 0;
 };
 
 }  // namespace vecstore

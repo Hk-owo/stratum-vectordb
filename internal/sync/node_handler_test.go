@@ -2,7 +2,6 @@ package sync
 
 import (
 	"context"
-	"net"
 	"testing"
 	"time"
 
@@ -10,6 +9,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	pb "stratum/api/proto/stratum"
+	"stratum/testutil"
 )
 
 // stubCursor is a LocalVersionReporter with a fixed answer.
@@ -84,7 +84,7 @@ func TestNodeHandler_ServesEveryDirection(t *testing.T) {
 	defer cancel()
 
 	// Exporter side: real stores + fake vecstore with one version's records.
-	leader, _, _ := startLeaderServer(t, newFakeVecstore())
+	leader := newLeaderFixture(t)
 	kbID, versionID := "kb-node", int64(2)
 	if err := leader.docStore.Write(ctx, kbID, "doc-1", versionID, []byte("content")); err != nil {
 		t.Fatal(err)
@@ -98,16 +98,9 @@ func TestNodeHandler_ServesEveryDirection(t *testing.T) {
 	cursor := stubCursor{version: versionID}
 	node := NewNodeHandler(leader.handler, NewPushHandler(follower, 9, WithLocalVersion(cursor)))
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	srv := grpc.NewServer()
-	pb.RegisterDataSyncServiceServer(srv, node)
-	go srv.Serve(lis)
-	t.Cleanup(srv.Stop)
+	addr := testutil.ServeDataSync(t, node)
 
-	conn, err := grpc.DialContext(ctx, lis.Addr().String(),
+	conn, err := grpc.DialContext(ctx, addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithBlock(),
 	)

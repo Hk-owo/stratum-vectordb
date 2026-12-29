@@ -4,6 +4,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"fmt"
 	"os"
 	"os/exec"
@@ -49,16 +50,18 @@ type managedProc struct {
 
 // Supervisor starts/stops the local managed services.
 type Supervisor struct {
-	mu    sync.Mutex
-	cfg   *OpsConfig
-	procs map[ServiceID]*managedProc
+	mu          sync.Mutex
+	cfg         *OpsConfig
+	procs       map[ServiceID]*managedProc
+	removeToken string
 }
 
 // NewSupervisor builds a Supervisor bound to a console config.
 func NewSupervisor(cfg *OpsConfig) *Supervisor {
 	return &Supervisor{
-		cfg:   cfg,
-		procs: make(map[ServiceID]*managedProc),
+		removeToken: rand.Text(),
+		cfg:         cfg,
+		procs:       make(map[ServiceID]*managedProc),
 	}
 }
 
@@ -86,6 +89,9 @@ func (s *Supervisor) Start(svc ServiceID) error {
 	}
 	if err := os.MkdirAll(s.cfg.LogDir, 0o755); err != nil {
 		return err
+	}
+	if svc == ServiceStratum || svc == ServiceVecstore {
+		cmd.Env = append(os.Environ(), "STRATUM_VECSTORE_REMOVE_TOKEN="+s.removeToken)
 	}
 	logPath := filepath.Join(s.cfg.LogDir, string(svc)+".log")
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)

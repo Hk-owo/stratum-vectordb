@@ -203,7 +203,10 @@ type appConfig struct {
 	// built in the graph-free form (index_manager.cold_threshold_ms, §8.6a);
 	// <= 0 disables the policy. There is no sweep interval — the shape is decided
 	// inside a build (coldShapeFor) and re-checked on the read path.
-	IndexColdThreshold time.Duration
+	IndexColdThreshold  time.Duration
+	IVFThresholdChunks  int
+	FlatThresholdChunks int
+	IVFLists, IVFProbes int32
 
 	// IndexBuildAbandonTimeout is how long a half-built index artifact may sit
 	// on disk before the sweeper reclaims it
@@ -640,11 +643,15 @@ type fileConfig struct {
 		StandbyRecoveryGCGraceMS int    `yaml:"standby_recovery_gc_grace_ms"`
 		// CandidateN is the coarse-pass budget for quantized search (§2.2).
 		// 0 leaves it to the vector store's own clamp(top_k × 8, 16, 4096).
-		CandidateN          int `yaml:"candidate_n"`
-		LoadWaitTimeoutMS   int `yaml:"load_wait_timeout_ms"`
-		CallbackMaxRetries  int `yaml:"callback_max_retries"`
-		CallbackRetryBaseMS int `yaml:"callback_retry_base_interval_ms"`
-		ColdThresholdMS     int `yaml:"cold_threshold_ms"`
+		CandidateN          int   `yaml:"candidate_n"`
+		LoadWaitTimeoutMS   int   `yaml:"load_wait_timeout_ms"`
+		CallbackMaxRetries  int   `yaml:"callback_max_retries"`
+		CallbackRetryBaseMS int   `yaml:"callback_retry_base_interval_ms"`
+		IVFThresholdChunks  *int  `yaml:"ivf_threshold_chunks"`
+		FlatThresholdChunks *int  `yaml:"flat_threshold_chunks"`
+		IVFLists            int32 `yaml:"ivf_nlist"`
+		IVFProbes           int32 `yaml:"ivf_nprobe"`
+		ColdThresholdMS     int   `yaml:"cold_threshold_ms"`
 		// RetentionProtectWindowMS shields recently-queried versions from the
 		// disk retention policy. 0 takes the default (24h), negative disables.
 		RetentionProtectWindowMS int `yaml:"retention_protect_window_ms"`
@@ -967,6 +974,14 @@ func loadConfig(path string) (appConfig, error) {
 	if fc.IndexManager.CallbackRetryBaseMS != 0 {
 		cfg.IndexCallbackRetryBaseMS = fc.IndexManager.CallbackRetryBaseMS
 	}
+	if v := fc.IndexManager.IVFThresholdChunks; v != nil {
+		cfg.IVFThresholdChunks = *v
+	}
+	if v := fc.IndexManager.FlatThresholdChunks; v != nil {
+		cfg.FlatThresholdChunks = *v
+	}
+	cfg.IVFLists = fc.IndexManager.IVFLists
+	cfg.IVFProbes = fc.IndexManager.IVFProbes
 	if fc.IndexManager.ColdThresholdMS != 0 {
 		cfg.IndexColdThreshold = time.Duration(fc.IndexManager.ColdThresholdMS) * time.Millisecond
 	}
@@ -1207,11 +1222,12 @@ func defaultConfig() appConfig {
 		IndexRetentionCount:    0,
 		IndexMemoryThresholdMB: 0,
 
-		// §8.6a cold-version policy: off by default, so an unconfigured node
-		// builds a full HNSW graph for every version. Enable with
+		// Cold demotion is independent of AUTO size selection. Enable with
 		// index_manager.cold_threshold_ms. There is no sweep interval to set —
 		// the shape is decided inside a build, not by a background evaluator.
-		IndexColdThreshold: 0,
+		IndexColdThreshold:  0,
+		IVFThresholdChunks:  200000,
+		FlatThresholdChunks: 1024,
 
 		// §8.6(c) pure-append reuse: 0 means the IndexManager's own default
 		// ratio (20% dead vectors). Set append_max_dead_ratio to 1.0 to never

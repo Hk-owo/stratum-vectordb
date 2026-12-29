@@ -5,6 +5,13 @@
 // See docs/参考/历史/Stratum_接口设计v9.md "数据类型定义" for the authoritative definitions.
 package types
 
+import "strings"
+
+// CanonicalSimilarity accepts the enum names persisted by older control nodes.
+func CanonicalSimilarity(s string) string {
+	return strings.TrimPrefix(s, "SIMILARITY_")
+}
+
 // IndexStatus represents the build status of a version's vector index.
 type IndexStatus int
 
@@ -313,7 +320,7 @@ type KnowledgeBaseMeta struct {
 	ChunkMinSize int    // cdc mode: minimum chunk size, in bytes.
 	ChunkMaxSize int    // cdc mode: maximum chunk size, in bytes.
 	ChunkAvgBits int    // cdc mode: target average size, 2^ChunkAvgBits bytes.
-	IndexType    string // HNSW / IVF / FLAT; immutable after creation.
+	IndexType    string // AUTO / HNSW / IVF / FLAT; immutable after creation.
 	// Only HNSW has a real implementation today.
 	Similarity string // COSINE / EUCLIDEAN / INNER_PRODUCT; immutable after
 	// creation; defaults to COSINE.

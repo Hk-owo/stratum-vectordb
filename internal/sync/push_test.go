@@ -3,8 +3,6 @@ package sync
 import (
 	"context"
 	"fmt"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zaptest/observer"
 	"net"
 	"strconv"
 	"strings"
@@ -12,13 +10,12 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/grpc"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	pb "stratum/api/proto/stratum"
-	"stratum/internal/chunkdoc"
 	"stratum/internal/chunkstore"
-	"stratum/internal/docstore"
-	"stratum/internal/versiondoc"
+	"stratum/testutil"
 )
 
 // startPushServer hosts a PushHandler over real Pebble stores, returning the
@@ -26,37 +23,12 @@ import (
 // listener address.
 func startPushServer(t *testing.T, nodeID int64, opts ...PushHandlerOption) (*Follower, *recordingTrigger, string) {
 	t.Helper()
-	ds, err := docstore.NewPebbleDocStore(t.TempDir())
-	if err != nil {
-		t.Fatalf("docstore: %v", err)
-	}
-	cdm, err := chunkdoc.NewPebbleChunkDocMapper(t.TempDir())
-	if err != nil {
-		t.Fatalf("chunkdoc: %v", err)
-	}
-	vd, err := versiondoc.NewPebbleVersionDocList(t.TempDir())
-	if err != nil {
-		t.Fatalf("versiondoc: %v", err)
-	}
-	t.Cleanup(func() {
-		ds.Close()
-		cdm.Close()
-		vd.Close()
-	})
+	ds, cdm, vd := newSyncStores(t)
 
 	trigger := &recordingTrigger{}
 	follower := NewFollower(ds, cdm, vd, chunkstore.NewMockChunkStore(), trigger)
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	srv := grpc.NewServer()
-	pb.RegisterDataSyncServiceServer(srv, NewPushHandler(follower, nodeID, opts...))
-	go srv.Serve(lis)
-	t.Cleanup(srv.Stop)
-
-	return follower, trigger, lis.Addr().String()
+	return follower, trigger, testutil.ServeDataSync(t, NewPushHandler(follower, nodeID, opts...))
 }
 
 // TestPusher_PushVersion_EndToEnd is the module-interaction test for the push
@@ -68,7 +40,7 @@ func TestPusher_PushVersion_EndToEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	leader, _, _ := startLeaderServer(t, newFakeVecstore())
+	leader := newLeaderFixture(t)
 	kbID, versionID := "kb-push", int64(9)
 	if err := leader.docStore.Write(ctx, kbID, "doc-1", versionID, []byte("pushed content")); err != nil {
 		t.Fatal(err)
@@ -122,7 +94,7 @@ func TestPusher_PushVersion_IdempotentOnRetry(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	leader, _, _ := startLeaderServer(t, newFakeVecstore())
+	leader := newLeaderFixture(t)
 	kbID, versionID := "kb-push", int64(3)
 	if err := leader.docStore.Write(ctx, kbID, "doc-1", versionID, []byte("once")); err != nil {
 		t.Fatal(err)
@@ -150,7 +122,7 @@ func TestPusher_PushVersion_UnreachableTargetFails(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	leader, _, _ := startLeaderServer(t, newFakeVecstore())
+	leader := newLeaderFixture(t)
 	pusher := NewPusher(PusherConfig{Exporter: leader.handler, NodeID: 1})
 
 	// Reserve a port and close it again so nothing is listening.
@@ -197,7 +169,7 @@ func TestPusher_PushVersion_AdvancesTheCursor(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	leader, _, _ := startLeaderServer(t, newFakeVecstore())
+	leader := newLeaderFixture(t)
 	kbID, versionID := "kb-cursor", int64(5)
 	if err := leader.docStore.Write(ctx, kbID, "doc-1", versionID, []byte("content")); err != nil {
 		t.Fatal(err)
@@ -226,7 +198,7 @@ func TestFollower_PullVersion_AdvancesTheCursor(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	leader, _, leaderAddr := startLeaderServer(t, newFakeVecstore())
+	leader, leaderAddr := startLeaderServer(t, newFakeVecstore())
 	kbID, versionID := "kb-pull-cursor", int64(6)
 	if err := leader.docStore.Write(ctx, kbID, "doc-1", versionID, []byte("pulled content")); err != nil {
 		t.Fatal(err)
@@ -236,23 +208,7 @@ func TestFollower_PullVersion_AdvancesTheCursor(t *testing.T) {
 	}
 
 	adv := &recordingAdvancer{}
-	ds, err := docstore.NewPebbleDocStore(t.TempDir())
-	if err != nil {
-		t.Fatalf("docstore: %v", err)
-	}
-	cdm, err := chunkdoc.NewPebbleChunkDocMapper(t.TempDir())
-	if err != nil {
-		t.Fatalf("chunkdoc: %v", err)
-	}
-	vd, err := versiondoc.NewPebbleVersionDocList(t.TempDir())
-	if err != nil {
-		t.Fatalf("versiondoc: %v", err)
-	}
-	t.Cleanup(func() {
-		ds.Close()
-		cdm.Close()
-		vd.Close()
-	})
+	ds, cdm, vd := newSyncStores(t)
 	follower := NewFollower(ds, cdm, vd, chunkstore.NewMockChunkStore(), &recordingTrigger{},
 		WithFollowerLocalVersionAdvancer(adv),
 	)

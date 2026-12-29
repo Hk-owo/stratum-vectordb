@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"stratum/internal/fsutil"
 	"stratum/internal/types"
@@ -44,6 +45,25 @@ func verifyIndexSidecarChecksum(indexData, sidecarData []byte) error {
 	}
 	return nil
 }
+
+// All publishers and readers share the same zero-value, cancellable mutex.
+type installShard struct {
+	once sync.Once
+	held chan struct{}
+}
+
+func (s *installShard) lock(ctx context.Context) error {
+	s.once.Do(func() { s.held = make(chan struct{}, 1) })
+	select {
+	case s.held <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *installShard) Lock()   { _ = s.lock(context.Background()) }
+func (s *installShard) Unlock() { <-s.held }
 
 // installShardCount is the size of the install-lock table (see
 // IndexManagerImpl.installShards). Fixed, so nothing ever has to be reclaimed:
@@ -91,6 +111,17 @@ func (im *IndexManagerImpl) InstallIndex(ctx context.Context, kbID string, versi
 	}
 	defer release()
 	ctx = guarded
+	// Resolve the immutable policy before taking the install lock. On storage
+	// nodes the metadata lookup can involve a control-plane RPC.
+	if im.kbMetaGetter != nil {
+		ok, err := im.matchesSnapshotMetric(ctx, kbID, bytes.NewReader(sidecarData))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("index: InstallIndex: snapshot metric mismatch for %s/%d", kbID, versionID)
+		}
+	}
 
 	shard := &im.installShards[installShardOf(indexKey{kbID, versionID})]
 	shard.Lock()

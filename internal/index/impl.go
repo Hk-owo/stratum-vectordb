@@ -19,6 +19,9 @@ import (
 // IndexManagerConfig holds the configuration knobs for IndexManagerImpl,
 // corresponding directly to the index_manager section of the node config.
 type IndexManagerConfig struct {
+	IVFThresholdChunks  int
+	FlatThresholdChunks int
+	IVFLists, IVFProbes int32
 	// LRUCapacity is the maximum number of indexes to keep in memory.
 	LRUCapacity int
 
@@ -396,7 +399,7 @@ type IndexManagerImpl struct {
 	// installShards serialise InstallIndex per version (see install.go). They
 	// exist because one version can be shipped more than once, and two installs
 	// interleaving their renames leaves an index file beside the wrong sidecar.
-	installShards [installShardCount]sync.Mutex
+	installShards [installShardCount]installShard
 
 	// readInflight merges concurrent ReadIndexFiles calls for the SAME version:
 	// the first caller reads the pair off disk, the rest wait for it and share
@@ -534,6 +537,7 @@ type IndexManagerImpl struct {
 }
 
 type loadedIndex struct {
+	fixedShape bool
 	refCount   int
 	lastAccess time.Time
 }

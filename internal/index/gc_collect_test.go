@@ -121,7 +121,7 @@ func TestCollectGraphFree_RefusesAVersionOfUnknownShape(t *testing.T) {
 		IndexDataDir:    t.TempDir(),
 	})
 
-	err := im.collectGraphFree(context.Background(), "kb-1", 7, []string{gcChunkID(1)})
+	err := im.collectRemovable(context.Background(), "kb-1", 7, []string{gcChunkID(1)})
 	if err == nil {
 		t.Fatal("a version of unknown shape must not be reopened")
 	}
@@ -145,7 +145,7 @@ func TestCollectGraphFree_ReportsAMissingVecstoreClient(t *testing.T) {
 	im.builtGraphFree[indexKey{"kb-1", 7}] = true
 	im.mu.Unlock()
 
-	err := im.collectGraphFree(context.Background(), "kb-1", 7, []string{gcChunkID(1)})
+	err := im.collectRemovable(context.Background(), "kb-1", 7, []string{gcChunkID(1)})
 	if err == nil {
 		t.Fatal("collecting without a vecstore client must fail")
 	}

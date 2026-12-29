@@ -8,10 +8,12 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+
 	serrors "stratum/internal/errors"
 	"stratum/internal/storage"
 	"stratum/internal/types"
 	"stratum/internal/wal"
+	"stratum/testutil"
 )
 
 func migrationNode(t *testing.T) (*MockRaftNode, storage.MigrationRequest) {
@@ -195,7 +197,7 @@ func TestMigrationPreparationSurvivesCompactionAndProcessRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(r.Stop)
-		if !waitForCond(t, 2*time.Second, r.IsLeader) {
+		if !testutil.Eventually(2*time.Second, r.IsLeader) {
 			t.Fatal("no leader")
 		}
 		return r
@@ -219,7 +221,7 @@ func TestMigrationPreparationSurvivesCompactionAndProcessRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !waitForCond(t, 5*time.Second, func() bool {
+	if !testutil.Eventually(5*time.Second, func() bool {
 		data, _, err := r.persister.LoadSnapshot()
 		if err != nil || len(data) == 0 {
 			return false

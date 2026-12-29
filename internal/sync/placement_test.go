@@ -34,7 +34,7 @@ func TestPlacementFiveNodeOverlappingReceivers(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	source, _, _ := startLeaderServer(t, newFakeVecstore())
+	source := newLeaderFixture(t)
 	pusher := NewPusher(PusherConfig{Exporter: source.handler, NodeID: 2})
 	for _, kb := range []string{"A", "B"} {
 		if err := source.docStore.Write(ctx, kb, "doc", 1, []byte(kb)); err != nil {
@@ -153,7 +153,7 @@ func TestPlacementRevisionRefreshesTailsWithoutChainChange(t *testing.T) {
 
 func TestPlacementPushKeepsTargetVersionForInheritedMVCCDocuments(t *testing.T) {
 	ctx := context.Background()
-	source, _, _ := startLeaderServer(t, newFakeVecstore())
+	source := newLeaderFixture(t)
 	if err := source.docStore.Write(ctx, "kb", "old", 1, []byte("inherited")); err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +177,7 @@ func TestPlacementPushKeepsTargetVersionForInheritedMVCCDocuments(t *testing.T) 
 }
 
 func TestPlacementEmptyPushStillCarriesTargetIdentity(t *testing.T) {
-	source, _, _ := startLeaderServer(t, newFakeVecstore())
+	source := newLeaderFixture(t)
 	_, _, addr := startPushServer(t, 2)
 	ack, err := NewPusher(PusherConfig{Exporter: source.handler, NodeID: 1}).PushVersion(context.Background(), addr, "empty", 7)
 	if err != nil || ack.GetKnowledgeBaseId() != "empty" || ack.GetVersionId() != 7 {
@@ -190,7 +190,7 @@ type failReceiptFlush struct{ chunkstore.ChunkStore }
 func (failReceiptFlush) FlushWAL(context.Context) error { return errors.New("fsync failed") }
 
 func TestPlacementPushDoesNotAcknowledgeFailedDurabilityBarrier(t *testing.T) {
-	source, _, _ := startLeaderServer(t, newFakeVecstore())
+	source := newLeaderFixture(t)
 	f, _, addr := startPushServer(t, 2)
 	f.chunkStore = failReceiptFlush{f.chunkStore}
 	if _, err := NewPusher(PusherConfig{Exporter: source.handler, NodeID: 1}).PushVersion(context.Background(), addr, "empty", 7); err == nil {

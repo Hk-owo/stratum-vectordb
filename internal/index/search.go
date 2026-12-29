@@ -5,10 +5,12 @@ package index
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"os"
 	vecstorepb "stratum/api/proto/vecstore"
 	stratumerrors "stratum/internal/errors"
 	"stratum/internal/types"
@@ -86,7 +88,7 @@ func (im *IndexManagerImpl) Search(ctx context.Context, kbID string, versionID i
 	// stamps "now", and the question is how long it had been since the PREVIOUS
 	// query. With the stamp already written every version would look hot and the
 	// reheat would fire on every query.
-	if im.needsReshape(kbID, versionID) {
+	if im.needsReshape(kbID, versionID) && im.canReshape(ctx, indexKey{kbID, versionID}) {
 		im.loggerOrNop().Info("index: version's shape no longer matches its traffic; rebuilding (§8.6a)",
 			zap.String("kb_id", kbID), zap.Int64("version_id", versionID))
 		if err := im.TriggerBuild(ctx, kbID, versionID); err != nil {
@@ -381,7 +383,37 @@ func (im *IndexManagerImpl) IndexExists(ctx context.Context, kbID string, versio
 	if err != nil {
 		return false, fmt.Errorf("index: ExistsIndex RPC: %w", err)
 	}
-	return resp.GetExists(), nil
+	if !resp.GetExists() {
+		return false, nil
+	}
+	err = im.withInstallShardContext(ctx, kbID, versionID, func() error {
+		return checkSnapshotCRC(ctx, im.indexPath(kbID, versionID))
+	})
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if os.IsNotExist(err) || errors.Is(err, errCorruptSnapshot) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if im.kbMetaGetter == nil {
+		return true, nil
+	}
+	f, err := os.Open(im.sidecarPath(kbID, versionID))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+	matches, err := im.matchesSnapshotMetric(ctx, kbID, f)
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	return matches, err
 }
 
 // Resident implements IndexManager: loaded, or a build/load in flight.

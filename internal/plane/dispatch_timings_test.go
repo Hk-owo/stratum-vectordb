@@ -7,6 +7,8 @@ import (
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
+
+	"stratum/testutil"
 )
 
 // TestCoordinatorDispatcher_ReportsStageTimings pins stage 4's line: resolving
@@ -29,7 +31,7 @@ func TestCoordinatorDispatcher_ReportsStageTimings(t *testing.T) {
 	// recorded and the next candidate still gets its turn.
 	refusingAddr := "127.0.0.1:1"
 	accepting := &fakeDataSyncServer{}
-	acceptingAddr := startFakeDataSyncServer(t, accepting)
+	acceptingAddr := testutil.ServeDataSync(t, accepting)
 
 	core, logs := observer.New(zap.DebugLevel)
 	d := NewCoordinatorDispatcher(CoordinatorDispatcherConfig{
@@ -45,11 +47,7 @@ func TestCoordinatorDispatcher_ReportsStageTimings(t *testing.T) {
 		t.Fatalf("Dispatch: %v", err)
 	}
 
-	entry, ok := dispatchTimingsEntry(logs, "plane: dispatch timings")
-	if !ok {
-		t.Fatalf("no dispatch-timings line was emitted; got %v", dispatchLogMessages(logs))
-	}
-	fields := entry.ContextMap()
+	fields := testutil.LogFields(t, logs, "plane: dispatch timings")
 	if got := fields["kb_id"]; got != "kb-1" {
 		t.Errorf("kb_id = %v, want kb-1", got)
 	}
@@ -90,21 +88,4 @@ func TestCoordinatorDispatcher_ReportsStageTimings(t *testing.T) {
 	if budget, ok := fields["budget_ms"].(int64); !ok || budget <= 0 {
 		t.Errorf("budget_ms = %v, want the per-candidate budget that was in force", fields["budget_ms"])
 	}
-}
-
-func dispatchTimingsEntry(logs *observer.ObservedLogs, message string) (observer.LoggedEntry, bool) {
-	for _, entry := range logs.All() {
-		if entry.Message == message {
-			return entry, true
-		}
-	}
-	return observer.LoggedEntry{}, false
-}
-
-func dispatchLogMessages(logs *observer.ObservedLogs) []string {
-	var out []string
-	for _, entry := range logs.All() {
-		out = append(out, entry.Message)
-	}
-	return out
 }

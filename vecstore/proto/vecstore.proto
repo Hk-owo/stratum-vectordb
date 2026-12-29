@@ -57,9 +57,8 @@ service VectorIndexService {
   // instead of trusting that a build-completion callback was delivered.
   rpc ExistsIndex(ExistsIndexRequest) returns (ExistsIndexResponse);
   // RemoveChunks drops the named chunks' vectors from the index and compacts
-  // the storage. Only graph-free shapes can do this: faiss compacts
-  // IndexFlatCodes (the *_FLAT family) but cannot repair an HNSW graph, so a
-  // graphed index answers FAILED_PRECONDITION. The index must still be open —
+  // the storage. Flat and IVF-HNSW can remove vectors in place. Plain
+  // HNSW answers FAILED_PRECONDITION. The index must still be open —
   // Save seals a build (BUILDING -> READY), so a sealed index has to be
   // reopened with LoadForAppend before it can be modified. Used by §8.6(c)'s
   // deletion path to drop the vectors a version no longer needs, instead of
@@ -152,6 +151,10 @@ message BuildIndexRequest {
   QuantizerTypeProto quantizer = 5;  // default QUANTIZER_OFF
   int32 pq_m = 6;                    // PQ sub-vectors; must divide dim; PQ only
   int32 pq_nbits = 7;                // PQ bits per sub-quantizer; 0 = default 8
+  bool ivf_hnsw = 8;
+  int64 expected_total = 9; // unique vectors, hint only
+  int32 nlist = 10; // zero selects auto
+  int32 nprobe = 11;
 }
 message BuildIndexResponse {
   // Estimated in-memory footprint of the (kb_id, version_id) index after
@@ -190,16 +193,28 @@ message SearchResultProto {
 message SearchIndexResponse { repeated SearchResultProto results = 1; }
 
 message SaveIndexRequest { string kb_id = 1; int64 version_id = 2; string path = 3; }
-message SaveIndexResponse {}
+message SaveIndexResponse { int64 mem_bytes = 1; }
 
-message LoadIndexRequest { string kb_id = 1; int64 version_id = 2; string path = 3; }
+message LoadIndexRequest {
+  string kb_id = 1;
+  int64 version_id = 2;
+  string path = 3;
+  // Reject snapshots built with a different metric before publishing them.
+  optional MetricTypeProto expected_metric = 4;
+}
 message LoadIndexResponse {
   int64 mem_bytes = 1;
 }
 
 // LoadIndexForAppendRequest names the base artifact to continue building
 // from. See VectorIndexService.LoadForAppend.
-message LoadIndexForAppendRequest { string kb_id = 1; int64 version_id = 2; string path = 3; }
+message LoadIndexForAppendRequest {
+  string kb_id = 1;
+  int64 version_id = 2;
+  string path = 3;
+  // Reject snapshots built with a different metric before publishing them.
+  optional MetricTypeProto expected_metric = 4;
+}
 message LoadIndexForAppendResponse {
   // base_ntotal is how many vectors the base artifact held, i.e. the number of
   // chunk vectors now resident before any delta is appended. The Go

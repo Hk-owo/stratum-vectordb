@@ -107,9 +107,6 @@ func stressCollectTimeout() time.Duration {
 // reuseWait is how long the collection case waits for §8.6(c)'s "built by
 // appending" line to show up on SOME replicas, after the version is READY.
 // Override with STRATUM_STRESS_REUSE_WAIT.
-//
-// It has to be minutes, not a single read: see awaitVersionBuildLog for why the
-// reuse of a distributed parent can land that late.
 func reuseWait() time.Duration {
 	if v := os.Getenv("STRATUM_STRESS_REUSE_WAIT"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
@@ -309,19 +306,20 @@ func genUniqueDocs(n, targetRunes int) []docUnit {
 	return docs
 }
 
-// versionIndexBytes sums the on-disk size of ONE version's artifact across the
-// storage group: the .index payload plus the .index.ids sidecar beside it.
-//
-// Deliberately not indexBytes, which du's the WHOLE index directory — every past
-// run of every case has written into it, so its movement says nothing about this
-// version's artifact. Measured: a collection that had just dropped most of a
-// version's vectors still showed the directory GROWING 33 MB from unrelated
-// builds, and the case failed on an assertion about the artifact (its own
-// message guessed the cause: "the bytes measured are not the artifact's"). The
-// artifact is what §8.6(d) reclaims, so that is what to measure.
+// Measure only this version's artifact and its ID sidecar. Replica counts can
+// change between samples, so GC must compare the same node across versions.
 func versionIndexBytes(t *testing.T, kbID string, versionID int64) int64 {
 	t.Helper()
 	var total int64
+	for _, n := range artifactBytesByNode(t, kbID, versionID) {
+		total += n
+	}
+	return total
+}
+
+func artifactBytesByNode(t *testing.T, kbID string, versionID int64) map[string]int64 {
+	t.Helper()
+	sizes := make(map[string]int64, len(storageServices))
 	for i, svc := range storageServices {
 		dir := fmt.Sprintf("%s/index/%s", storageDataDir(i), kbID)
 		out, err := exec.Command("docker", "exec", svc, "sh", "-c",
@@ -334,30 +332,12 @@ func versionIndexBytes(t *testing.T, kbID string, versionID int64) int64 {
 		if err != nil {
 			t.Fatalf("measuring %s v%d in %s: parse %q: %v", kbID, versionID, svc, out, err)
 		}
-		total += n
+		sizes[svc] = n
 	}
-	return total
+	return sizes
 }
 
-// awaitOneReplicaArtifact waits until AT LEAST ONE storage replica holds the
-// version's artifact on disk.
-//
-// It used to require every replica, which was the "§8.4 分发 N 份" model: one
-// builder shipped the artifact to all the rest. Indices are not distributed that
-// way any more — the owner set decides which replicas hold a version's index
-// (docs/已实施/index-owner-sharding-plan.md §3), and for an inactive version that is a
-// deliberate subset. Requiring all of them would wait out a distribution the
-// design no longer performs.
-//
-// What the collection case actually needs is narrower: §8.6(c) reuses the parent
-// artifact only where that parent IS, so what matters is that the parent's
-// artifact exists on a node that may then append. One is enough for that, and for
-// the other half of the measurement — `du` over the group reads whatever is
-// there.
-//
-// Note this is NOT sufficient on its own to make the child reuse the parent: a
-// replica needs to know the artifact's SHAPE as well, and appendBase requires it
-// (see awaitVersionBuildLog).
+// Only index owners need an on-disk copy. Wait for a complete artifact pair.
 func awaitOneReplicaArtifact(t *testing.T, kbID string, versionID int64, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -469,29 +449,7 @@ func decodeContainerJSONLog(raw []byte) string {
 	return b.String()
 }
 
-// anyStorageLogHas reports whether any storage node's log contains needle. Logs are
-// the only place the §8.6(d) scanner's decisions surface today, so a pressure test
-// has to read them to know the scanner ran at all.
-func anyStorageLogHas(t *testing.T, needle string) bool {
-	t.Helper()
-	for _, svc := range storageServices {
-		if strings.Contains(nodeLogsSince(t, svc), needle) {
-			return true
-		}
-	}
-	return false
-}
-
-// appendLogMessage is §8.6(c)'s reuse line — the evidence the collection case
-// asserts on, instead of the artifact's size (see the assertion for why size
-// stopped being usable).
 const appendLogMessage = "index: built by appending to the parent version's artifact (§8.6c)"
-
-// builtFromScratchMessage is the other half of the reuse rate: the line a full
-// rebuild leaves behind when §8.6(c)'s reuse did not apply (build → appendBase
-// declined). Until this change that path logged NOTHING, which is why "only the
-// node that built a parent ever reuses it" was invisible in production logs.
-const builtFromScratchMessage = "index: built from scratch — no reusable parent artifact on this node (§8.6c)"
 
 // messageNeedle scopes a log message to one (kb, version): the cluster runs dozens
 // of versions at once, and a bare message search would let any node's build of any
@@ -517,26 +475,6 @@ func versionLogLines(t *testing.T, message, kbID string, versionID int64) map[st
 	return out
 }
 
-// versionBuildLog returns a storage node's log line recording §8.6(c)'s reuse of
-// the parent artifact for this version, or "" when no node logged one.
-//
-// The needle is scoped to the message and this (kb, version) — the cluster runs
-// dozens of other versions, and a bare message search would let any node's build
-// of any version stand in for this one.
-//
-// Whichever replica answers first is enough, because they can legitimately
-// disagree: each one reuses ITS OWN local artifact, so a replica that holds a
-// different shape of the parent (measured: deleted_chunks 1153 against the other
-// two's 7322 for one and the same version) reports its own numbers. The assertion
-// only asks that a reuse happened with something deleted.
-func versionBuildLog(t *testing.T, kbID string, versionID int64) string {
-	t.Helper()
-	for _, line := range versionLogLines(t, appendLogMessage, kbID, versionID) {
-		return line
-	}
-	return ""
-}
-
 // logIntField reads one numeric field out of a JSON log line.
 func logIntField(t *testing.T, line, field string) int64 {
 	t.Helper()
@@ -551,33 +489,18 @@ func logIntField(t *testing.T, line, field string) int64 {
 	return int64(v)
 }
 
-// awaitVersionBuildLog waits up to timeout for a storage node to log §8.6(c)'s
-// reuse of the parent artifact for this version, returning "" on timeout.
-//
-// Why it waits rather than reading once: WHICH node builds a version is §8.4's
-// decision, and §8.6(c) reuses a parent artifact only where this node knows the
-// parent's SHAPE — in appendBase's terms, `im.builtGraphFree[kb][parent]`, which
-// only a node that built that parent itself has written. A replica whose copy of
-// the parent arrived by distribution therefore rebuilds the child from scratch
-// (that path logs NOTHING — no "appending", no "rebuilding"), and picks the reuse
-// up later, when it catches up with the chain tail on its own.
-//
-// Measured on the 3+3 cluster with the containers throttled to 0.6 cores each and
-// the test process pinned to 4 (the CI runner's shape): the version under test
-// was first served from a replica-side rebuild, and `built by appending` appeared
-// on two replicas 10–15 s later as they caught up — so a single read right after
-// READY was a coin flip, which is exactly how this case failed 3 of 8 runs before.
-func awaitVersionBuildLog(t *testing.T, kbID string, versionID int64, timeout time.Duration) string {
+func awaitVersionEvent(t *testing.T, message, kbID string, versionID int64, timeout time.Duration) map[string]string {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for {
-		if line := versionBuildLog(t, kbID, versionID); line != "" {
-			return line
+		lines := versionLogLines(t, message, kbID, versionID)
+		if len(lines) > 0 {
+			return lines
 		}
-		if !time.Now().Before(deadline) {
-			return ""
+		if time.Now().After(deadline) {
+			t.Fatalf("no %q for %s v%d after %v", message, kbID, versionID, timeout)
 		}
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(time.Second)
 	}
 }
 
@@ -733,19 +656,8 @@ func TestT4_QueryLatency(t *testing.T) {
 
 // --- T4-6: §8.6(d) collection under real dead weight ------------------------
 
-// TestT4_GCPressure drives §8.6(d) end to end on a real faiss artifact: write a
-// version, delete most of it, and watch the dead weight actually come back.
-//
-// The unit tests cover every refusal path and the estimate; what they cannot cover
-// is whether a real HNSW artifact can be rewritten at all and whether the version
-// stays queryable afterwards. That is what this adds — and it is the only place the
-// whole chain (scan → decide → reopen/rebuild → save → redistribute) runs on real
-// bytes.
-//
-// Collection is ON by default since 2026-10 (index_manager.gc_enabled, gated by
-// serving_replica_min and gc_ratio_threshold), but a run whose configs turn it off
-// is still legitimate, so this skips with the reason rather than failing — "the
-// operator disabled it" is not a defect.
+// TestT4_GCPressure needs the two-tier fixture's GC scanner and collection
+// enabled. Check actual parent reuse, compaction on disk, then live reads.
 func TestT4_GCPressure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), stressTimeout())
 	defer cancel()
@@ -755,11 +667,7 @@ func TestT4_GCPressure(t *testing.T) {
 	kbID := probeKB
 	replicaIDs := stressReplicaIDs(t, ctx)
 	if len(replicaIDs) > 0 {
-		kbID, replicaIDs = createStressKB(t, ctx, leaderAddr, "stress-gc", pb.QuantizerType_QUANTIZER_OFF)
-	}
-	replicaCount := len(storageServices)
-	if len(replicaIDs) > 0 {
-		replicaCount = len(replicaIDs)
+		kbID, _ = createStressKB(t, ctx, leaderAddr, "stress-gc", pb.QuantizerType_QUANTIZER_OFF)
 	}
 	docCount := stressDocs()
 	deletePct := stressDeletePercent()
@@ -767,11 +675,21 @@ func TestT4_GCPressure(t *testing.T) {
 
 	baseVersion := writeVersion(t, ctx, leaderAddr, kbID, docs)
 	waitVersionStatus(t, ctx, leaderAddr, kbID, baseVersion, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
-	// The parent's artifact must exist somewhere before the child is written:
-	// §8.6(c) can only reuse what is locally there (see awaitOneReplicaArtifact).
+	// Different versions can land on different index owners. Request the
+	// parent on every eligible replica so the child builder can append to it
+	// and leave real tombstones for the collector.
+	members := placementOf(storageDirectory(t, ctx), kbID).GetReplicaIds()
+	if len(members) == 0 {
+		t.Fatalf("missing placement for %s", kbID)
+	}
+	for _, id := range members {
+		if awaitDirectServable(t, ctx, storageAddrOf(t, id), kbID, baseVersion, indexBuildTimeout()) == nil {
+			t.Fatalf("replica %d never served the parent %s v%d", id, kbID, baseVersion)
+		}
+	}
 	awaitOneReplicaArtifact(t, kbID, baseVersion, 120*time.Second)
-	baseBytes := versionIndexBytes(t, kbID, baseVersion)
-	t.Logf("base version %d READY on every replica; artifact bytes across the storage group: %d", baseVersion, baseBytes)
+	baseBytes := artifactBytesByNode(t, kbID, baseVersion)
+	t.Logf("parent v%d ready, bytes by replica: %v", baseVersion, baseBytes)
 
 	// Delete most of it AND add a little, in the SAME version. The mixture is the
 	// precondition, not decoration: §8.6(c) reuses the parent artifact only when
@@ -797,193 +715,49 @@ func TestT4_GCPressure(t *testing.T) {
 		changes = append(changes, &pb.DocChange{
 			Op:    pb.ChangeOp_CHANGE_OP_ADD,
 			DocId: fmt.Sprintf("late-%06d", i),
-			// The content has to be NEW, not a copy of an existing document's.
-			//
-			// Chunks are content-addressed, so re-adding text the knowledge base
-			// already holds produces no new chunk at all — and with nothing to
-			// append, §8.6(c) rebuilds instead of reusing the parent (its own
-			// comment: "copy the parent, dead vectors and all, is never worth it
-			// when nothing new comes along"). A rebuilt artifact carries no
-			// tombstones, so §8.6(d) has nothing to collect and this case can never
-			// reach the chain it exists to exercise — it skips with "found NO
-			// candidate" no matter how it is configured.
-			//
-			// Measured with the reused text (genUniqueDocs is deterministic, so
-			// `added[i].content` duplicates document i): the version's artifact held
-			// 2,379 chunks against a parent's 9,590 — exactly the live set, i.e. a
-			// full rebuild — and the scan logged dead_share 0.000 with
-			// live_docs 501.
+			// Reusing the deterministic input verbatim would add no new chunks.
 			Content: fmt.Sprintf("late-%06d %s", i, added[i].content),
 		})
 	}
 	trimmed := writeChanges(t, ctx, leaderAddr, kbID, baseVersion, changes)
 	waitVersionStatus(t, ctx, leaderAddr, kbID, trimmed, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
-	// READY is the version's state, not the group's: §8.4's distribution is still
-	// in flight when it flips, and measuring before it lands reads a partial set of
-	// replicas — measured: 66.7 MB across the group for an artifact that settles at
-	// 99.2 MB (two replicas plus a fraction of the third), which then made the
-	// post-collection reading look unchanged.
 	awaitOneReplicaArtifact(t, kbID, trimmed, 120*time.Second)
-	afterDelete := versionIndexBytes(t, kbID, trimmed)
-	t.Logf("version %d READY after deleting %d/%d docs; artifact bytes: %d (parent's clean artifact: %d)",
-		trimmed, deleteCount, docCount, afterDelete, baseBytes)
-
-	// §8.6(c)'s reuse is asserted from the LOG LINE, not from the artifact's size,
-	// and it is AWAITED, not read once. Both changes come from the same place: the
-	// log is the honest evidence, but who writes it and when is decided elsewhere
-	// (see awaitVersionBuildLog — a replica that received the parent by
-	// distribution rebuilds this version silently first, and only reuses later).
-	//
-	// Size was the evidence until the tombstones it was measuring turned out to be
-	// reclaimable before it was read: a reuse keeps the parent's vectors as
-	// TOMBSTONES and is therefore BIGGER than the parent's clean artifact
-	// (measured: 99,194,878 against 98,060,247), while a rebuild of the 501 live
-	// documents is a fraction of it — but §8.6(d)'s second target source (the chain
-	// tail) collects those tombstones within seconds, so the same reading could
-	// come back as the POST-collection 74,238,890 and the case then reported
-	// "rebuilt, no tombstones" about a version whose tombstones had just been
-	// reclaimed.
-	//
-	// The line is the direct evidence, and the stronger one: it names the parent it
-	// appended to and how many chunks it deleted (deleted_chunks = exactly the
-	// tombstones §8.6(d) then reclaims).
-	reuseLine := awaitVersionBuildLog(t, kbID, trimmed, reuseWait())
-	if reuseLine == "" {
-		// Skip, not fail. Whether §8.6(c) reuses anything is this case's precondition
-		// (no reuse ⇒ no tombstones ⇒ nothing for §8.6(d) to reclaim), not a defect —
-		// the same honest-skip outcome the original size-based assertion described
-		// ("without them the case below skips"). The shape judge is now the sidecar
-		// as well as the in-memory record (appendBase → shapeGraphFree), so this
-		// should only fire on a sidecar predating §8.6a or a cluster whose parent
-		// artifact never landed here at all.
-		t.Skipf("no storage node logged %q for %s v%d within %v, so the version carries no tombstones "+
-			"for §8.6(d) to reclaim. The artifact is %d bytes against the parent's clean %d. §8.6(c) "+
-			"needs the parent's artifact on this node AND its shape (in-memory for a version this "+
-			"node built, otherwise the shape line in its sidecar).",
-			appendLogMessage, kbID, trimmed, reuseWait(), afterDelete, baseBytes)
+	afterDelete := artifactBytesByNode(t, kbID, trimmed)
+	reuse := awaitVersionEvent(t, appendLogMessage, kbID, trimmed, reuseWait())
+	for svc, line := range reuse {
+		if logIntField(t, line, "deleted_chunks") <= 0 {
+			t.Fatalf("%s reused a parent without any tombstones: %s", svc, line)
+		}
 	}
-	deletedChunks := logIntField(t, reuseLine, "deleted_chunks")
-	if deletedChunks <= 0 {
-		// Not a defect: a reuse with nothing deleted leaves no tombstones, so there
-		// is nothing for §8.6(d) to reclaim and the case cannot run. That is the same
-		// honest-skip outcome the original size-based assertion described ("without
-		// them the case below skips").
-		t.Skipf("§8.6(c) reused the parent with deleted_chunks=%d, so the artifact carries no tombstones "+
-			"for §8.6(d) to reclaim: %s", deletedChunks, reuseLine)
-	}
-
-	// Record the reuse/rebuild split — but do NOT fail on "built from scratch".
-	//
-	// This version is a DELETION-only child (deletePct of the documents removed,
-	// none added), and "there is something to append" is one of appendBase's gates:
-	// a child whose delta is empty returns ok=false BY DESIGN, so the full rebuild
-	// is the expected path here, not the silent one §8.6(c) exists to avoid.
-	//
-	// The per-replica assertion this replaces was written when §8.4 PUSHED every
-	// parent artifact to every replica, so "holds the parent" implied "could have
-	// reused it". Distribution is gone (pull-only + owner sharding), the premise no
-	// longer holds, and the assertion fired precisely on this deletion-only shape
-	// (measured: 1 run in 5 locally, and it skips in most runs for the same reason).
-	//
-	// The failure mode it used to guard — a replica that HOLDS the parent yet
-	// rebuilds because the shape could not be read (see shapeGraphFree) — needs an
-	// APPEND-shaped version to be observable, which this case cannot construct; it
-	// is not covered by the rebuild count below.
-	reuseOn := versionLogLines(t, appendLogMessage, kbID, trimmed)
-	scratchOn := versionLogLines(t, builtFromScratchMessage, kbID, trimmed)
-	t.Logf("§8.6(c) reused the parent on %d/%d storage replicas, built from scratch on %d/%d "+
-		"(deletion-only version: an empty delta is a gate, not a defect)",
-		len(reuseOn), replicaCount, len(scratchOn), replicaCount)
-
-	// Make the tombstoned version the ACTIVE one. §8.6(d) scans two sources: the
-	// active version, and the knowledge base's chain tail — the tail source exists
-	// precisely so a KB that was never rolled back is not left unscanned, and it is
-	// how the tombstones above got collected before this point in some runs.
-	// Setting the version active names it as a target by the other route as well,
-	// which is the design's own description of the case it exists for: "long-lived,
-	// continuously queried, no successor in sight".
-	//
-	// CreateVersion does NOT move the active pointer (only the set-active command
-	// does), so without this step the version would be a target only while nothing
-	// follows it in the chain — the next version written would drop it from the
-	// scan. This missing step — not a faulty candidate judgement — is why this case
-	// used to skip.
 	if err := rollbackTo(ctx, leaderAddr, kbID, trimmed); err != nil {
-		t.Fatalf("RollbackVersion(%d) failed: %v", trimmed, err)
+		t.Fatalf("activate v%d: %v", trimmed, err)
 	}
-	t.Logf("version %d is now the active version", trimmed)
-
-	// --- Wait for the scanner to collect ---
-	deadline := time.Now().Add(stressCollectTimeout())
-	var afterCollect int64
-	collected := false
-	// Scoped to THIS knowledge base and version. "Some collection happened" is not
-	// this case's collection: the cluster carries dozens of other active versions,
-	// any of whose collections would satisfy a bare "gc: collected" search — the
-	// same false signal a bare "caught up" search produced in the lag-catch-up
-	// cases (see lag_catchup_test.go).
-	collectedLog := fmt.Sprintf(`"index: gc: collected dead vectors","kb_id":"%s","version_id":%d`, kbID, trimmed)
-	for time.Now().Before(deadline) {
-		if anyStorageLogHas(t, collectedLog) {
-			collected = true
-			// The log line is written when the collection succeeds; the rewritten
-			// artifact lands on disk after it, and tens of megabytes of index take
-			// seconds to rebuild and save. Poll for the size to move instead of
-			// sleeping a fixed 2 s — measured: with the fixed sleep the case read the
-			// artifact BEFORE the rewrite and reported 0.0% reclaimed on a collection
-			// that had just dropped 7,322 chunks (verified by hand: 24.7 MB → 19 MB
-			// per replica).
-			//
-			// Two references, because the collection may have landed BEFORE the
-			// reading above: afterDelete is then already post-collection and can never
-			// shrink, which would park this loop for the whole settle window. The
-			// parent's clean artifact still works — the reused one carried its vectors
-			// plus tombstones, so it is ≥ the parent, and a collection that reclaimed
-			// anything ends up under it.
-			settleBy := time.Now().Add(45 * time.Second)
-			afterCollect = versionIndexBytes(t, kbID, trimmed)
-			for afterCollect >= afterDelete && afterCollect >= baseBytes && time.Now().Before(settleBy) {
-				time.Sleep(time.Second)
-				afterCollect = versionIndexBytes(t, kbID, trimmed)
+	collected := awaitVersionEvent(t, "index: gc: collected dead vectors", kbID, trimmed, stressCollectTimeout())
+	for svc, line := range collected {
+		if logIntField(t, line, "dead_chunks") <= 0 {
+			t.Fatalf("no dead vectors reclaimed on %s: %s", svc, line)
+		}
+	}
+	// GC can finish before the first sample. In that case the parent is a
+	// lower bound for the pre-GC artifact, which included all its vectors.
+	deadline := time.Now().Add(45 * time.Second)
+	var afterCollect map[string]int64
+	for {
+		afterCollect = artifactBytesByNode(t, kbID, trimmed)
+		shrunk := true
+		for svc := range collected {
+			if n := afterCollect[svc]; n <= 0 || n >= max(afterDelete[svc], baseBytes[svc]) {
+				shrunk = false
+				break
 			}
+		}
+		if shrunk {
 			break
 		}
-		time.Sleep(3 * time.Second)
-	}
-
-	if !collected {
-		switch {
-		case !anyStorageLogHas(t, "index: gc scan read its targets"):
-			t.Skip("the §8.6(d) scanner is not running on any storage node — " +
-				"check index_manager.gc_sweep_interval_ms (negative disables it) and the data dir")
-		case !anyStorageLogHas(t, "cleanup candidate"):
-			t.Skipf("the scanner ran but found NO candidate, with the artifact at %d bytes "+
-				"against the parent's clean %d. The reuse line above recorded deleted_chunks=%d, so the "+
-				"tombstones are there; this points at the threshold (GCRatioThreshold, against the dead "+
-				"share §8.6(c) left behind) or at the estimate itself.",
-				afterDelete, baseBytes, deletedChunks)
-		default:
-			t.Skipf("a candidate was found but nothing was collected within %v — check "+
-				"index_manager.serving_replica_min (with %d storage replicas, collection "+
-				"needs enough left serving) and whether collection is enabled "+
-				"(index_manager.gc_enabled)",
-				stressCollectTimeout(), len(storageServices))
+		if time.Now().After(deadline) {
+			t.Fatalf("v%d did not shrink on collecting replicas: parent=%v before=%v after=%v collectors=%v", trimmed, baseBytes, afterDelete, afterCollect, collected)
 		}
-	}
-
-	t.Logf("COLLECTED: artifact bytes %d → %d, against the parent's clean %d (%d chunks were deleted at reuse, i.e. the tombstones this collection was about)",
-		afterDelete, afterCollect, baseBytes, deletedChunks)
-	// The artifact must end up smaller than the REUSED one: that is the space coming
-	// back. Two references, for the same reason as the settle loop — afterDelete when
-	// this run's reading preceded the collection, and the parent's clean artifact when
-	// it did not (a reuse is ≥ the parent, so anything under the parent has dropped
-	// tombstones). Reading only afterDelete made this assertion fail in exactly the
-	// runs where the scanner had already won the race.
-	if afterCollect >= afterDelete && afterCollect >= baseBytes {
-		t.Errorf("a collection was logged but the version's artifact did not shrink (%d → %d, parent's clean %d); "+
-			"the bytes are the version's own .index and .index.ids, so either the log is lying "+
-			"or the rewrite did not drop the tombstones",
-			afterDelete, afterCollect, baseBytes)
+		time.Sleep(time.Second)
 	}
 
 	// The point is reclaiming SPACE, not breaking reads: the surviving documents must
@@ -997,7 +771,7 @@ func TestT4_GCPressure(t *testing.T) {
 	}
 	t.Logf("post-collection query returned %d results", len(resp.Results))
 
-	t.Logf("GC-PRESSURE SUMMARY: docs=%d deleted=%d artifactBytes base=%d afterDelete=%d afterCollect=%d",
+	t.Logf("GC-PRESSURE SUMMARY: docs=%d deleted=%d artifactBytes base=%v afterDelete=%v afterCollect=%v",
 		docCount, deleteCount, baseBytes, afterDelete, afterCollect)
 }
 

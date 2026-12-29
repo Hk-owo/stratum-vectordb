@@ -58,28 +58,14 @@ jobs:
       - name: 构建
         run: go build ./...
 
-      # 分两步，因为两类用例的**整包耗时**差一个数量级，而 -timeout 是**每个包**的预算：
-      #
-      #   - 非 integration：28 个包，最慢的包 8s，整条命令约 40s。180s 是给慢机器的余量，
-      #     同时也是"卡住"时的上限——越短越早暴露（ThreeNodeCluster_FaultTolerance 卡 9
-      #     分钟那次，就是整包超时把其余用例的结果一起吞掉）。
-      #   - integration：实测 60–120s，并且包含真实集群的收敛等待（TestRealStack_* 里有
-      #     20–125s 的守门等待）。塞在 180s 里只剩几十秒余量，一次慢轮就整包超时。
-      #
-      # 覆盖率仍合成一份 coverage.out 交给 Codecov。实测：非 integration 的 profile 已经
-      # 覆盖了全部源文件（12368 行），integration 那份是 `[no statements]`（该包没有非测试
-      # 源文件）—— 所以拆分对 Codecov 的口径没有影响（合并后 go tool cover 得 56.4%，
-      # 与拆分前一次跑完全相同）。integration 仍带 -coverprofile，是为了将来 integration
-      # 包真的有了源文件时不必再改这里。
+      # 单元和真实栈测试分别限时，覆盖率合并后上传。
       - name: 单元测试(含覆盖率)
         run: |
-          go test $(go list ./... | grep -v '/integration') \
-            -timeout 180s -count=1 -covermode=atomic -coverprofile=coverage-unit.out
+          make test-go GO_TEST_FLAGS="-covermode=atomic -coverprofile=coverage-unit.out"
 
       - name: 集成测试(真实栈，含覆盖率)
         run: |
-          go test ./integration/ \
-            -timeout 600s -count=1 -covermode=atomic -coverprofile=coverage-integration.out
+          make test-integration GO_TEST_FLAGS="-covermode=atomic -coverprofile=coverage-integration.out"
 
       - name: 合并覆盖率
         # always(): 集成测试红了也要把单元测试的覆盖率交上去，否则 Codecov 看到的
@@ -119,8 +105,8 @@ jobs:
           flags: unit
           fail_ci_if_error: false
 
-      - name: 竞态检测 (raft / kvraft / index)
-        run: go test -race ./internal/kvraft/... ./internal/raft/... ./internal/index/... -timeout 300s -count=1
+      - name: 核心模块竞态检测
+        run: make test-race
 
   cpp:
     name: C++ vecstore 架构边界与格式检查
@@ -204,11 +190,7 @@ jobs:
       - name: 启动两层集群
         run: scripts/cluster.sh --topology two-tier up
 
-      # 排除 TestT4_DataVolume：它要宿主 :7100 上单独一个 vecstore；这台机器在
-      # CI 里只为镜像与宿主进程构建 C++，不额外起那一个。其余两个长时基准
-      # （TestT4_PerformanceBaseline / TestT4_StorageEfficiency）内部自行 skip。
-      # timeout 900s：整套实测 685s，其中含一条故意停掉 embedder、等过
-      # dataMissingMinAgeSec（120s）再断言 data_missing 的用例。
+      # 存储容器内置 vecstore，数据量、延迟和去重用例使用同一套集群。
       # 直连节点的用例（await_direct / stale_replica / controlLeaderIndex）要自己签
       # 服务站的信任标记，而它是 HMAC，密钥由 cluster.sh 生成在
       # run/docker-both/station-secret。测试自己也会去找那个文件（以及单层的
@@ -239,7 +221,7 @@ jobs:
         run: |
           set -o pipefail
           status=0
-          go test ./integration/docker/... -tags=docker -v -timeout 900s -skip 'TestT4_DataVolume' 2>&1 | tee t4.log || status=$?
+          make test-docker GO_TEST_FLAGS="-run '^(TestT4_|TestTwoTier_)'" 2>&1 | tee t4.log || status=$?
           if [[ $status -ne 0 ]]; then
             esc() { sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}'; }
             fails=$(grep -oE -- '--- FAIL: [^ ]+' t4.log | awk '{print $3}' | sort -u)

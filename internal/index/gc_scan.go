@@ -148,7 +148,7 @@ func (im *IndexManagerImpl) StopGCScanner() {
 
 // gcCandidate is one active version whose artifact carries more dead weight than
 // the threshold allows. Phase 1 (§8.6(d)) only reports these; the cleanup itself
-// is phase 2 (graph-free: reopen, remove, reseal) and phase 3 (graphed: a full
+// is phase 2 (flat or IVF: reopen, remove, reseal) and phase 3 (plain HNSW: a full
 // rebuild), both of which need the rolling procedure the design describes.
 type gcCandidate struct {
 	KBID      string
@@ -460,28 +460,32 @@ func (im *IndexManagerImpl) deadChunksOf(ctx context.Context, kbID string, versi
 // record does neither. The line is matched by prefix, like the chunk ids above,
 // so the header growing another field cannot shift the read onto the wrong one.
 func (im *IndexManagerImpl) artifactGraphFree(kbID string, versionID int64) (graphFree bool, known bool) {
-	f, err := os.Open(im.sidecarPath(kbID, versionID))
-	if err != nil {
-		return false, false
-	}
-	defer func() { _ = f.Close() }()
-
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64), 4096)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, shapeLinePrefix) {
-			continue
-		}
-		return strings.TrimSpace(strings.TrimPrefix(line, shapeLinePrefix)) == "1", true
-	}
-	return false, false
+	shape := im.artifactShape(kbID, versionID)
+	return shape == shapeFlat, shape != shapeUnknown
 }
 
-// shapeLinePrefix is the sidecar line vecstore's Save writes to record whether
-// the artifact carries an HNSW graph (§8.6a). It must match hnsw_index.cpp's
-// kShapePrefix.
-const shapeLinePrefix = "graph_free "
+func (im *IndexManagerImpl) artifactShape(kbID string, versionID int64) indexShape {
+	f, err := os.Open(im.sidecarPath(kbID, versionID))
+	if err != nil {
+		return shapeUnknown
+	}
+	defer func() { _ = f.Close() }()
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		switch scanner.Text() {
+		case "graph_free 0", "shape hnsw":
+			return shapeHNSW
+		case "graph_free 1", "shape flat":
+			return shapeFlat
+		case "shape ivf_hnsw":
+			return shapeIVF
+		}
+		if looksLikeChunkID(scanner.Text()) {
+			break
+		}
+	}
+	return shapeUnknown
+}
 
 // trainedLinePrefix is the sidecar line vecstore's Save writes to record the
 // codebook baseline (docs/已实施/codebook-refresh-plan.md §3): how many vectors the

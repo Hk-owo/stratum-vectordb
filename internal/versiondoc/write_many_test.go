@@ -3,6 +3,8 @@ package versiondoc
 import (
 	"context"
 	"testing"
+
+	"stratum/testutil"
 )
 
 // WriteMany is how the write path records a version's WHOLE document-ID set now:
@@ -19,20 +21,7 @@ import (
 func TestWriteMany_RecordsTheWholeSet(t *testing.T) {
 	ctx := context.Background()
 
-	for _, tc := range []struct {
-		name string
-		open func(t *testing.T) VersionDocList
-	}{
-		{"pebble", func(t *testing.T) VersionDocList {
-			l, err := NewPebbleVersionDocList(t.TempDir())
-			if err != nil {
-				t.Fatalf("NewPebbleVersionDocList: %v", err)
-			}
-			t.Cleanup(func() { _ = l.Close() })
-			return l
-		}},
-		{"mock", func(t *testing.T) VersionDocList { return NewMockVersionDocList() }},
-	} {
+	for _, tc := range storeBackends {
 		t.Run(tc.name, func(t *testing.T) {
 			l := tc.open(t)
 
@@ -54,14 +43,14 @@ func TestWriteMany_RecordsTheWholeSet(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ListDocIDs: %v", err)
 			}
-			assertSetEqualVDL(t, got, want)
+			testutil.EqualStrings(t, got, want)
 
 			// Version scoping holds: a neighbouring version must not be touched.
 			if err := l.WriteMany(ctx, "kb-1", 2, []string{"d9"}); err != nil {
 				t.Fatalf("WriteMany(v2): %v", err)
 			}
 			got, _ = l.ListDocIDs(ctx, "kb-1", 1)
-			assertSetEqualVDL(t, got, want)
+			testutil.EqualStrings(t, got, want)
 			if other, _ := l.ListDocIDs(ctx, "kb-1", 2); len(other) != 1 || other[0] != "d9" {
 				t.Fatalf("version 2 = %v, want [d9]", other)
 			}
@@ -72,7 +61,7 @@ func TestWriteMany_RecordsTheWholeSet(t *testing.T) {
 				t.Fatalf("WriteMany(repeat): %v", err)
 			}
 			got, _ = l.ListDocIDs(ctx, "kb-1", 1)
-			assertSetEqualVDL(t, got, want)
+			testutil.EqualStrings(t, got, want)
 
 			// And it composes with the single-document Write the replay path still
 			// uses (internal/sync replays WAL entries one at a time).
@@ -80,7 +69,7 @@ func TestWriteMany_RecordsTheWholeSet(t *testing.T) {
 				t.Fatalf("Write: %v", err)
 			}
 			got, _ = l.ListDocIDs(ctx, "kb-1", 1)
-			assertSetEqualVDL(t, got, []string{"d1", "d2", "d3", "d4"})
+			testutil.EqualStrings(t, got, []string{"d1", "d2", "d3", "d4"})
 		})
 	}
 }

@@ -113,7 +113,7 @@ func TestRealStack_ThreeNodeCluster_NonLeaderRefusesTheWrite(t *testing.T) {
 	}
 
 	for _, n := range nodes {
-		waitForVersionData(t, n, kbID, v2)
+		waitForVersionData(t, n, kbID, v2, 25*time.Second)
 	}
 	for _, n := range nodes {
 		if r := waitQueryDoc(t, n, kbID, v2, contentVector("alpha", 4), "doc-1"); r.Content != "alpha" {
@@ -122,24 +122,5 @@ func TestRealStack_ThreeNodeCluster_NonLeaderRefusesTheWrite(t *testing.T) {
 		if r := waitQueryDoc(t, n, kbID, v2, contentVector("beta", 4), "doc-2"); r.Content != "beta" {
 			t.Errorf("node %d: doc-2 content = %q, want beta", n.nodeID, r.Content)
 		}
-	}
-}
-
-// waitForVersionData polls until n holds versionID's document set, using the
-// same check the sync path itself uses (verifyFollowerPull). Keeping it separate
-// from the query assertion separates two different failures: "the data never
-// arrived" from "the index never became queryable".
-func waitForVersionData(t *testing.T, n *realNode, kbID string, versionID int64) {
-	t.Helper()
-	deadline := time.Now().Add(25 * time.Second)
-	for {
-		if verifyFollowerPull(context.Background(), n, kbID, versionID) {
-			return
-		}
-		if time.Now().After(deadline) {
-			docs, err := n.versionDoc.ListDocIDs(context.Background(), kbID, versionID)
-			t.Fatalf("node %d never received v%d's data: %d docs, err %v", n.nodeID, versionID, len(docs), err)
-		}
-		time.Sleep(100 * time.Millisecond)
 	}
 }

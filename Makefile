@@ -77,6 +77,32 @@ fmt:
 	@if [ -x "$(CARGO)" ]; then PATH="$(HOME)/.cargo/bin:$$PATH" "$(CARGO)" fmt --manifest-path web/src-tauri/Cargo.toml; fi
 	@if [ -x "$(CLANG_FORMAT)" ]; then "$(CLANG_FORMAT)" -i $(CPP_FILES); fi
 
-test:
-	go test $$(go list ./... | grep -v '/integration') -timeout 180s -count=1
+.PHONY: test-go test-web test-web-contract test-race test-integration test-docker test-cpp test-rust
+
+test: test-go test-web
+
+test-go:
+	@packages="$$(go list ./...)" && \
+		go test $$(printf '%s\n' "$$packages" | grep -Ev '^stratum/integration(/|$$)') -timeout 180s -count=1 $(GO_TEST_FLAGS)
+
+test-web:
 	cd web && npm test
+
+test-web-contract:
+	cd web && npm run test:contract
+
+test-race:
+	go test -race ./internal/kvraft/... ./internal/raft/... ./internal/index/... ./internal/wal/... \
+		./internal/plane/... ./internal/sync/... ./internal/coordinator/... ./internal/router/... -timeout 300s -count=1 $(GO_TEST_FLAGS)
+
+test-integration:
+	go test ./integration/ -timeout 600s -count=1 $(GO_TEST_FLAGS)
+
+test-docker:
+	go test ./integration/docker/... -tags=docker -v -timeout 900s -count=1 $(GO_TEST_FLAGS)
+
+test-rust:
+	PATH="$(HOME)/.cargo/bin:$$PATH" "$(CARGO)" test --locked --manifest-path web/src-tauri/Cargo.toml
+
+test-cpp:
+	ctest --test-dir build --output-on-failure --no-tests=error

@@ -10,10 +10,15 @@
 //       --gtest_also_run_disabled_tests
 #include "vecstore/src/hnsw_index.h"
 
+#include <unistd.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -132,6 +137,83 @@ TEST(LatencyBenchmark, DISABLED_CompareQueryLatencyQuantizedVsOff) {
   Measure("PQ(m16,b8)", pq, root / "pq_db", (root / "pq.bin").string(), chunks, queries);
 
   fs::remove_all(root);
+}
+
+// Run each shape in its own process, with identical held-out queries.
+TEST(LatencyBenchmark, DISABLED_IVF768) {
+  using Clock = std::chrono::steady_clock;
+  const bool use_ivf = std::getenv("BENCH_IVF") != nullptr;
+  const float noise = std::getenv("BENCH_NOISE") ? std::stof(std::getenv("BENCH_NOISE")) : 1.f;
+  const int n = std::getenv("BENCH_N") ? std::stoi(std::getenv("BENCH_N")) : 10000;
+  ASSERT_GT(n, 0);
+  const int k = std::min(10, n);
+  constexpr int dim = 768;
+  constexpr int queries = 200;
+  std::mt19937 rng(42);
+  std::normal_distribution<float> normal;
+  std::vector<std::vector<float>> centers(128, std::vector<float>(dim));
+  for (auto& c : centers)
+    for (auto& x : c) x = normal(rng);
+  auto point = [&](int i) {
+    auto v = centers[i % centers.size()];
+    float norm = 0;
+    for (float& x : v) {
+      x += noise * normal(rng);
+      norm += x * x;
+    }
+    for (float& x : v) x /= std::sqrt(norm);
+    return v;
+  };
+  auto dir = fs::temp_directory_path() / ("stratum-ivf-" + std::to_string(getpid()));
+  fs::create_directories(dir);
+  auto db = RocksDBChunkStorage::Open((dir / "db").string());
+  ASSERT_TRUE(db.ok());
+  std::vector<ChunkVector> data;
+  for (int i = 0; i < n; ++i) {
+    data.push_back({std::to_string(i), point(i)});
+    ASSERT_TRUE((*db)->Write(EncodeKey("kb", data.back().chunk_id), data.back().vector).ok());
+  }
+  QuantizerConfig cfg;
+  cfg.type = QuantizerType::kSQ8;
+  cfg.ivf_hnsw = use_ivf;
+  cfg.expected_total = n;
+  HNSWVectorIndex idx(cfg);
+  auto start = Clock::now();
+  for (int i = 0; i < n; i += 640) {
+    std::vector<ChunkVector> batch(data.begin() + i, data.begin() + std::min(i + 640, n));
+    auto st = i == 0 ? idx.Build(batch, MetricType::COSINE) : idx.AddChunks(batch);
+    ASSERT_TRUE(st.ok()) << st;
+  }
+  auto st = idx.Save((dir / "snapshot").string());
+  ASSERT_TRUE(st.ok()) << st;
+  double build = std::chrono::duration<double>(Clock::now() - start).count();
+  std::vector<double> latency;
+  int hits = 0;
+  for (int i = 0; i < queries; ++i) {
+    auto q = point(i);
+    std::vector<std::pair<float, int>> truth;
+    for (int j = 0; j < n; ++j) {
+      const auto& v = data[j].vector;
+      truth.emplace_back(-std::inner_product(q.begin(), q.end(), v.begin(), 0.f), j);
+    }
+    std::partial_sort(truth.begin(), truth.begin() + k, truth.end());
+    start = Clock::now();
+    auto results = idx.SearchWithRerank(db->get(), "kb", q, k, 80);
+    latency.push_back(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+    ASSERT_TRUE(results.ok()) << results.status();
+    for (const auto& r : *results)
+      for (int j = 0; j < k; ++j) hits += r.chunk_id == data[truth[j].second].chunk_id;
+  }
+  std::sort(latency.begin(), latency.end());
+  std::ifstream status("/proc/self/status");
+  std::string line;
+  while (std::getline(status, line) && line.rfind("VmRSS:", 0) != 0) {
+  }
+  std::printf("ivf=%d n=%d build_s=%.3f recall=%.4f p50_ms=%.3f p99_ms=%.3f bytes=%lld %s\n",
+              use_ivf, n, build, hits / (static_cast<double>(k) * queries), latency[99],
+              latency[197], static_cast<long long>(idx.EstimatedMemoryBytes()), line.c_str());
+  db->reset();
+  fs::remove_all(dir);
 }
 
 }  // namespace

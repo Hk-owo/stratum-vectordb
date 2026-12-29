@@ -111,7 +111,11 @@ func (im *IndexManagerImpl) bruteForceSearch(ctx context.Context, kbID string, v
 	if im.readChunkVector == nil {
 		return nil, fmt.Errorf("index: version %d of %s: chunk read is not wired", versionID, kbID)
 	}
-	similarity := im.similarityOf(ctx, kbID)
+	kb, err := im.buildMetadata(ctx, kbID)
+	if err != nil {
+		return nil, err
+	}
+	similarity := types.CanonicalSimilarity(kb.Similarity)
 
 	scored := make([]types.SearchResult, 0, len(chunkIDs))
 	unreadable := 0
@@ -166,19 +170,6 @@ func (im *IndexManagerImpl) bruteForceSearch(ctx context.Context, kbID string, v
 	return scored, nil
 }
 
-// similarityOf reads the KB's similarity metric, defaulting to COSINE when the
-// metadata is unavailable — the same default used elsewhere.
-func (im *IndexManagerImpl) similarityOf(ctx context.Context, kbID string) string {
-	if im.kbMetaGetter == nil {
-		return "COSINE"
-	}
-	kb, err := im.kbMetaGetter(ctx, kbID)
-	if err != nil || kb.Similarity == "" {
-		return "COSINE"
-	}
-	return kb.Similarity
-}
-
 // similarityScore computes a comparable "higher is better" score for the given
 // metric. ok=false means the two vectors cannot be compared at all (a
 // dimension mismatch or a zero-length vector under a cosine metric).
@@ -190,7 +181,7 @@ func similarityScore(similarity string, a, b []float32) (float32, bool) {
 	case "EUCLIDEAN":
 		var sum float64
 		for i := range a {
-			d := float64(a[i] - b[i])
+			d := float64(a[i]) - float64(b[i])
 			sum += d * d
 		}
 		return float32(-math.Sqrt(sum)), true

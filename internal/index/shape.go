@@ -181,3 +181,93 @@ func (im *IndexManagerImpl) shapeGraphFree(kbID string, versionID int64) (graphF
 	}
 	return im.artifactGraphFree(kbID, versionID)
 }
+
+type indexShape uint8
+
+const (
+	shapeUnknown indexShape = iota
+	shapeFlat
+	shapeHNSW
+	shapeIVF
+)
+
+func (im *IndexManagerImpl) canTrainIVF(n int) bool {
+	lists := im.cfg.IVFLists
+	if lists == 0 {
+		lists = 64
+	}
+	return lists > 0 && im.cfg.IVFProbes >= 0 && n/39 >= int(lists)
+}
+
+func (im *IndexManagerImpl) chooseShape(ctx context.Context, kbID string, version int64, policy string, n int, cold bool) indexShape {
+	switch policy {
+	case "FLAT", "INDEX_TYPE_FLAT":
+		return shapeFlat
+	case "IVF", "INDEX_TYPE_IVF":
+		return shapeIVF
+	case "HNSW", "INDEX_TYPE_HNSW":
+		return shapeHNSW
+	}
+	if cold {
+		return shapeFlat
+	}
+	threshold := im.cfg.IVFThresholdChunks
+	if threshold <= 0 {
+		return shapeHNSW
+	}
+	if im.canTrainIVF(n) {
+		if n >= threshold {
+			return shapeIVF
+		}
+		if n >= threshold-threshold/5 && im.versionParent != nil {
+			parent, err := im.versionParent(ctx, kbID, version)
+			if err == nil && parent > 0 && parent != version && im.artifactShape(kbID, parent) == shapeIVF {
+				return shapeIVF
+			}
+		}
+	}
+	if n <= im.cfg.FlatThresholdChunks && im.cfg.FlatThresholdChunks > 0 {
+		return shapeFlat
+	}
+	return shapeHNSW
+}
+
+// Only consult immutable KB policy when traffic suggests a transition.
+// Cache pinned shapes for the lifetime of this resident snapshot.
+func (im *IndexManagerImpl) canReshape(ctx context.Context, key indexKey) bool {
+	im.mu.Lock()
+	entry := im.loaded[key]
+	fixed := entry != nil && entry.fixedShape
+	im.mu.Unlock()
+	if fixed {
+		return false
+	}
+	kb, err := im.buildMetadata(ctx, key.kbID)
+	if err != nil {
+		return false
+	}
+	fixed = kb.IndexType != "" && kb.IndexType != "AUTO"
+	if !fixed && im.cfg.IVFThresholdChunks > 0 && (im.cfg.FlatThresholdChunks > 0 || kb.QuantizerType == "PQ") {
+		n, err := im.artifactChunkCount(key.kbID, key.versionID)
+		if err == nil {
+			fixed = im.cfg.FlatThresholdChunks > 0 && n <= im.cfg.FlatThresholdChunks
+			// A hot rebuild must not reproduce the same full-precision fallback.
+			q, _, bits := quantizerForKB(kb, false)
+			if pqSamplesShort(q, bits, n) && im.artifactShape(key.kbID, key.versionID) == shapeFlat &&
+				im.chooseShape(ctx, key.kbID, key.versionID, kb.IndexType, n, false) == shapeIVF {
+				fixed = true
+			}
+		}
+	}
+	if fixed && entry != nil {
+		im.mu.Lock()
+		entry.fixedShape = true
+		im.mu.Unlock()
+	}
+	return !fixed
+}
+
+func (im *IndexManagerImpl) removableShape(kbID string, versionID int64) (bool, bool) {
+	flat, known := im.shapeGraphFree(kbID, versionID)
+	return flat || im.artifactShape(kbID, versionID) == shapeIVF, known
+}

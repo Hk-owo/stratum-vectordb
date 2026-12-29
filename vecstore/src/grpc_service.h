@@ -9,6 +9,7 @@
 #ifndef STRATUM_VECSTORE_SRC_GRPC_SERVICE_H_
 #define STRATUM_VECSTORE_SRC_GRPC_SERVICE_H_
 
+#include <array>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -207,6 +208,8 @@ class VectorIndexServiceImpl final : public ::vecstore::VectorIndexService::Serv
   // state_mu_ serializes everything that touches one index, which is where that
   // concern belongs.
   std::mutex mu_;
+  // A cancelled Save may outlive Drop and its replacement index instance.
+  std::array<std::mutex, 128> save_locks_;
   // shared_ptr, not unique_ptr, and the reason is that every holder of a
   // reference may be running with mu_ released: a Drop erases the map's entry,
   // and a reshape (Build with a different shape) replaces it, while a Search,

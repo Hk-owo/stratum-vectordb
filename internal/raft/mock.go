@@ -197,6 +197,9 @@ func (r *MockRaftNode) ProposeCreateVersion(ctx context.Context, kbID string, pa
 		if parent.KBID != kbID {
 			return 0, fmt.Errorf("parent version %d belongs to a different knowledge base: %w", parentVersionID, stratumerrors.ErrInvalidParentVersion)
 		}
+		if parent.DataStatus == types.DataStatusPending {
+			return 0, fmt.Errorf("parent version %d has no durable data: %w", parentVersionID, stratumerrors.ErrParentNotDurable)
+		}
 		if parent.DataStatus != types.DataStatusDurable {
 			// Same rule as the real state machine: the parent gate reads the DATA
 			// side. The index is a read-side product built on demand, so requiring

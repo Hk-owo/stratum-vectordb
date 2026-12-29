@@ -14,7 +14,7 @@ import (
 	"stratum/internal/types"
 )
 
-// §8.6(d) phase 2: collect the dead vectors out of a sealed graph-free artifact.
+// §8.6(d) phase 2: collect the dead vectors out of a sealed flat or IVF artifact.
 //
 // The rolling rule the whole design rests on lives here: before this node takes a
 // version out of service, it asks the CONTROL LAYER how many other replicas are
@@ -56,14 +56,18 @@ func (im *IndexManagerImpl) inMaintenance(key indexKey) bool {
 }
 
 // setMaintenance marks a version as in service or out of it.
-func (im *IndexManagerImpl) setMaintenance(key indexKey, active bool) {
+func (im *IndexManagerImpl) setMaintenance(key indexKey, active bool) bool {
 	im.mu.Lock()
 	defer im.mu.Unlock()
 	if active {
+		if im.maintenance[key] || im.loading[key] || im.pausedKB[key.kbID] || im.deletedKBs[key.kbID] || im.deletedVersions[key] {
+			return false
+		}
 		im.maintenance[key] = true
-		return
+		return true
 	}
 	delete(im.maintenance, key)
+	return true
 }
 
 // collectCandidates turns scan candidates into collections, one at a time, each
@@ -132,42 +136,35 @@ func (im *IndexManagerImpl) collectCandidates(ctx context.Context, candidates []
 			continue
 		}
 
-		// Which collection applies depends on the artifact's SHAPE, and the two
-		// are not interchangeable: a graph-free artifact is reopened and edited, a
-		// graphed one can only be rebuilt. The graphed path also needs a higher bar
-		// (see GCGraphRebuildRatio) — rebuilding a grid costs the whole graph, so it
-		// is only worth it for a version that is clearly not about to be replaced.
-		//
-		// Through shapeGraphFree: the shape line in the artifact's sidecar describes a
-		// version this node received as well as one it built, and refusing to collect
-		// the former is how handed-off artifacts kept their tombstones forever.
-		graphFree, shapeKnown := im.shapeGraphFree(c.KBID, c.VersionID)
+		// Only plain HNSW needs a full rebuild. The on-disk shape also
+		// covers artifacts installed from peers.
+		removable, shapeKnown := im.removableShape(c.KBID, c.VersionID)
 		if !shapeKnown {
-			// Neither path can be chosen safely. collectGraphFree would refuse and
+			// Neither path can be chosen safely. collectRemovable would refuse and
 			// rebuildGraphed would too; saying so here makes the reason visible
 			// instead of leaving two identical refusals in the log.
 			im.logger.Info("index: gc: skipping — this node does not know the version's index shape",
 				zap.String("kb_id", c.KBID), zap.Int64("version_id", c.VersionID))
 			continue
 		}
-		if !graphFree && c.DeadShare < im.graphRebuildRatio() {
+		if !removable && c.DeadShare < im.graphRebuildRatio() {
 			continue
 		}
 
-		if graphFree {
-			err = im.collectGraphFree(ctx, c.KBID, c.VersionID, dead)
+		if removable {
+			err = im.collectRemovable(ctx, c.KBID, c.VersionID, dead)
 		} else {
 			err = im.rebuildGraphed(ctx, c.KBID, c.VersionID)
 		}
 		if err != nil {
 			im.logger.Warn("index: gc: collection failed; the artifact is unchanged",
 				zap.String("kb_id", c.KBID), zap.Int64("version_id", c.VersionID),
-				zap.Bool("graph_free", graphFree), zap.Int("dead_chunks", len(dead)), zap.Error(err))
+				zap.Bool("removable", removable), zap.Int("dead_chunks", len(dead)), zap.Error(err))
 			continue
 		}
 		im.logger.Info("index: gc: collected dead vectors",
 			zap.String("kb_id", c.KBID), zap.Int64("version_id", c.VersionID),
-			zap.Bool("graph_free", graphFree), zap.Int("dead_chunks", len(dead)),
+			zap.Bool("removable", removable), zap.Int("dead_chunks", len(dead)),
 			zap.Float64("was_dead_share", c.DeadShare))
 		// Collected, so whatever blocked this version before no longer describes
 		// it. Clearing here (and only here, on success) is what makes the report
@@ -185,9 +182,9 @@ func (im *IndexManagerImpl) graphRebuildRatio() float64 {
 	return DefaultGCGraphRebuildRatio
 }
 
-// rebuildGraphed rebuilds a GRAPHED artifact from the current document set.
+// rebuildGraphed rebuilds a plain HNSW artifact from the current document set.
 //
-// A graphed artifact cannot be edited in place: faiss rejects remove_ids on HNSW
+// A plain HNSW artifact cannot be edited in place: faiss rejects remove_ids on HNSW
 // (§8.6c's verification table), so its tombstones are permanent unless the graph is
 // built again. The rebuild passes skipReuse=true — reusing the parent's artifact
 // would inherit exactly the tombstones this exists to discard.
@@ -200,25 +197,30 @@ func (im *IndexManagerImpl) graphRebuildRatio() float64 {
 func (im *IndexManagerImpl) rebuildGraphed(ctx context.Context, kbID string, versionID int64) error {
 	key := indexKey{kbID, versionID}
 
-	graphFree, known := im.shapeGraphFree(kbID, versionID)
+	removable, known := im.removableShape(kbID, versionID)
 	if !known {
 		return fmt.Errorf("%w: version %d's index shape is unknown on this node",
 			stratumerrors.ErrInvalidArgument, versionID)
 	}
-	if graphFree {
-		return fmt.Errorf("%w: version %d is graph-free; that artifact is edited in place, not rebuilt",
+	if removable {
+		return fmt.Errorf("%w: version %d is removable; that artifact is edited in place, not rebuilt",
 			stratumerrors.ErrInvalidArgument, versionID)
 	}
 	if im.vectorIndexClient == nil {
 		return errors.New("index: gc: no vecstore client is wired on this node")
 	}
 
-	im.setMaintenance(key, true)
+	if !im.setMaintenance(key, true) {
+		return stratumerrors.ErrIndexMaintenance
+	}
 	defer im.setMaintenance(key, false)
 
-	if _, err := im.build(ctx, kbID, versionID, false /* graphFree */, true /* skipReuse */); err != nil {
+	size, err := im.build(ctx, kbID, versionID, false, true)
+	if err != nil {
 		return fmt.Errorf("index: gc: graphed rebuild: %w", err)
 	}
+	im.accountRewrite(key, size)
+	im.dropEvicted([]indexKey{key})
 	return nil
 }
 
@@ -311,26 +313,18 @@ func (im *IndexManagerImpl) BlockedCollections() []GCPressure {
 	return out
 }
 
-// collectGraphFree reopens a sealed GRAPH-FREE artifact, drops the dead vectors
-// and reseals it.
+// collectRemovable edits a flat or IVF snapshot inside the maintenance window.
+// The IVF centroid graph stays intact while inverted lists lose dead labels.
 //
-// Graph-free only: faiss can remove from the IndexFlatCodes family but not from
-// HNSW (§8.6c's verification table), and a graphed artifact's collection is a full
-// rebuild instead (§8.6(d) phase 3). The shape check happens BEFORE the reopen, so
-// a graphed version is never even taken out of service.
-//
-// Failure is safe by construction. `Save` is the only step that makes the new
-// artifact visible, and it is atomic (.tmp + rename + CRC32), so an error before
-// it leaves the previous artifact exactly as it was — "it did not get collected
-// this time", not "it is broken now". The version IS out of service on this node
-// for the duration (see Search / ErrIndexMaintenance); that is why the caller
-// checked the serving count first, and why the flag is cleared on every path out.
-func (im *IndexManagerImpl) collectGraphFree(ctx context.Context, kbID string, versionID int64, dead []string) error {
+// Save publishes two files with separate renames. A crash between them leaves
+// a torn pair that discovery rejects by CRC so reconciliation can rebuild it.
+// Maintenance keeps local queries out until sealing or rollback finishes.
+func (im *IndexManagerImpl) collectRemovable(ctx context.Context, kbID string, versionID int64, dead []string) error {
 	key := indexKey{kbID, versionID}
 
-	graphFree, known := im.shapeGraphFree(kbID, versionID)
-	if !known || !graphFree {
-		return fmt.Errorf("%w: version %d is not known to be graph-free on this node, refusing to reopen it",
+	removable, known := im.removableShape(kbID, versionID)
+	if !known || !removable {
+		return fmt.Errorf("%w: version %d is not known to be removable on this node, refusing to reopen it",
 			stratumerrors.ErrInvalidArgument, versionID)
 	}
 	// Both checks above are "may I do this", and they come before the reopen: a
@@ -339,12 +333,25 @@ func (im *IndexManagerImpl) collectGraphFree(ctx context.Context, kbID string, v
 		return errors.New("index: gc: no vecstore client is wired on this node")
 	}
 
-	im.setMaintenance(key, true)
+	if !im.setMaintenance(key, true) {
+		return stratumerrors.ErrIndexMaintenance
+	}
 	defer im.setMaintenance(key, false)
 
+	kb, err := im.buildMetadata(ctx, kbID)
+	if err != nil {
+		return err
+	}
+	metric := snapshotMetric(kb)
+	sealed := false
+	defer func() {
+		if !sealed {
+			im.abortRewrite(key, metric)
+		}
+	}()
 	path := im.indexPath(kbID, versionID)
 	if _, err := im.vectorIndexClient.LoadForAppend(ctx, &vecstorepb.LoadIndexForAppendRequest{
-		KbId: kbID, VersionId: versionID, Path: path,
+		KbId: kbID, VersionId: versionID, Path: path, ExpectedMetric: &metric,
 	}); err != nil {
 		return fmt.Errorf("index: gc: LoadForAppend: %w", err)
 	}
@@ -353,11 +360,13 @@ func (im *IndexManagerImpl) collectGraphFree(ctx context.Context, kbID string, v
 	if _, err := im.removeDeadChunks(ctx, kbID, versionID, dead); err != nil {
 		return fmt.Errorf("index: gc: RemoveChunks: %w", err)
 	}
-	if _, err := im.vectorIndexClient.Save(ctx, &vecstorepb.SaveIndexRequest{
-		KbId: kbID, VersionId: versionID, Path: path,
-	}); err != nil {
+	size, err := im.saveToDisk(ctx, kbID, versionID)
+	if err != nil {
 		return fmt.Errorf("index: gc: Save: %w", err)
 	}
+	sealed = true
+	im.accountRewrite(key, size)
+	im.dropEvicted([]indexKey{key})
 	return nil
 }
 
@@ -392,5 +401,19 @@ func (im *IndexManagerImpl) notifyArtifactRewritten(kbID string, versionID int64
 			im.logger.Warn("index: gc: artifact-changed notification failed; replicas keep the previous artifact",
 				zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(err))
 		}
+	}
+}
+
+func (im *IndexManagerImpl) accountRewrite(key indexKey, size int64) {
+	if size <= 0 {
+		return
+	}
+	im.persistSizeSidecar(key.kbID, key.versionID, size)
+	im.mu.Lock()
+	defer im.mu.Unlock()
+	delete(im.builtGraphFree, key)
+	if im.loaded[key] != nil {
+		im.loadedBytes += size - im.sizeByKey[key]
+		im.sizeByKey[key] = size
 	}
 }

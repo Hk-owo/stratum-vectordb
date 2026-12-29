@@ -36,6 +36,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	pb "stratum/api/proto/stratum"
@@ -82,6 +83,7 @@ func freeLoopbackAddr(t *testing.T) string {
 func startVecstoreServerForTest(t *testing.T, indexDirs ...string) (addr string) {
 	t.Helper()
 	binPath := vecstoreServerBin(t)
+	t.Setenv("STRATUM_VECSTORE_REMOVE_TOKEN", "integration-test-only")
 
 	addr = freeLoopbackAddr(t)
 	dbDir := t.TempDir()
@@ -1647,4 +1649,20 @@ func stalledLocally(n *realNode, kbID string, versionID int64) (bool, string) {
 	}
 	return true, fmt.Sprintf("cursor=%d already covers v%d but its versiondoc is empty, "+
 		"so EnsureIndex will never fetch it again", cursor, versionID)
+}
+
+func TestRemoveChunksRejectsWrongStorageToken(t *testing.T) {
+	addr := startVecstoreServerForTest(t)
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctx = metadata.AppendToOutgoingContext(ctx, "x-stratum-remove-token", "incorrect")
+	_, err = vecstorepb.NewVectorIndexServiceClient(conn).RemoveChunks(ctx, &vecstorepb.RemoveChunksRequest{KbId: "kb", VersionId: 1})
+	if status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("wrong token: %v", err)
+	}
 }

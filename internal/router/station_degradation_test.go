@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -12,10 +13,14 @@ import (
 // stubQueryClient answers Query and nothing else, which is the whole interface.
 type stubQueryClient struct {
 	pb.QueryServiceClient
-	resp *pb.QueryResponse
+	resp    *pb.QueryResponse
+	capture func(*pb.QueryRequest)
 }
 
-func (s stubQueryClient) Query(context.Context, *pb.QueryRequest, ...grpc.CallOption) (*pb.QueryResponse, error) {
+func (s stubQueryClient) Query(_ context.Context, req *pb.QueryRequest, _ ...grpc.CallOption) (*pb.QueryResponse, error) {
+	if s.capture != nil {
+		s.capture(req)
+	}
 	return s.resp, nil
 }
 
@@ -148,4 +153,24 @@ func TestAdminServer_HealthCheckCarriesTheStorageDiagnosis(t *testing.T) {
 		check(t, station("ok", &degradationVerdict{}), "ok")
 		check(t, station("ok", nil), "ok")
 	})
+}
+
+func TestQueryServerForwardsThresholdToLegacyStorage(t *testing.T) {
+	station := queryStation(t, nil, nil)
+	var forwarded *pb.QueryRequest
+	station.r.querys[0] = stubQueryClient{resp: &pb.QueryResponse{}, capture: func(req *pb.QueryRequest) { forwarded = req }}
+	zero := float32(0)
+	for _, threshold := range []*float32{nil, &zero} {
+		req := &pb.QueryRequest{KnowledgeBaseId: "kb", Threshold: threshold}
+		if _, err := station.Query(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		want := float32(math.Inf(-1))
+		if threshold != nil {
+			want = *threshold
+		}
+		if forwarded.Threshold == nil || forwarded.GetThreshold() != want || req.Threshold != threshold {
+			t.Fatalf("forwarded %v, want %v", forwarded, want)
+		}
+	}
 }

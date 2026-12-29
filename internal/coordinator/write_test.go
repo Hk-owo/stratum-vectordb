@@ -577,39 +577,49 @@ func (r *testRaftNode) GetClusterStatus(_ context.Context) (types.ClusterStatus,
 
 // === Tests ===
 
-func TestWriteCoordinator_AddDocuments(t *testing.T) {
-	ds := newTestDocStore()
-	cdm := newTestChunkDocMapper()
-	vdl := newTestVersionDocList()
-	cs := newTestChunkStore()
-	ec := &testEmbedClient{}
-	im := newTestIndexManager()
-	rn := newTestRaftNode()
-	w := wal.NewMockWAL()
-	chunkBF := bloom.NewMockBloomFilter()
-	splitter := &mockSplitter{windowSize: 100, overlapSize: 20}
+type writeFixture struct {
+	*WriteCoordinatorImpl
+	docs     *testDocStore
+	mappings *testChunkDocMapper
+	versions *testVersionDocList
+	chunks   *testChunkStore
+	index    *testIndexManager
+	raft     *testRaftNode
+	log      *wal.MockWAL
+}
 
-	// Pre-create KB in RaftNode
-	rn.ProposeCreateKB(context.Background(), types.KnowledgeBaseMeta{
-		KBID: "kb-1", Name: "test",
-		ChunkWindowSize: 100, ChunkOverlapSize: 20,
+func newWriteFixture(t *testing.T) *writeFixture {
+	t.Helper()
+	return configuredWriteFixture(t, nil)
+}
+
+func configuredWriteFixture(t *testing.T, configure func(*WriteCoordinatorConfig)) *writeFixture {
+	t.Helper()
+	f := &writeFixture{
+		docs: newTestDocStore(), mappings: newTestChunkDocMapper(), versions: newTestVersionDocList(),
+		chunks: newTestChunkStore(), index: newTestIndexManager(), raft: newTestRaftNode(), log: wal.NewMockWAL(),
+	}
+	if err := f.raft.ProposeCreateKB(t.Context(), types.KnowledgeBaseMeta{
+		KBID: "kb-1", Name: "test", ChunkWindowSize: 100, ChunkOverlapSize: 20,
 		EmbedConfig: types.EmbedConfig{ServiceAddr: "emb:8080", ModelID: "m1"},
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := WriteCoordinatorConfig{
+		MaxRetries: 2, RetryBaseIntervalMS: 10, WAL: f.log, RaftNode: f.raft,
+		Splitter: &mockSplitter{windowSize: 100, overlapSize: 20}, EmbedClient: &testEmbedClient{},
+		ChunkBloom: bloom.NewMockBloomFilter(), ChunkStore: f.chunks, ChunkDocMapper: f.mappings,
+		DocStore: f.docs, VersionDocList: f.versions, IndexManager: f.index,
+	}
+	if configure != nil {
+		configure(&cfg)
+	}
+	f.WriteCoordinatorImpl = NewWriteCoordinatorImpl(cfg)
+	return f
+}
 
-	coord := NewWriteCoordinatorImpl(WriteCoordinatorConfig{
-		MaxRetries:          2,
-		RetryBaseIntervalMS: 10,
-		WAL:                 w,
-		RaftNode:            rn,
-		Splitter:            splitter,
-		EmbedClient:         ec,
-		ChunkBloom:          chunkBF,
-		ChunkStore:          cs,
-		ChunkDocMapper:      cdm,
-		DocStore:            ds,
-		VersionDocList:      vdl,
-		IndexManager:        im,
-	})
+func TestWriteCoordinator_AddDocuments(t *testing.T) {
+	coord := newWriteFixture(t)
 
 	changes := []types.DocChange{
 		{Op: types.ChangeOpAdd, DocID: "doc-1", Content: "hello world this is a test document"},
@@ -625,22 +635,22 @@ func TestWriteCoordinator_AddDocuments(t *testing.T) {
 	}
 
 	// DocStore should have entries for both docs
-	if ds.count() < 2 {
-		t.Errorf("expected at least 2 doc store entries, got %d", ds.count())
+	if coord.docs.count() < 2 {
+		t.Errorf("expected at least 2 doc store entries, got %d", coord.docs.count())
 	}
 
 	// ChunkDocMapper should have mappings
-	if cdm.forwardCount() == 0 {
+	if coord.mappings.forwardCount() == 0 {
 		t.Error("expected chunk-doc mappings")
 	}
 
 	// VersionDocList should have entries
-	if vdl.count() < 2 {
-		t.Errorf("expected at least 2 version doc entries, got %d", vdl.count())
+	if coord.versions.count() < 2 {
+		t.Errorf("expected at least 2 version doc entries, got %d", coord.versions.count())
 	}
 
 	// ChunkStore should have chunks written
-	if cs.writtenCount() == 0 {
+	if coord.chunks.writtenCount() == 0 {
 		t.Error("expected chunks to be written to chunk store")
 	}
 
@@ -648,43 +658,13 @@ func TestWriteCoordinator_AddDocuments(t *testing.T) {
 	// makes a version durable, it does not make it worth building. The version is
 	// built when something asks for it — the active-version pre-build, a query, or
 	// an explicit warm-up — and §8.4 owner sharding then decides which node does it.
-	if im.triggeredCount() != 0 {
-		t.Errorf("TriggerBuild calls = %d, want 0: a write must not build an index", im.triggeredCount())
+	if coord.index.triggeredCount() != 0 {
+		t.Errorf("TriggerBuild calls = %d, want 0: a write must not build an index", coord.index.triggeredCount())
 	}
 }
 
 func TestWriteCoordinator_ChunkDedup(t *testing.T) {
-	ds := newTestDocStore()
-	cdm := newTestChunkDocMapper()
-	vdl := newTestVersionDocList()
-	cs := newTestChunkStore()
-	ec := &testEmbedClient{}
-	im := newTestIndexManager()
-	rn := newTestRaftNode()
-	w := wal.NewMockWAL()
-	chunkBF := bloom.NewMockBloomFilter()
-	splitter := &mockSplitter{windowSize: 100, overlapSize: 20}
-
-	rn.ProposeCreateKB(context.Background(), types.KnowledgeBaseMeta{
-		KBID: "kb-1", Name: "test",
-		ChunkWindowSize: 100, ChunkOverlapSize: 20,
-		EmbedConfig: types.EmbedConfig{ServiceAddr: "emb:8080", ModelID: "m1"},
-	})
-
-	coord := NewWriteCoordinatorImpl(WriteCoordinatorConfig{
-		MaxRetries:          2,
-		RetryBaseIntervalMS: 10,
-		WAL:                 w,
-		RaftNode:            rn,
-		Splitter:            splitter,
-		EmbedClient:         ec,
-		ChunkBloom:          chunkBF,
-		ChunkStore:          cs,
-		ChunkDocMapper:      cdm,
-		DocStore:            ds,
-		VersionDocList:      vdl,
-		IndexManager:        im,
-	})
+	coord := newWriteFixture(t)
 
 	// Write the same content twice
 	changes := []types.DocChange{
@@ -695,7 +675,7 @@ func TestWriteCoordinator_ChunkDedup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first Execute failed: %v", err)
 	}
-	firstWrites := cs.writtenCount()
+	firstWrites := coord.chunks.writtenCount()
 
 	// Write again with a different doc ID but same content
 	changes = []types.DocChange{
@@ -710,48 +690,18 @@ func TestWriteCoordinator_ChunkDedup(t *testing.T) {
 	// The chunk ID is computed from content + model ID, so same content = same chunk.
 	// For the second write, the bloom filter should return true and ChunkStore.Exists
 	// should confirm the chunk is already there — no new write needed.
-	if cs.writtenCount() != firstWrites {
+	if coord.chunks.writtenCount() != firstWrites {
 		t.Errorf("expected no new chunk writes for dedup content (first=%d, total=%d)",
-			firstWrites, cs.writtenCount())
+			firstWrites, coord.chunks.writtenCount())
 	}
 	// Exists should have been called for the duplicate chunk.
-	if len(cs.existsCalls) == 0 {
+	if len(coord.chunks.existsCalls) == 0 {
 		t.Error("expected ChunkStore.Exists to confirm dedup chunk presence")
 	}
 }
 
 func TestWriteCoordinator_DeleteDocument(t *testing.T) {
-	ds := newTestDocStore()
-	cdm := newTestChunkDocMapper()
-	vdl := newTestVersionDocList()
-	cs := newTestChunkStore()
-	ec := &testEmbedClient{}
-	im := newTestIndexManager()
-	rn := newTestRaftNode()
-	w := wal.NewMockWAL()
-	chunkBF := bloom.NewMockBloomFilter()
-	splitter := &mockSplitter{windowSize: 100, overlapSize: 20}
-
-	rn.ProposeCreateKB(context.Background(), types.KnowledgeBaseMeta{
-		KBID: "kb-1", Name: "test",
-		ChunkWindowSize: 100, ChunkOverlapSize: 20,
-		EmbedConfig: types.EmbedConfig{ServiceAddr: "emb:8080", ModelID: "m1"},
-	})
-
-	coord := NewWriteCoordinatorImpl(WriteCoordinatorConfig{
-		MaxRetries:          2,
-		RetryBaseIntervalMS: 10,
-		WAL:                 w,
-		RaftNode:            rn,
-		Splitter:            splitter,
-		EmbedClient:         ec,
-		ChunkBloom:          chunkBF,
-		ChunkStore:          cs,
-		ChunkDocMapper:      cdm,
-		DocStore:            ds,
-		VersionDocList:      vdl,
-		IndexManager:        im,
-	})
+	coord := newWriteFixture(t)
 
 	// Add a document
 	_, err := coord.Execute(context.Background(), "kb-1", 0, []types.DocChange{
@@ -771,14 +721,14 @@ func TestWriteCoordinator_DeleteDocument(t *testing.T) {
 
 	// Assert: tombstone exists in DocStore for version 2.
 	// nil value means tombstone (DELETE) — the doc should not be visible.
-	val, err := ds.ReadAt(context.Background(), "kb-1", "doc-1", 2)
+	val, err := coord.docs.ReadAt(context.Background(), "kb-1", "doc-1", 2)
 	if err == nil && len(val) > 0 {
 		t.Errorf("expected empty content (tombstone) for deleted doc, got: %q", string(val))
 	}
 	// If err indicates "not found", that's also acceptable for a tombstone.
 
 	// Assert: doc-1 should NOT be in version 2's doc list.
-	docs, err := vdl.ListDocIDs(context.Background(), "kb-1", 2)
+	docs, err := coord.versions.ListDocIDs(context.Background(), "kb-1", 2)
 	if err != nil {
 		t.Fatalf("ListDocIDs failed: %v", err)
 	}
@@ -789,129 +739,8 @@ func TestWriteCoordinator_DeleteDocument(t *testing.T) {
 	}
 }
 
-func TestWriteCoordinator_WALCommit(t *testing.T) {
-	w := wal.NewMockWAL()
-	ds := newTestDocStore()
-	cdm := newTestChunkDocMapper()
-	vdl := newTestVersionDocList()
-	cs := newTestChunkStore()
-	ec := &testEmbedClient{}
-	im := newTestIndexManager()
-	rn := newTestRaftNode()
-	chunkBF := bloom.NewMockBloomFilter()
-	splitter := &mockSplitter{windowSize: 100, overlapSize: 20}
-
-	rn.ProposeCreateKB(context.Background(), types.KnowledgeBaseMeta{
-		KBID: "kb-1", Name: "test",
-		ChunkWindowSize: 100, ChunkOverlapSize: 20,
-		EmbedConfig: types.EmbedConfig{ServiceAddr: "emb:8080", ModelID: "m1"},
-	})
-
-	coord := NewWriteCoordinatorImpl(WriteCoordinatorConfig{
-		MaxRetries:          2,
-		RetryBaseIntervalMS: 10,
-		WAL:                 w,
-		RaftNode:            rn,
-		Splitter:            splitter,
-		EmbedClient:         ec,
-		ChunkBloom:          chunkBF,
-		ChunkStore:          cs,
-		ChunkDocMapper:      cdm,
-		DocStore:            ds,
-		VersionDocList:      vdl,
-		IndexManager:        im,
-	})
-
-	_, err := coord.Execute(context.Background(), "kb-1", 0, []types.DocChange{
-		{Op: types.ChangeOpAdd, DocID: "doc-1", Content: "test content"},
-	}, "")
-	if err != nil {
-		t.Fatalf("Execute failed: %v", err)
-	}
-
-	// Recover should return no pending records (COMMIT was written)
-	records, err := w.Recover(context.Background())
-	if err != nil {
-		t.Fatalf("Recover failed: %v", err)
-	}
-	if len(records) != 0 {
-		t.Errorf("expected 0 pending records after Commit, got %d", len(records))
-	}
-}
-
-func TestWriteCoordinator_CrashBeforeRaftPropose(t *testing.T) {
-	w := wal.NewMockWAL()
-	w.WriteBegin(context.Background(), "", 0, nil)
-
-	records, err := w.Recover(context.Background())
-	if err != nil {
-		t.Fatalf("Recover failed: %v", err)
-	}
-	if len(records) != 0 {
-		t.Errorf("expected 0 pending records for BEGIN-only, got %d", len(records))
-	}
-}
-
-func TestWriteCoordinator_CrashAfterRaftBeforeCommit(t *testing.T) {
-	w := wal.NewMockWAL()
-	w.WriteBegin(context.Background(), "", 0, nil)
-	w.WriteVersionID(context.Background(), "", 5)
-
-	records, err := w.Recover(context.Background())
-	if err != nil {
-		t.Fatalf("Recover failed: %v", err)
-	}
-	if len(records) != 1 {
-		t.Fatalf("expected 1 pending record, got %d", len(records))
-	}
-	if records[0].Type != types.PendingRecordTypeVersionWrite {
-		t.Errorf("expected VersionWrite type, got %v", records[0].Type)
-	}
-	if records[0].VersionID != 5 {
-		t.Errorf("expected versionID=5, got %d", records[0].VersionID)
-	}
-}
-
 func TestWriteCoordinator_CommitLeavesNoBuildBehind(t *testing.T) {
-	// What this used to check: the write path's stage 6 (IndexManager.TriggerBuild)
-	// is asynchronous, so a crash right after the WAL COMMIT could lose it, and
-	// recovery was expected to call it on restart.
-	//
-	// There is no stage 6 to lose any more. §8.6(b) made the build demand-driven,
-	// so the WAL commit IS the end of a write's obligations — the documents are
-	// durable and the version is built when someone needs it. What this pins now is
-	// that the commit does not leave a build behind it.
-	w := wal.NewMockWAL()
-	ds := newTestDocStore()
-	cdm := newTestChunkDocMapper()
-	vdl := newTestVersionDocList()
-	cs := newTestChunkStore()
-	ec := &testEmbedClient{}
-	im := newTestIndexManager()
-	rn := newTestRaftNode()
-	chunkBF := bloom.NewMockBloomFilter()
-	splitter := &mockSplitter{windowSize: 100, overlapSize: 20}
-
-	rn.ProposeCreateKB(context.Background(), types.KnowledgeBaseMeta{
-		KBID: "kb-1", Name: "test",
-		ChunkWindowSize: 100, ChunkOverlapSize: 20,
-		EmbedConfig: types.EmbedConfig{ServiceAddr: "emb:8080", ModelID: "m1"},
-	})
-
-	coord := NewWriteCoordinatorImpl(WriteCoordinatorConfig{
-		MaxRetries:          2,
-		RetryBaseIntervalMS: 10,
-		WAL:                 w,
-		RaftNode:            rn,
-		Splitter:            splitter,
-		EmbedClient:         ec,
-		ChunkBloom:          chunkBF,
-		ChunkStore:          cs,
-		ChunkDocMapper:      cdm,
-		DocStore:            ds,
-		VersionDocList:      vdl,
-		IndexManager:        im,
-	})
+	coord := newWriteFixture(t)
 
 	// A complete write.
 	_, err := coord.Execute(context.Background(), "kb-1", 0, []types.DocChange{
@@ -921,13 +750,13 @@ func TestWriteCoordinator_CommitLeavesNoBuildBehind(t *testing.T) {
 		t.Fatalf("Execute failed: %v", err)
 	}
 
-	// And the write did not ask for one.
-	if im.triggeredCount() != 0 {
-		t.Errorf("TriggerBuild calls = %d, want 0: the write path builds nothing", im.triggeredCount())
+	// Index building is demand-driven, even after a successful write.
+	if coord.index.triggeredCount() != 0 {
+		t.Errorf("TriggerBuild calls = %d, want 0: the write path builds nothing", coord.index.triggeredCount())
 	}
 
 	// WAL should be clean (COMMIT + no pending).
-	records, err := w.Recover(context.Background())
+	records, err := coord.log.Recover(context.Background())
 	if err != nil {
 		t.Fatalf("Recover failed: %v", err)
 	}
@@ -937,37 +766,7 @@ func TestWriteCoordinator_CommitLeavesNoBuildBehind(t *testing.T) {
 }
 
 func TestWriteCoordinator_UpdateDocument(t *testing.T) {
-	ds := newTestDocStore()
-	cdm := newTestChunkDocMapper()
-	vdl := newTestVersionDocList()
-	cs := newTestChunkStore()
-	ec := &testEmbedClient{}
-	im := newTestIndexManager()
-	rn := newTestRaftNode()
-	w := wal.NewMockWAL()
-	chunkBF := bloom.NewMockBloomFilter()
-	splitter := &mockSplitter{windowSize: 100, overlapSize: 20}
-
-	rn.ProposeCreateKB(context.Background(), types.KnowledgeBaseMeta{
-		KBID: "kb-1", Name: "test",
-		ChunkWindowSize: 100, ChunkOverlapSize: 20,
-		EmbedConfig: types.EmbedConfig{ServiceAddr: "emb:8080", ModelID: "m1"},
-	})
-
-	coord := NewWriteCoordinatorImpl(WriteCoordinatorConfig{
-		MaxRetries:          2,
-		RetryBaseIntervalMS: 10,
-		WAL:                 w,
-		RaftNode:            rn,
-		Splitter:            splitter,
-		EmbedClient:         ec,
-		ChunkBloom:          chunkBF,
-		ChunkStore:          cs,
-		ChunkDocMapper:      cdm,
-		DocStore:            ds,
-		VersionDocList:      vdl,
-		IndexManager:        im,
-	})
+	coord := newWriteFixture(t)
 
 	// Add a document
 	_, err := coord.Execute(context.Background(), "kb-1", 0, []types.DocChange{
@@ -986,7 +785,7 @@ func TestWriteCoordinator_UpdateDocument(t *testing.T) {
 	}
 
 	// Read back the updated content at version 2.
-	val, err := ds.ReadAt(context.Background(), "kb-1", "doc-1", 2)
+	val, err := coord.docs.ReadAt(context.Background(), "kb-1", "doc-1", 2)
 	if err != nil {
 		t.Fatalf("ReadAt failed: %v", err)
 	}
@@ -995,7 +794,7 @@ func TestWriteCoordinator_UpdateDocument(t *testing.T) {
 	}
 
 	// The original content should still be visible at version 1.
-	val, err = ds.ReadAt(context.Background(), "kb-1", "doc-1", 1)
+	val, err = coord.docs.ReadAt(context.Background(), "kb-1", "doc-1", 1)
 	if err != nil {
 		t.Fatalf("ReadAt v1 failed: %v", err)
 	}
@@ -1057,30 +856,8 @@ var _ WriteCoordinator = (*WriteCoordinatorImpl)(nil)
 // digest into the Raft metadata, matching what any follower would recompute
 // from the versiondoc store.
 func TestWriteCoordinator_ProposesVersionSummary(t *testing.T) {
-	ds := newTestDocStore()
-	cdm := newTestChunkDocMapper()
-	vdl := newTestVersionDocList()
-	cs := newTestChunkStore()
-	ec := &testEmbedClient{}
-	im := newTestIndexManager()
-	rn := newTestRaftNode()
-	w := wal.NewMockWAL()
-	chunkBF := bloom.NewMockBloomFilter()
-	splitter := &mockSplitter{windowSize: 100, overlapSize: 20}
-
-	ctx := context.Background()
-	rn.ProposeCreateKB(ctx, types.KnowledgeBaseMeta{
-		KBID: "kb-1", Name: "test",
-		ChunkWindowSize: 100, ChunkOverlapSize: 20,
-		EmbedConfig: types.EmbedConfig{ServiceAddr: "emb:8080", ModelID: "m1"},
-	})
-
-	coord := NewWriteCoordinatorImpl(WriteCoordinatorConfig{
-		MaxRetries: 2, RetryBaseIntervalMS: 10,
-		WAL: w, RaftNode: rn, Splitter: splitter, EmbedClient: ec,
-		ChunkBloom: chunkBF, ChunkStore: cs, ChunkDocMapper: cdm,
-		DocStore: ds, VersionDocList: vdl, IndexManager: im,
-	})
+	coord := newWriteFixture(t)
+	ctx := t.Context()
 
 	changes := []types.DocChange{
 		{Op: types.ChangeOpAdd, DocID: "doc-1", Content: "hello world this is a test document"},
@@ -1093,15 +870,15 @@ func TestWriteCoordinator_ProposesVersionSummary(t *testing.T) {
 
 	// The committed digest must equal the hash of the version's full
 	// document set as stored in versiondoc.
-	stored, err := vdl.ListDocIDs(ctx, "kb-1", versionID)
+	stored, err := coord.versions.ListDocIDs(ctx, "kb-1", versionID)
 	if err != nil {
 		t.Fatalf("ListDocIDs: %v", err)
 	}
 	want := stratumync.ComputeDocIDSetHash(stored)
 
-	rn.mu.Lock()
-	got := rn.versions[versionID].DocIDSetHash
-	rn.mu.Unlock()
+	coord.raft.mu.Lock()
+	got := coord.raft.versions[versionID].DocIDSetHash
+	coord.raft.mu.Unlock()
 	if got != want {
 		t.Errorf("committed digest = %q, want %q (from versiondoc set %v)", got, want, stored)
 	}
@@ -1111,38 +888,8 @@ func TestWriteCoordinator_ProposesVersionSummary(t *testing.T) {
 }
 
 func TestWriteCoordinator_ReplayVersionStorageWrites(t *testing.T) {
-	ctx := context.Background()
-	ds := newTestDocStore()
-	cdm := newTestChunkDocMapper()
-	vdl := newTestVersionDocList()
-	cs := newTestChunkStore()
-	ec := &testEmbedClient{}
-	im := newTestIndexManager()
-	rn := newTestRaftNode()
-	w := wal.NewMockWAL()
-	chunkBF := bloom.NewMockBloomFilter()
-	splitter := &mockSplitter{windowSize: 100, overlapSize: 20}
-
-	rn.ProposeCreateKB(ctx, types.KnowledgeBaseMeta{
-		KBID: "kb-1", Name: "test",
-		ChunkWindowSize: 100, ChunkOverlapSize: 20,
-		EmbedConfig: types.EmbedConfig{ServiceAddr: "emb:8080", ModelID: "m1"},
-	})
-
-	coord := NewWriteCoordinatorImpl(WriteCoordinatorConfig{
-		MaxRetries:          2,
-		RetryBaseIntervalMS: 10,
-		WAL:                 w,
-		RaftNode:            rn,
-		Splitter:            splitter,
-		EmbedClient:         ec,
-		ChunkBloom:          chunkBF,
-		ChunkStore:          cs,
-		ChunkDocMapper:      cdm,
-		DocStore:            ds,
-		VersionDocList:      vdl,
-		IndexManager:        im,
-	})
+	coord := newWriteFixture(t)
+	ctx := t.Context()
 
 	// Parent version exists (fully committed).
 	if _, err := coord.Execute(ctx, "kb-1", 0, []types.DocChange{
@@ -1154,12 +901,12 @@ func TestWriteCoordinator_ReplayVersionStorageWrites(t *testing.T) {
 	// Simulate a crash after Raft apply but before storage writes: the
 	// version exists in the state machine (PENDING) but nothing was
 	// written to the storage layer yet.
-	versionID, err := rn.ProposeCreateVersion(ctx, "kb-1", 1)
+	versionID, err := coord.raft.ProposeCreateVersion(ctx, "kb-1", 1)
 	if err != nil {
 		t.Fatalf("ProposeCreateVersion (crash point): %v", err)
 	}
 
-	recordsBefore := w.RecordCount()
+	recordsBefore := coord.log.RecordCount()
 
 	changes := []types.DocChange{
 		{Op: types.ChangeOpAdd, DocID: "doc-a", Content: "content A"},
@@ -1171,12 +918,12 @@ func TestWriteCoordinator_ReplayVersionStorageWrites(t *testing.T) {
 
 	// Replay must not write a new BEGIN or VERSION_ID record — only the
 	// COMMIT (one new record).
-	if got := w.RecordCount() - recordsBefore; got != 1 {
+	if got := coord.log.RecordCount() - recordsBefore; got != 1 {
 		t.Errorf("replay wrote %d new WAL records, want exactly 1 (COMMIT)", got)
 	}
 
 	// Storage writes must have landed.
-	docs, err := vdl.ListDocIDs(ctx, "kb-1", versionID)
+	docs, err := coord.versions.ListDocIDs(ctx, "kb-1", versionID)
 	if err != nil {
 		t.Fatalf("ListDocIDs: %v", err)
 	}
@@ -1189,20 +936,20 @@ func TestWriteCoordinator_ReplayVersionStorageWrites(t *testing.T) {
 			t.Errorf("version %d doc set missing %q (got %v)", versionID, want, docs)
 		}
 	}
-	if _, err := ds.ReadAt(ctx, "kb-1", "doc-a", versionID); err != nil {
+	if _, err := coord.docs.ReadAt(ctx, "kb-1", "doc-a", versionID); err != nil {
 		t.Errorf("doc-a content missing after replay: %v", err)
 	}
 
 	// Neither the parent write nor the replay builds anything (§8.6b). Replay in
 	// particular must not: it runs once per version per restart, which is the last
 	// place an eager build belongs.
-	if im.triggeredCount() != 0 {
-		t.Errorf("TriggerBuild calls = %d, want 0: neither a write nor a replay builds", im.triggeredCount())
+	if coord.index.triggeredCount() != 0 {
+		t.Errorf("TriggerBuild calls = %d, want 0: neither a write nor a replay builds", coord.index.triggeredCount())
 	}
 
 	// The WAL must now consider the version committed (no pending
 	// VersionWrite record for it).
-	pending, err := w.Recover(ctx)
+	pending, err := coord.log.Recover(ctx)
 	if err != nil {
 		t.Fatalf("Recover: %v", err)
 	}

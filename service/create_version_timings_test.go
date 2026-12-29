@@ -8,6 +8,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	pb "stratum/api/proto/stratum"
+	"stratum/testutil"
 )
 
 // TestKnowledgeBaseService_CreateVersionReportsStageTimings pins stage 2's line:
@@ -49,11 +50,7 @@ func TestKnowledgeBaseService_CreateVersionReportsStageTimings(t *testing.T) {
 		t.Fatalf("CreateVersion: %v", err)
 	}
 
-	entry, ok := createVersionTimingsEntry(logs, "service: create version timings")
-	if !ok {
-		t.Fatalf("no create-version timings line was emitted; got %v", createVersionLogMessages(logs))
-	}
-	fields := entry.ContextMap()
+	fields := testutil.LogFields(t, logs, "service: create version timings")
 	if got := fields["kb_id"]; got != createResp.KnowledgeBaseId {
 		t.Errorf("kb_id = %v, want %q", got, createResp.KnowledgeBaseId)
 	}
@@ -103,28 +100,8 @@ func TestKnowledgeBaseService_CreateVersionReportsTimingsWhenRefused(t *testing.
 		t.Fatal("a failing write must return an error")
 	}
 
-	entry, ok := createVersionTimingsEntry(logs, "service: create version timings")
-	if !ok {
-		t.Fatalf("no create-version timings line was emitted; got %v", createVersionLogMessages(logs))
-	}
-	if got := entry.ContextMap()["version_id"]; got != int64(0) {
+	fields := testutil.LogFields(t, logs, "service: create version timings")
+	if got := fields["version_id"]; got != int64(0) {
 		t.Errorf("version_id = %v, want 0 when no version was allocated", got)
 	}
-}
-
-func createVersionTimingsEntry(logs *observer.ObservedLogs, message string) (observer.LoggedEntry, bool) {
-	for _, entry := range logs.All() {
-		if entry.Message == message {
-			return entry, true
-		}
-	}
-	return observer.LoggedEntry{}, false
-}
-
-func createVersionLogMessages(logs *observer.ObservedLogs) []string {
-	var out []string
-	for _, entry := range logs.All() {
-		out = append(out, entry.Message)
-	}
-	return out
 }

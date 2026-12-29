@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/metadata"
 	"os"
 	"path/filepath"
 	"sort"
@@ -184,21 +185,28 @@ func (im *IndexManagerImpl) removeIfStale(dir, kbID string, e os.DirEntry, now t
 		zap.Duration("age", age), zap.Duration("timeout", timeout))
 }
 
-// removeDeadChunks asks the vecstore to drop these chunks' vectors and reports
-// how many it actually removed. Only a graph-free index supports it (faiss
-// compacts IndexFlatCodes but cannot repair an HNSW graph) and only while the
-// build is open — the vecstore answers FailedPrecondition otherwise, which the
-// caller turns into a fallback to a full rebuild.
+// Both IVF and flat snapshots can remove chunks while reopened. Keep
+// batches below the RPC limit even for large deletion-only versions.
 func (im *IndexManagerImpl) removeDeadChunks(
 	ctx context.Context, kbID string, versionID int64, dead []string,
 ) (int64, error) {
-	resp, err := im.vectorIndexClient.RemoveChunks(ctx, &vecstorepb.RemoveChunksRequest{
-		KbId: kbID, VersionId: versionID, ChunkIds: dead,
-	})
-	if err != nil {
-		return 0, err
+	if token := os.Getenv("STRATUM_VECSTORE_REMOVE_TOKEN"); token != "" {
+		ctx = metadata.AppendToOutgoingContext(ctx, "x-stratum-remove-token", token)
 	}
-	return resp.GetRemoved(), nil
+	const batchIDs = maxBuildMessageBytes / 66 // SHA-256 hex + proto tag and length
+	var removed int64
+	for len(dead) > 0 {
+		n := min(batchIDs, len(dead))
+		resp, err := im.vectorIndexClient.RemoveChunks(ctx, &vecstorepb.RemoveChunksRequest{
+			KbId: kbID, VersionId: versionID, ChunkIds: dead[:n],
+		})
+		if err != nil {
+			return 0, err
+		}
+		removed += resp.GetRemoved()
+		dead = dead[n:]
+	}
+	return removed, nil
 }
 
 // fileExists reports whether path names an existing regular file.

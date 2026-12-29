@@ -556,14 +556,14 @@ func TestArch_NoInitSideEffects(t *testing.T) {
 }
 
 // TestArch_NoTestingImportInProduction guarantees production Go files never
-// import the standard "testing" package.
+// import testing or the shared test fixtures.
 func TestArch_NoTestingImportInProduction(t *testing.T) {
 	files := parseGoFiles(t, parser.ImportsOnly, false, "cmd", "client", "service", "internal")
 	for _, pf := range files {
 		for _, imp := range pf.file.Imports {
-			if importPathOf(imp) == "testing" {
+			if path := importPathOf(imp); path == "testing" || path == modulePrefix+"testutil" {
 				pos := pf.fset.Position(imp.Pos())
-				t.Errorf("%s:%d: 生产代码禁止引入 testing 包", pf.relPath, pos.Line)
+				t.Errorf("%s:%d: 生产代码禁止引入 %s 包", pf.relPath, pos.Line, path)
 			}
 		}
 	}

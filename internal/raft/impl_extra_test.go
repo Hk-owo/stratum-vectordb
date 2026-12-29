@@ -9,6 +9,7 @@ import (
 	stratumerrors "stratum/internal/errors"
 	"stratum/internal/types"
 	"stratum/internal/wal"
+	"stratum/testutil"
 )
 
 // TestRaftNodeImpl_ProposeMarkKBDeleting covers the KB lifecycle
@@ -186,7 +187,7 @@ func TestRaftNodeImpl_LocalSnapshotCompaction(t *testing.T) {
 		t.Fatalf("NewRaftNodeImpl: %v", err)
 	}
 	t.Cleanup(impl.Stop)
-	if !waitForCond(t, 2*time.Second, impl.raft.IsLeader) {
+	if !testutil.Eventually(2*time.Second, impl.raft.IsLeader) {
 		t.Fatalf("single-node RaftNodeImpl never became leader")
 	}
 
@@ -200,7 +201,7 @@ func TestRaftNodeImpl_LocalSnapshotCompaction(t *testing.T) {
 	}
 
 	// Give the compaction / snapshot round-trip time to complete.
-	if !waitForCond(t, 5*time.Second, func() bool {
+	if !testutil.Eventually(5*time.Second, func() bool {
 		kbs, err := impl.ListKnowledgeBases(ctx)
 		return err == nil && len(kbs) == n
 	}) {

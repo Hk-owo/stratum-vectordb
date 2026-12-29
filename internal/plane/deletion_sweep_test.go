@@ -69,7 +69,7 @@ func newSweepPlane(t *testing.T, store VersionTombstones, log DeletionLogSource)
 	return dp
 }
 
-func sweepMeta() MetadataLister { return &stubMetadata{} }
+func sweepMeta() MetadataLister { return &stubMeta{} }
 
 // No watermark means the node cannot be served incrementally, and must not be told
 // "you are up to date" either — it re-judges from the live chain and then aligns.
@@ -585,60 +585,36 @@ func TestLocalDataPlane_DeletionKnobsPreferConfiguration(t *testing.T) {
 	}
 }
 
-// The coordinator's OWN local write is the other way a deleted version comes back:
-// this node can be the coordinator, and its own write goes through
-// writeLocalTransaction. Refused BEFORE the WAL BEGIN, so nothing is written and
-// nothing is later committed for metadata that no longer exists.
-func TestLocalDataPlane_WriteVersionDataRefusesAVersionKnownDeleted(t *testing.T) {
-	store := tombstone.NewMemoryStore()
-	ctx := context.Background()
-	if err := store.NoteBatch(ctx, tombstone.SyncState{Epoch: "e", Seq: 1}, []tombstone.DeletedVersion{{Seq: 1, KBID: "kb-1", VersionID: 5}}); err != nil {
-		t.Fatalf("NoteBatch: %v", err)
-	}
-	tr := &tracer{}
-	dp := NewLocalDataPlane(LocalDataPlaneConfig{
-		IndexManager:      &stubIndexStore{},
-		WAL:               &stubWAL{t: tr},
-		Executor:          &stubExecutor{t: tr, docIDs: []string{"doc-1"}},
-		VersionTombstones: store,
-		Verify:            func(context.Context, string, int64) bool { return true },
-		Resolve:           func(context.Context, string, int64) (string, bool, error) { return "peer-a", true, nil },
-	})
+// Neither live dispatch nor recovery may start a WAL transaction for a deleted version.
+func TestLocalDataPlane_RejectDeletedWrite(t *testing.T) {
+	for _, op := range []string{"write", "resume"} {
+		t.Run(op, func(t *testing.T) {
+			store := tombstone.NewMemoryStore()
+			ctx := context.Background()
+			if err := store.NoteBatch(ctx, tombstone.SyncState{Epoch: "e", Seq: 1}, []tombstone.DeletedVersion{{Seq: 1, KBID: "kb-1", VersionID: 5}}); err != nil {
+				t.Fatalf("NoteBatch: %v", err)
+			}
+			tr := &tracer{}
+			dp := NewLocalDataPlane(LocalDataPlaneConfig{
+				IndexManager:      &stubIndexStore{},
+				WAL:               &stubWAL{t: tr},
+				Executor:          &stubExecutor{t: tr, docIDs: []string{"doc-1"}},
+				VersionTombstones: store,
+				Verify:            func(context.Context, string, int64) bool { return true },
+				Resolve:           func(context.Context, string, int64) (string, bool, error) { return "peer-a", true, nil },
+			})
 
-	err := dp.WriteVersionData(ctx, "kb-1", 5, 4, nil)
-	if !errors.Is(err, stratumerrors.ErrVersionDeleting) {
-		t.Fatalf("WriteVersionData = %v, want ErrVersionDeleting", err)
-	}
-	if len(tr.trace) != 0 {
-		t.Fatalf("the transaction started anyway: %v", tr.trace)
-	}
-}
-
-// Crash recovery is the same hazard with a longer fuse: a version whose write never
-// reached COMMIT is replayed from the WAL on restart, and if it was deleted while this
-// node was down the replay would put the whole batch back.
-func TestLocalDataPlane_ResumeVersionWriteRefusesAVersionKnownDeleted(t *testing.T) {
-	store := tombstone.NewMemoryStore()
-	ctx := context.Background()
-	if err := store.NoteBatch(ctx, tombstone.SyncState{Epoch: "e", Seq: 1}, []tombstone.DeletedVersion{{Seq: 1, KBID: "kb-1", VersionID: 5}}); err != nil {
-		t.Fatalf("NoteBatch: %v", err)
-	}
-	tr := &tracer{}
-	dp := NewLocalDataPlane(LocalDataPlaneConfig{
-		IndexManager:      &stubIndexStore{},
-		WAL:               &stubWAL{t: tr},
-		Executor:          &stubExecutor{t: tr, docIDs: []string{"doc-1"}},
-		VersionTombstones: store,
-		Verify:            func(context.Context, string, int64) bool { return true },
-		Resolve:           func(context.Context, string, int64) (string, bool, error) { return "peer-a", true, nil },
-	})
-
-	err := dp.ResumeVersionWrite(ctx, "kb-1", 5, 4, nil)
-	if !errors.Is(err, stratumerrors.ErrVersionDeleting) {
-		t.Fatalf("ResumeVersionWrite = %v, want ErrVersionDeleting", err)
-	}
-	if len(tr.trace) != 0 {
-		t.Fatalf("the replay wrote anyway: %v", tr.trace)
+			write := dp.WriteVersionData
+			if op == "resume" {
+				write = dp.ResumeVersionWrite
+			}
+			if err := write(ctx, "kb-1", 5, 4, nil); !errors.Is(err, stratumerrors.ErrVersionDeleting) {
+				t.Fatalf("got %v, want ErrVersionDeleting", err)
+			}
+			if len(tr.trace) != 0 {
+				t.Fatalf("transaction started: %v", tr.trace)
+			}
+		})
 	}
 }
 

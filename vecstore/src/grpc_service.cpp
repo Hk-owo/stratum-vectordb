@@ -3,7 +3,9 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <system_error>
@@ -444,8 +446,12 @@ grpc::Status VectorIndexServiceImpl::Build(grpc::ServerContext* context,
     }
 
     IndexKey key{request->kb_id(), request->version_id()};
-    const QuantizerConfig config =
+    QuantizerConfig config =
         FromProtoQuantizer(request->quantizer(), request->pq_m(), request->pq_nbits());
+    config.ivf_hnsw = request->ivf_hnsw();
+    config.expected_total = request->expected_total();
+    config.nlist = request->nlist();
+    config.nprobe = request->nprobe();
     if (const absl::Status bad = ValidateChunkVectors(chunks, "Build"); !bad.ok()) {
       return ToGrpcStatus(bad);
     }
@@ -552,7 +558,7 @@ grpc::Status VectorIndexServiceImpl::Search(grpc::ServerContext* context,
 
 grpc::Status VectorIndexServiceImpl::Save(grpc::ServerContext* context,
                                           const ::vecstore::SaveIndexRequest* request,
-                                          ::vecstore::SaveIndexResponse* /*response*/) {
+                                          ::vecstore::SaveIndexResponse* response) {
   if (context->IsCancelled()) {
     return CancelledOnEntry("Save");
   }
@@ -563,6 +569,13 @@ grpc::Status VectorIndexServiceImpl::Save(grpc::ServerContext* context,
                                                      request->path()));
     }
     IndexKey key{request->kb_id(), request->version_id()};
+    // Serialize publication across instances sharing the same .tmp files.
+    const auto path = std::filesystem::weakly_canonical(request->path()).string();
+    std::lock_guard<std::mutex> guard(
+        save_locks_[std::hash<std::string>{}(path) % save_locks_.size()]);
+    if (context->IsCancelled()) {
+      return CancelledOnEntry("Save");
+    }
     // Save's work — write_index, the CRC pass over the file, the rename and the
     // fsync — is all disk IO under the instance's own write lock, not under mu_.
     std::shared_ptr<VectorIndex> index = IndexFor(key);
@@ -571,7 +584,10 @@ grpc::Status VectorIndexServiceImpl::Save(grpc::ServerContext* context,
                           "no index built or loaded for kb_id=" + request->kb_id() +
                               " version_id=" + std::to_string(request->version_id()));
     }
-    return ToGrpcStatus(index->Save(request->path()));
+    auto status = index->Save(request->path());
+    if (status.ok())
+      response->set_mem_bytes(index->EstimatedMemoryBytes());
+    return ToGrpcStatus(status);
   });
 }
 
@@ -589,7 +605,10 @@ grpc::Status VectorIndexServiceImpl::Load(grpc::ServerContext* context,
     }
     IndexKey key{request->kb_id(), request->version_id()};
     std::shared_ptr<VectorIndex> index = GetOrCreate(key);
-    const absl::Status status = index->Load(request->path());
+    const absl::Status status = index->Load(
+        request->path(), request->has_expected_metric()
+                             ? std::make_optional(FromProtoMetric(request->expected_metric()))
+                             : std::nullopt);
     if (status.ok() && response != nullptr) {
       response->set_mem_bytes(index->EstimatedMemoryBytes());
     }
@@ -617,7 +636,10 @@ grpc::Status VectorIndexServiceImpl::LoadForAppend(
     // which does replace the object (see GetOrCreateForShape).
     IndexKey key{request->kb_id(), request->version_id()};
     std::shared_ptr<VectorIndex> index = GetOrCreate(key);
-    const absl::Status status = index->LoadForAppend(request->path());
+    const absl::Status status = index->LoadForAppend(
+        request->path(), request->has_expected_metric()
+                             ? std::make_optional(FromProtoMetric(request->expected_metric()))
+                             : std::nullopt);
     if (status.ok()) {
       // How big the base artifact is: the caller compares it with the chunk set
       // this version needs to see how many of those vectors became tombstones.
@@ -725,6 +747,15 @@ grpc::Status VectorIndexServiceImpl::RemoveChunks(grpc::ServerContext* context,
     return CancelledOnEntry("RemoveChunks");
   }
   return Guard("RemoveChunks", [&] {
+    // Only the paired storage process decides tombstones and replica eligibility.
+    const char* token = std::getenv("STRATUM_VECSTORE_REMOVE_TOKEN");
+    const auto& metadata = context->client_metadata();
+    const auto it = metadata.find("x-stratum-remove-token");
+    if (token == nullptr || *token == '\0' || it == metadata.end() ||
+        it->second != grpc::string_ref(token)) {
+      return grpc::Status(grpc::StatusCode::UNAUTHENTICATED,
+                          "RemoveChunks requires storage credentials");
+    }
     IndexKey key{request->kb_id(), request->version_id()};
     // Deliberately not GetOrCreate: asking to remove vectors from an index
     // that does not exist here is a caller error, not a reason to materialise an

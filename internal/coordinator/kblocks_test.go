@@ -2,14 +2,16 @@ package coordinator
 
 import (
 	"context"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.uber.org/zap"
 
-	"stratum/internal/bloom"
 	"stratum/internal/types"
-	"stratum/internal/wal"
+	"stratum/testutil"
 )
 
 // M7 of docs/参考/code-review-2026-09-24.md: one global write lock serialized every
@@ -19,7 +21,8 @@ import (
 func TestKBLockSet_SerializesPerKnowledgeBase(t *testing.T) {
 	locks := NewKBLockSet()
 
-	unlockA := locks.Lock("kb-a")
+	unlockA := sync.OnceFunc(locks.Lock("kb-a"))
+	defer unlockA()
 	acquiredB := make(chan func(), 1)
 	go func() { acquiredB <- locks.Lock("kb-b") }()
 
@@ -33,12 +36,12 @@ func TestKBLockSet_SerializesPerKnowledgeBase(t *testing.T) {
 	// Same knowledge base still serializes — that is the property the WAL relies on.
 	acquiredA2 := make(chan func(), 1)
 	go func() { acquiredA2 <- locks.Lock("kb-a") }()
+	waitForKBWaiter(t, locks, "kb-a")
 	select {
-	case unlockA2 := <-acquiredA2:
-		unlockA2()
-		t.Fatal("kb-a's lock was acquired twice concurrently")
-	case <-time.After(200 * time.Millisecond):
-		// Expected: the second holder waits.
+	case unlock := <-acquiredA2:
+		unlock()
+		t.Fatal("a second writer entered kb-a before the first unlocked")
+	default:
 	}
 	unlockA()
 	select {
@@ -90,7 +93,8 @@ func TestKBLockSet_NilIsSafe(t *testing.T) {
 // SAME knowledge base still queues.
 func TestWriteCoordinator_OnlyWaitsForTheSameKnowledgeBase(t *testing.T) {
 	locks := NewKBLockSet()
-	rn := newTestRaftNode()
+	coord := configuredWriteFixture(t, func(cfg *WriteCoordinatorConfig) { cfg.Locks = locks; cfg.Logger = zap.NewNop() })
+	rn := coord.raft
 	for _, kbID := range []string{"kb-a", "kb-b"} {
 		if err := rn.ProposeCreateKB(context.Background(), types.KnowledgeBaseMeta{
 			KBID: kbID, Name: kbID, ChunkWindowSize: 100, ChunkOverlapSize: 20,
@@ -100,30 +104,12 @@ func TestWriteCoordinator_OnlyWaitsForTheSameKnowledgeBase(t *testing.T) {
 		}
 	}
 
-	coord := NewWriteCoordinatorImpl(WriteCoordinatorConfig{
-		MaxRetries:          2,
-		RetryBaseIntervalMS: 10,
-		Locks:               locks,
-		WAL:                 wal.NewMockWAL(),
-		RaftNode:            rn,
-		Splitter:            &mockSplitter{windowSize: 100, overlapSize: 20},
-		EmbedClient:         &testEmbedClient{},
-		ChunkBloom:          bloom.NewMockBloomFilter(),
-		ChunkStore:          newTestChunkStore(),
-		ChunkDocMapper:      newTestChunkDocMapper(),
-		DocStore:            newTestDocStore(),
-		VersionDocList:      newTestVersionDocList(),
-		IndexManager:        newTestIndexManager(),
-		Logger:              zap.NewNop(),
-	})
-
 	changes := []types.DocChange{{Op: types.ChangeOpAdd, DocID: "doc-1", Content: "body"}}
 	ctx := context.Background()
 
-	// Stand in for "kb-a's write is in flight": its lock is held. Released
-	// explicitly below rather than deferred: a double release is a panic, and the
-	// release is part of what this test asserts.
-	unlockA := locks.Lock("kb-a")
+	// Hold kb-a until the second write joins the wait queue.
+	unlockA := sync.OnceFunc(locks.Lock("kb-a"))
+	defer unlockA()
 
 	other := make(chan error, 1)
 	go func() {
@@ -144,13 +130,12 @@ func TestWriteCoordinator_OnlyWaitsForTheSameKnowledgeBase(t *testing.T) {
 		_, err := coord.Execute(ctx, "kb-a", 0, changes, "")
 		same <- err
 	}()
+	waitForKBWaiter(t, locks, "kb-a")
 	select {
-	case <-same:
-		t.Fatal("a write to kb-a ran while kb-a's lock was held: the same knowledge base is no longer serialized")
-	case <-time.After(300 * time.Millisecond):
-		// Expected.
+	case err := <-same:
+		t.Fatalf("Execute(kb-a) returned while the lock was held: %v", err)
+	default:
 	}
-
 	unlockA()
 	select {
 	case err := <-same:
@@ -159,5 +144,49 @@ func TestWriteCoordinator_OnlyWaitsForTheSameKnowledgeBase(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("a write to kb-a never proceeded after its lock was released")
+	}
+}
+
+// Wait for a real contender instead of inferring contention from a sleep.
+func waitForKBWaiter(t *testing.T, locks *KBLockSet, key string) {
+	t.Helper()
+	if !testutil.Eventually(2*time.Second, func() bool {
+		locks.mu.Lock()
+		defer locks.mu.Unlock()
+		entry := locks.locks[key]
+		return entry != nil && entry.refs == 2
+	}) {
+		t.Fatalf("no waiter for %s", key)
+	}
+}
+
+// Adapt Go sync.TestMutex to per-KB lock creation, handoff and removal.
+func TestKBLockSet_Contention(t *testing.T) {
+	var locks KBLockSet
+	keys := []string{"a", "b", "c"}
+	var active [3]atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for worker := range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for round := range 1000 {
+				i := (worker + round) % len(keys)
+				unlock := locks.Lock(keys[i])
+				if active[i].Add(1) != 1 {
+					t.Errorf("overlapping writers for %q", keys[i])
+				}
+				runtime.Gosched()
+				active[i].Add(-1)
+				unlock()
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if n := locks.Len(); n != 0 {
+		t.Fatalf("%d idle locks retained", n)
 	}
 }

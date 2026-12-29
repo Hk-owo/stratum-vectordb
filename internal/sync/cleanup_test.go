@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"testing"
 	"time"
 
@@ -14,6 +13,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	pb "stratum/api/proto/stratum"
+	"stratum/testutil"
 )
 
 // stubSyncDropper records the local cleanups a push handler performs.
@@ -141,19 +141,6 @@ func (f *fakeCleanupServer) DeleteVersionData(context.Context, *pb.DeleteVersion
 	return &pb.DeleteVersionDataResponse{Dropped: f.dropped, NodeId: 9}, nil
 }
 
-func startFakeCleanupServer(t *testing.T, srv pb.DataSyncServiceServer) string {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	g := grpc.NewServer()
-	pb.RegisterDataSyncServiceServer(g, srv)
-	go func() { _ = g.Serve(lis) }()
-	t.Cleanup(g.Stop)
-	return lis.Addr().String()
-}
-
 // The broadcaster must not read "the reclaim did not run" as "cleaned up". A peer
 // that holds nothing reports true (the delete is an idempotent prefix delete), so
 // dropped=false is a peer that could not do the work — and the delete flow has to
@@ -174,7 +161,7 @@ func TestVersionDataCleaner_TreatsDroppedFalseAsAFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := &fakeCleanupServer{dropped: tc.dropped}
-			addr := startFakeCleanupServer(t, srv)
+			addr := testutil.ServeDataSync(t, srv)
 
 			err := NewVersionDataCleaner(PresenceCheckerConfig{}).DeleteVersionData(ctx, addr, "kb-1", 7, "test reclaim")
 			if tc.wantErr && err == nil {

@@ -95,6 +95,40 @@ type kbPerf struct {
 	latencies []time.Duration
 }
 
+// Listening ports do not imply that the leader has received heartbeats.
+// Wait outside the measurement so a refused write stays a benchmark failure.
+func waitForProfileQuorums(t *testing.T, ctx context.Context, profiles []*kbPerf) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, storageGateSettleWait)
+	defer cancel()
+	_, _, _, conn, err := dialNode(controlAddrs[controlLeaderIndex(t, ctx)])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	client := pb.NewInternalServiceClient(conn)
+	var last string
+	for ctx.Err() == nil {
+		dir, err := client.GetStorageDirectory(asStation(ctx), &pb.GetStorageDirectoryRequest{})
+		if err != nil {
+			t.Fatalf("read benchmark placement health: %v", err)
+		}
+		last = ""
+		for _, profile := range profiles {
+			h := dir.GetHealth()[profile.kbID]
+			if !h.GetKnown() || h.GetDegraded() || h.GetUnavailable() {
+				last = fmt.Sprintf("%s: %v", profile.kbID, h)
+				break
+			}
+		}
+		if last == "" {
+			return
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	t.Fatalf("storage quorum not ready: %s", last)
+}
+
 // writeBatchThroughControl submits one CreateVersion and returns the version it
 // created plus how long the call took.
 //
@@ -138,7 +172,7 @@ func writeBatchThroughControl(t *testing.T, ctx context.Context, kbID string, do
 // container on the same network is the least invasive way to read it.
 func scrapeMetrics(t *testing.T, container string) string {
 	t.Helper()
-	out, err := exec.Command("docker", "run", "--rm", "--network", "stratum-net", "alpine:latest",
+	out, err := exec.Command("docker", "run", "--rm", "--network", envOr("STRATUM_T4_STATION_NETWORK", "stratum-net"), "alpine:latest",
 		"wget", "-qO-", fmt.Sprintf("http://%s:9000/metrics", container)).CombinedOutput()
 	if err != nil {
 		t.Logf("scrape %s: %v (%s)", container, err, strings.TrimSpace(string(out)))
@@ -230,15 +264,11 @@ func TestStorageTopologyPerf_PlacementProfile(t *testing.T) {
 	sets := perfReplicaSets(kbs)
 	const batch = 1000 // one CreateVersion must stay under the 4 MiB message limit
 
-	controls := []controlScrape{
-		{name: "stratum-node-control1"},
-		{name: "stratum-node-control2"},
-		{name: "stratum-node-control3"},
-	}
-	for i := range controls {
+	controls := make([]controlScrape, len(nodeServices))
+	for i, name := range nodeServices {
+		controls[i].name = name
 		controls[i].before = scrapeMetrics(t, controls[i].name)
 	}
-	workStart := time.Now()
 
 	// --- Phase 1: create the KBs with explicit replica sets ---
 	profiles := make([]*kbPerf, 0, kbs)
@@ -252,6 +282,8 @@ func TestStorageTopologyPerf_PlacementProfile(t *testing.T) {
 	}
 	t.Logf("PERF setup: kbs=%d docs_per_kb=%d queries_per_kb=%d replica_sets=%v", kbs, docsPerKB, queriesPerKB, sets)
 
+	waitForProfileQuorums(t, ctx, profiles)
+	workStart := time.Now()
 	// --- Phase 2: write, timing each batch end to end ---
 	var totalDocs, totalBatches int
 	var totalWrite, totalCatchup time.Duration
@@ -406,10 +438,10 @@ func TestStorageTopologyPerf_PlacementProfile(t *testing.T) {
 	t.Logf("PERF control errors: non_ok_calls=%.0f (retries/backpressure show up here, not as lost writes)", refused)
 
 	// --- Phase 6: resource use ---
-	if out, err := exec.Command("docker", "stats", "--no-stream", "--format", "{{.Name}} {{.CPUPerc}} {{.MemUsage}}",
-		"stratum-node-control1", "stratum-node-control2", "stratum-node-control3",
-		"stratum-node-storage1", "stratum-node-storage2", "stratum-node-storage3",
-		"stratum-node-storage4", "stratum-node-storage5").CombinedOutput(); err == nil {
+	args := []string{"stats", "--no-stream", "--format", "{{.Name}} {{.CPUPerc}} {{.MemUsage}}"}
+	args = append(args, nodeServices...)
+	args = append(args, storageServices...)
+	if out, err := exec.Command("docker", args...).CombinedOutput(); err == nil {
 		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 			if line != "" {
 				t.Logf("PERF resource: %s", line)

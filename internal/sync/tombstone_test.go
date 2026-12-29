@@ -30,7 +30,7 @@ func TestPushHandler_RefusesAPushedVersionItKnowsWasDeleted(t *testing.T) {
 		t.Fatalf("Note: %v", err)
 	}
 
-	leader, _, _ := startLeaderServer(t, newFakeVecstore())
+	leader := newLeaderFixture(t)
 	kbID, versionID := "kb-push", int64(9)
 	if err := leader.docStore.Write(ctx, kbID, "doc-1", versionID, []byte("pushed content")); err != nil {
 		t.Fatal(err)

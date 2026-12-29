@@ -12,41 +12,23 @@ import (
 	"stratum/internal/wal"
 )
 
-// waitUntilHolds polls until n's own stores contain versionID's data, judged the
-// same way the rest of this stack judges it (the committed digest, or a non-empty
-// document set when no digest was committed).
-func waitUntilHolds(t *testing.T, n *realNode, kbID string, versionID int64) {
-	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		if verifyFollowerPull(context.Background(), n, kbID, versionID) {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatalf("node %d never came to hold %s v%d", n.nodeID, kbID, versionID)
-}
-
 // waitForCursorRecord polls until the node's WAL records a cursor of at least
 // versionID for kbID. The advance is asynchronous by design — the cursor's owner
 // must never fsync under the lock its readers take — so a test that is about to
 // kill the process has to wait for the record rather than assume it.
 func waitForCursorRecord(t *testing.T, w *wal.FileWAL, kbID string, versionID int64) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
 	var got int64
-	for time.Now().Before(deadline) {
-		cursors, err := w.RecoverCursors(context.Background())
+	if !waitUntil(10*time.Second, func() bool {
+		cursors, err := w.RecoverCursors(t.Context())
 		if err != nil {
 			t.Fatalf("RecoverCursors: %v", err)
 		}
 		got = cursors[kbID]
-		if got >= versionID {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+		return got >= versionID
+	}) {
+		t.Fatalf("WAL cursor for %s = %d, want at least %d", kbID, got, versionID)
 	}
-	t.Fatalf("the WAL never recorded a cursor of %d for %s (last read: %d)", versionID, kbID, got)
 }
 
 // waitUntilMetadataVisible polls until the restarted node's own metadata lists
@@ -55,19 +37,20 @@ func waitForCursorRecord(t *testing.T, w *wal.FileWAL, kbID string, versionID in
 // cursor back before that would be reading it against an empty list.
 func waitUntilMetadataVisible(t *testing.T, n *realNode, kbID string) {
 	t.Helper()
-	ctx := context.Background()
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		if kbs, err := n.raftNode.ListKnowledgeBases(ctx); err == nil {
-			for _, kb := range kbs {
-				if kb.KBID == kbID {
-					return
-				}
+	if !waitUntil(30*time.Second, func() bool {
+		kbs, err := n.raftNode.ListKnowledgeBases(t.Context())
+		if err != nil {
+			return false
+		}
+		for _, kb := range kbs {
+			if kb.KBID == kbID {
+				return true
 			}
 		}
-		time.Sleep(20 * time.Millisecond)
+		return false
+	}) {
+		t.Fatalf("node %d never saw %s in its metadata after the restart", n.nodeID, kbID)
 	}
-	t.Fatalf("node %d never saw %s in its metadata after the restart", n.nodeID, kbID)
 }
 
 // TestRealStack_CursorIsRightImmediatelyAfterARestartWithEveryArtifactDeleted is
@@ -150,7 +133,7 @@ func TestRealStack_CursorIsRightImmediatelyAfterARestartWithEveryArtifactDeleted
 	// it never had any. A non-head replica gets one by fetching it (§8.4), which is
 	// what waitVersionReady does.
 	victim.waitVersionReady(ctx, kbID, v3)
-	waitUntilHolds(t, victim, kbID, v3)
+	waitForVersionData(t, victim, kbID, v3, 30*time.Second)
 	// And it has written that fact down: the advance is asynchronous, and the run
 	// below is about what a RESTART reads back.
 	waitForCursorRecord(t, victim.fileWAL, kbID, v3)
