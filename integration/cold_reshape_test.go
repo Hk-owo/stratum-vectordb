@@ -15,20 +15,6 @@ import (
 	pb "stratum/api/proto/stratum"
 )
 
-// waitUntil polls cond every 50ms until it holds or the timeout passes.
-func waitUntil(timeout time.Duration, cond func() bool) bool {
-	deadline := time.Now().Add(timeout)
-	for {
-		if cond() {
-			return true
-		}
-		if time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-}
-
 // wireSyncPullDataOnly is wireSyncPull with the §8.6b data-only pull: a node
 // fetches the version's documents and chunks but never builds an index of its
 // own, so its only route to an index is pulling the owner's artifact (§8.4) —

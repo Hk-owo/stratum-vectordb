@@ -386,9 +386,12 @@ func (im *IndexManagerImpl) IndexExists(ctx context.Context, kbID string, versio
 	if !resp.GetExists() {
 		return false, nil
 	}
-	err = im.withInstallShard(kbID, versionID, func() error {
-		return checkSnapshotCRC(im.indexPath(kbID, versionID))
+	err = im.withInstallShardContext(ctx, kbID, versionID, func() error {
+		return checkSnapshotCRC(ctx, im.indexPath(kbID, versionID))
 	})
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
 	if os.IsNotExist(err) || errors.Is(err, errCorruptSnapshot) {
 		return false, nil
 	}
@@ -406,7 +409,11 @@ func (im *IndexManagerImpl) IndexExists(ctx context.Context, kbID string, versio
 		return false, err
 	}
 	defer func() { _ = f.Close() }()
-	return im.matchesSnapshotMetric(ctx, kbID, f)
+	matches, err := im.matchesSnapshotMetric(ctx, kbID, f)
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	return matches, err
 }
 
 // Resident implements IndexManager: loaded, or a build/load in flight.

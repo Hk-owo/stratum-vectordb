@@ -85,14 +85,18 @@ func (rf *Raft) AppendEntries(_ context.Context, req *kvraftpb.AppendEntriesRequ
 	rf.leaderID = req.LeaderId
 	rf.lastHeartbeat = time.Now()
 
-	// PrevLogIndex predates our snapshot base: we can't verify it, but
-	// since it's already covered by our snapshot it's necessarily
-	// committed and matching: accept.
-	if req.PrevLogIndex < rf.log[0].Index {
-		return rf.acceptAppendFrom(req, rf.log[0].Index)
+	// A retry can straddle a local snapshot. Skip the compacted prefix,
+	// checking the snapshot term if the request reaches the boundary.
+	prev, term, entries := req.PrevLogIndex, req.PrevLogTerm, req.Entries
+	if base := rf.log[0].Index; prev < base {
+		skip := base - prev
+		if skip > uint64(len(entries)) {
+			return &kvraftpb.AppendEntriesResponse{Term: rf.term, Success: true}, nil
+		}
+		prev, term, entries = base, entries[skip-1].Term, entries[skip:]
 	}
 
-	if req.PrevLogIndex > rf.lastLogIndex() {
+	if prev > rf.lastLogIndex() {
 		return &kvraftpb.AppendEntriesResponse{
 			Term:          rf.term,
 			Success:       false,
@@ -101,10 +105,10 @@ func (rf *Raft) AppendEntries(_ context.Context, req *kvraftpb.AppendEntriesRequ
 		}, nil
 	}
 
-	prevEntry := rf.logEntry(req.PrevLogIndex)
-	if prevEntry.Term != req.PrevLogTerm {
+	prevEntry := rf.logEntry(prev)
+	if prevEntry.Term != term {
 		conflictTerm := prevEntry.Term
-		conflictIndex := req.PrevLogIndex
+		conflictIndex := prev
 		for conflictIndex > rf.log[0].Index+1 && rf.logEntry(conflictIndex-1).Term == conflictTerm {
 			conflictIndex--
 		}
@@ -116,27 +120,24 @@ func (rf *Raft) AppendEntries(_ context.Context, req *kvraftpb.AppendEntriesRequ
 		}, nil
 	}
 
-	if len(req.Entries) > 0 {
-		localIdx := rf.logIndex(req.PrevLogIndex)
-		rf.log = append(rf.log[:localIdx+1], req.Entries...)
-		rf.persist()
-	}
-
-	return rf.acceptAppendFrom(req, rf.lastLogIndex())
-}
-
-// acceptAppendFrom finalizes a successful AppendEntries: advances
-// lastCommitIndex per req.LeaderCommit (bounded by upTo, the highest
-// index this node can actually vouch for after this call) and returns a
-// success response. Must be called with rf.mu held.
-func (rf *Raft) acceptAppendFrom(req *kvraftpb.AppendEntriesRequest, upTo uint64) (*kvraftpb.AppendEntriesResponse, error) {
-	if req.LeaderCommit > rf.lastCommitIndex {
-		if req.LeaderCommit < upTo {
-			rf.lastCommitIndex = req.LeaderCommit
-		} else {
-			rf.lastCommitIndex = upTo
+	// Raft §5.3: only an actual conflict invalidates a local suffix.
+	// An older, shorter retry may arrive after a longer append.
+	for i, entry := range entries {
+		index := prev + 1 + uint64(i)
+		if index <= rf.lastLogIndex() && rf.logEntry(index).Term == entry.Term {
+			continue
 		}
+		if index <= rf.lastCommitIndex {
+			return &kvraftpb.AppendEntriesResponse{Term: rf.term, ConflictIndex: rf.lastCommitIndex + 1}, nil
+		}
+		rf.log = append(rf.log[:rf.logIndex(index)], entries[i:]...)
+		rf.persist()
+		break
 	}
+
+	// A heartbeat confirms only prev, even if our log is longer.
+	matched := prev + uint64(len(entries))
+	rf.lastCommitIndex = max(rf.lastCommitIndex, min(req.LeaderCommit, matched))
 	return &kvraftpb.AppendEntriesResponse{Term: rf.term, Success: true}, nil
 }
 

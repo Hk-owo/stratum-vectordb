@@ -9,6 +9,7 @@ import (
 	"stratum/internal/kvraft"
 	"stratum/internal/types"
 	"stratum/internal/wal"
+	"stratum/testutil"
 )
 
 // TestRaftNodeImpl_RestartAfterSnapshotRestoresStateMachine verifies that
@@ -39,7 +40,7 @@ func TestRaftNodeImpl_RestartAfterSnapshotRestoresStateMachine(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewRaftNodeImpl: %v", err)
 		}
-		if !waitForCond(t, 2*time.Second, impl.raft.IsLeader) {
+		if !testutil.Eventually(2*time.Second, impl.raft.IsLeader) {
 			t.Fatalf("never became leader")
 		}
 		return impl
@@ -48,7 +49,7 @@ func TestRaftNodeImpl_RestartAfterSnapshotRestoresStateMachine(t *testing.T) {
 	// First incarnation: build state, then force a local snapshot by
 	// letting the log grow past MaxLogLength.
 	impl1 := newImpl()
-	mustCreateKBImpl(t, impl1, "kb1")
+	mustCreateKB(t, impl1, "kb1")
 	lastID := int64(0)
 	for i := 0; i < 3; i++ {
 		v, err := impl1.ProposeCreateVersion(ctx, "kb1", 0)
@@ -57,7 +58,7 @@ func TestRaftNodeImpl_RestartAfterSnapshotRestoresStateMachine(t *testing.T) {
 		}
 		lastID = v
 	}
-	if !waitForCond(t, 5*time.Second, func() bool {
+	if !testutil.Eventually(5*time.Second, func() bool {
 		base, _ := impl1.raft.LogBase()
 		return base > 0
 	}) {
@@ -105,7 +106,7 @@ func TestRaftNodeImpl_InstalledSnapshotIsPersisted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("serialize: %v", err)
 	}
-	if !waitForCond(t, 2*time.Second, func() bool { return impl.raft.LastApplied() > 0 }) {
+	if !testutil.Eventually(2*time.Second, func() bool { return impl.raft.LastApplied() > 0 }) {
 		t.Fatal("expected at least the no-op election entry to be applied")
 	}
 	idx := impl.raft.LastApplied()
@@ -160,17 +161,17 @@ func TestRaftNodeImpl_InstalledSnapshotTriggersVersionSync(t *testing.T) {
 
 	// Snapshot installation must announce PENDING versions just as applying
 	// CreateVersion does. A lazy pending index cannot suppress DATA recovery.
-	mustCreateKBImpl(t, impl, "kb1")
+	mustCreateKB(t, impl, "kb1")
 	v1, err := impl.ProposeCreateVersion(ctx, "kb1", 0)
 	if err != nil {
 		t.Fatalf("ProposeCreateVersion v1: %v", err)
 	}
-	mustUpdateStatusImpl(t, impl, v1, types.IndexStatusReady)
+	mustUpdateStatus(t, impl, v1, types.IndexStatusReady)
 	v2, err := impl.ProposeCreateVersion(ctx, "kb1", v1)
 	if err != nil {
 		t.Fatalf("ProposeCreateVersion v2: %v", err)
 	}
-	mustUpdateStatusImpl(t, impl, v2, types.IndexStatusReady)
+	mustUpdateStatus(t, impl, v2, types.IndexStatusReady)
 	v3, err := impl.ProposeCreateVersion(ctx, "kb1", v2)
 	if err != nil {
 		t.Fatalf("ProposeCreateVersion v3: %v", err)
@@ -179,7 +180,7 @@ func TestRaftNodeImpl_InstalledSnapshotTriggersVersionSync(t *testing.T) {
 
 	// Wait until the three initial creates have finished invoking the apply hook
 	// before arming capture, so we observe ONLY the snapshot-install triggers.
-	if !waitForCond(t, 2*time.Second, func() bool { return seen.Load() == 3 }) {
+	if !testutil.Eventually(2*time.Second, func() bool { return seen.Load() == 3 }) {
 		t.Fatalf("expected 3 initial create hooks, got %d", seen.Load())
 	}
 	capture.Store(true)
@@ -188,7 +189,7 @@ func TestRaftNodeImpl_InstalledSnapshotTriggersVersionSync(t *testing.T) {
 	if err != nil {
 		t.Fatalf("serialize: %v", err)
 	}
-	if !waitForCond(t, 2*time.Second, func() bool { return impl.raft.LastApplied() > 0 }) {
+	if !testutil.Eventually(2*time.Second, func() bool { return impl.raft.LastApplied() > 0 }) {
 		t.Fatal("expected at least the no-op election entry to be applied")
 	}
 	idx := impl.raft.LastApplied()

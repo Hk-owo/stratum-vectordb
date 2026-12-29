@@ -521,6 +521,10 @@ absl::Status HNSWVectorIndex::AddChunksLocked(const std::vector<ChunkVector>& ch
       }
     }
     index_->train(n, flat.data());
+    // Subsequent AddChunks batches only encode against this first batch.
+    trained_ntotal_ = n;
+    appends_since_train_ = 0;
+    baseline_pending_ = false;
   }
   index_->add(n, flat.data());
   return absl::OkStatus();

@@ -143,9 +143,18 @@ func (im *IndexManagerImpl) loadFromDisk(ctx context.Context, kbID string, versi
 // skipped it could pull the .ids sidecar out from under a concurrent fetch, which
 // then stores an index whose chunk ids it can no longer look up.
 func (im *IndexManagerImpl) withInstallShard(kbID string, versionID int64, fn func() error) error {
+	return im.withInstallShardContext(context.Background(), kbID, versionID, fn)
+}
+
+func (im *IndexManagerImpl) withInstallShardContext(ctx context.Context, kbID string, versionID int64, fn func() error) error {
 	shard := &im.installShards[installShardOf(indexKey{kbID, versionID})]
-	shard.Lock()
+	if err := shard.lock(ctx); err != nil {
+		return err
+	}
 	defer shard.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return fn()
 }
 

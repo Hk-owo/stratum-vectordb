@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"os"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -282,5 +283,73 @@ func TestTornSnapshotDiscoveryAndRollback(t *testing.T) {
 		if _, err := os.Stat(im.indexPath("kb", 1) + suffix); !os.IsNotExist(err) {
 			t.Fatalf("corrupt file %q survived: %v", suffix, err)
 		}
+	}
+}
+
+func TestReloadAfterDropPreservesReplacement(t *testing.T) {
+	im := newIndexManagerWithData(t, WithKBMetaGetter(legacyL2))
+	defer im.Close()
+	key := indexKey{"kb", 1}
+	im.loaded[key] = &loadedIndex{}
+	replacement := &loadedIndex{}
+	im.vectorIndexClient = &rewriteFaults{mockVectorIndexClient: newMockVectorIndexClient(), fail: "reload", duringRecovery: func() {
+		im.mu.Lock()
+		defer im.mu.Unlock()
+		im.loaded[key] = replacement
+		im.sizeByKey[key], im.loadedBytes = 80, 80
+	}}
+	im.reloadAfterDrop(context.Background(), key)
+	if im.loaded[key] != replacement || im.sizeByKey[key] != 80 || im.loadedBytes != 80 {
+		t.Fatal("failed compensation revoked the replacement")
+	}
+}
+
+func TestIndexExistsCancelsWhileShardHeld(t *testing.T) {
+	im := newIndexManagerWithData(t)
+	defer im.Close()
+	key := indexKey{"kb", 1}
+	v := newMockVectorIndexClient()
+	v.built[key] = nil
+	im.vectorIndexClient = v
+	shard := &im.installShards[installShardOf(key)]
+	shard.Lock()
+	defer shard.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := im.IndexExists(ctx, "kb", 1)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("IndexExists still waiting for publication")
+	}
+}
+
+type cancelAfterRead struct {
+	cancel context.CancelFunc
+	reads  int
+}
+
+func (r *cancelAfterRead) Read(buf []byte) (int, error) {
+	r.reads++
+	if r.reads > 1 {
+		return 0, errors.New("read past cancellation")
+	}
+	r.cancel()
+	return len(buf), nil
+}
+
+func TestSnapshotCRCStopsBetweenReads(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := &cancelAfterRead{cancel: cancel}
+	if err := verifyPayloadCRC(ctx, r, 0); !errors.Is(err, context.Canceled) || r.reads != 1 {
+		t.Fatalf("reads=%d err=%v", r.reads, err)
 	}
 }

@@ -79,7 +79,7 @@ Stratum 只做 RAG 管线的**存储与检索层**；聊天历史、会话与 pr
 ### 3. 每版本一份索引 + owner 分片 + 按需拉取
 
 - **做法**：每个 (知识库, 版本) 一份独立 Faiss 索引，版本之间零干扰；索引**不在所有副本上复制**，而是按 (知识库, 版本) 确定性算出 owner 集（活跃版本所有副本都是 owner，非活跃版本按近期是否被查询加档）。需要索引的副本向持有者**拉取**产物直接装载，拉不到再自建；同一版本的并发拉取会合并成一次读盘。
-- **查询评分**：所有度量均按得分从高到低排序。EUCLIDEAN 返回负欧氏距离，例如距离为 2 时得分为 −2。省略 `threshold` 时不过滤，显式传 0 会过滤负分。升级时先更新控制面和 vecstore，再更新存储侧 Go 进程。旧快照的度量与 KB 不符时需重新获取或重建。
+- **查询评分**：所有度量均按得分从高到低排序。EUCLIDEAN 返回负欧氏距离，例如距离为 2 时得分为 −2。省略 `threshold` 时不过滤，显式传 0 会过滤负分。滚动升级时先更新全部服务站和控制面，再逐副本配对更新 vecstore 和存储 Go 进程。新版服务站向旧节点显式传递负无穷阈值。混用期间直连存储的客户端需显式指定阈值或固定路由到新版节点。旧快照的度量与 KB 不符时需重新获取或重建。
 - **索引选型**：建库省略 `index_type` 时使用 AUTO。启用冷策略后冷版本使用 FLAT。按规模选择时默认不超过 1024 个向量使用 FLAT，达到 20 万切到 IVF-HNSW，其余使用 HNSW。本机父快照为 IVF 时，子版本达到 16 万即可保留。显式 `INDEX_TYPE_HNSW`、`INDEX_TYPE_FLAT`、`INDEX_TYPE_IVF` 优先。配置见 [configs/config1.yaml](configs/config1.yaml) 的 `index_manager`。将 `ivf_threshold_chunks` 设为 0 可关闭规模切换。显式 IVF 默认至少需要 2496 条向量，覆盖 `ivf_nlist` 后至少需要其 39 倍。
 - **调度**：构建池是两级优先队列——有人在等的实时构建永远先于后台补建，补建积压再多也挡不住一次实时写入。
 - **代价**：构建总成本随**版本数**超线性增长（3+5 每库 3 副本下 8 批 → 20 批：53.3 s → 4 m 42.1 s）。owner 分片减少的是持有份数，而非单份成本；纯追加的版本会以父版本产物为起点只追加新 chunk 来缓解。
@@ -208,24 +208,53 @@ Stratum 只做 RAG 管线的**存储与检索层**；聊天历史、会话与 pr
 ```bash
 # 构建与测试
 go build ./cmd/stratum/
-go test ./... -timeout 180s -count=1
-go test -race ./internal/kvraft/... ./internal/raft/... ./internal/index/...
+make test-go
+make test-race
+make test-integration
 
 # 一键拉起完整链路：vecstore(C++) → stratum → 服务站 → 网关 + Web 控制台
 scripts/gateway.sh --with-db        # 然后打开 http://localhost:8081
 
-# 3 节点单层 Docker 集群
-scripts/cluster.sh up 3 --with-embed
-go test ./integration/docker/... -tags=docker -timeout 300s
-scripts/cluster.sh down
-
-# 两层拓扑：控制组 1..3 + 存储组 11..13（或 -s 5 起 3+5）+ mock-embed
+# T4 会停启容器。以下两组分别使用独占、全新且可销毁的两层集群。
 scripts/cluster.sh --topology two-tier build
-scripts/cluster.sh --topology two-tier --storage-nodes 5 up
-scripts/t4-integration.sh -s 5 --no-up
+
+# 3 控制 + 3 存储
+scripts/t4-integration.sh -s 3 -r '^(TestT4_|TestTwoTier_)'
+
+# 3 控制 + 5 存储。最后一项会永久退役一个测试节点。
+STRATUM_PERF=1 STRATUM_TOPO_LIFECYCLE=1 scripts/t4-integration.sh -s 5 -r '^TestStorageTopology'
 ```
 
 更多脚本用法见 [`scripts/README.md`](scripts/README.md)。
+
+## 测试
+
+本地与 CI 共用 Makefile。日常运行 `make test`，包括 Go 单测和 Web Vitest。仅跑后端用 `make test-go`。首次运行 Web 测试前在 `web/` 执行 `npm ci`。
+
+| 目标 | 检查范围 | 运行条件 |
+| --- | --- | --- |
+| `make test-race` | kvraft、raft、index、wal、plane、sync、coordinator、router 的竞态 | 本机允许监听回环端口 |
+| `make test-integration` | 多节点收敛、重启、追赶和检索 | 独立运行，超时 600 秒 |
+| `make test-web-contract` | Web API 和运维契约，会建库、写版本和删库 | 设置 `STRATUM_GATEWAY` 指向独占测试网关，`STRATUM_TEST_EMBED_URL` 指向网关和存储节点都可访问的嵌入服务（默认 `http://localhost:8080`） |
+| `make test-cpp` | vecstore 的 CTest 用例 | 先用 CMake 构建 `build/` |
+| `make test-rust` | Tauri 本地存储、损坏恢复和原子写入 | Rust 工具链与 Tauri 系统依赖 |
+| `make test-docker` | T4 跨进程测试 | 已启动独占集群，设置 `STRATUM_T4_STATION_NETWORK` 或 `STRATUM_T4_STATION_ADDR` |
+| `make arch-test` | Go 依赖和 C++ 头文件边界 | Go 和 Python 3 |
+
+独立命名的测试集群需要配置 `STRATUM_T4_NODE_SERVICES`、`STRATUM_T4_STORAGE_SERVICES`、`STRATUM_T4_CONTROL_ADDRS`、`STRATUM_T4_STORAGE_NODE_ADDRS` 和 `STRATUM_T4_EMBED_SERVICE`。容器名与宿主机地址按节点顺序一一对应。嵌入服务默认容器名为 `stratum-embed`，故障测试会停启它。
+
+单独复现一组测试可运行 `go test ./internal/wal -run '^TestWAL$/file' -count=1`。新增 WAL 公共行为放进 [共享测试](internal/wal/contract_test.go)，文件损坏和物理截断放进 [磁盘测试](internal/wal/corruption_test.go)。集群收敛使用 [条件等待](integration/wait_test.go)，超时报告节点和最后观测值。
+
+Raft、WAL、chunkdoc、docstore 和 versiondoc 的公共行为写在各包的 `contract_test.go`，对 Mock 和真实实现执行同一组断言。磁盘重启、文件损坏等实现专属场景留在对应包。跨包测试共用 [testutil](testutil) 的条件等待、日志断言和本地 DataSync 服务，生产代码禁止引用该包。
+
+以下用例按上游场景在 Stratum 的接口上重写。
+
+- [etcd Raft v3.6.0](https://github.com/etcd-io/raft/blob/v3.6.0/raft_paper_test.go) 的 `TestFollowerVote`、`TestFollowerCheckMsgApp` 和 `TestFollowerAppendEntries` 对应 [Raft RPC 测试](internal/kvraft/rpc_handlers_test.go)，直接检查投票、日志冲突、提交位置与磁盘状态。
+- [Pebble v1.1.5](https://github.com/cockroachdb/pebble/blob/v1.1.5/record/record_test.go) 的 `TestTruncatedLog` 对应 `TestFileWAL_TruncatedLog`，覆盖跨块记录截断，并检查修复后的追加和再次重启。
+- [Pebble 快照测试](https://github.com/cockroachdb/pebble/blob/v1.1.5/snapshot_test.go) 的 `TestSnapshotRangeDeletionStress` 对应 [DocStore 多轮回收测试](internal/docstore/contract_test.go)，用独立的文档视图核对每轮回收后仍然可读的历史版本。
+- golang-lru v2.0.7 的 [Contains 和 Peek](https://github.com/hashicorp/golang-lru/blob/v2.0.7/lru_test.go) 对应 [索引淘汰测试](internal/index/lru_test.go)，区分探测和真实访问。[同键更新](https://github.com/hashicorp/golang-lru/blob/v2.0.7/expirable/expirable_lru_test.go) 对应 [HoldersCache 测试](internal/plane/holders_cache_test.go)，按 Stratum 的抓取时间判断过期和淘汰。
+- [grpc-go v1.69.4](https://github.com/grpc/grpc-go/blob/v1.69.4/rpc_util_test.go) 的 `TestMultipleParsing` 对应 [索引流测试](internal/sync/index_fetch_test.go)，检查分块边界、旁车数据和结束帧。
+- [Go 1.24.4](https://github.com/golang/go/blob/go1.24.4/src/sync/mutex_test.go) 的 `TestMutex` 对应 [分库写锁测试](internal/coordinator/kblocks_test.go)，检查高竞争下同库写入互斥及锁条目回收。
 
 ## 代码导读
 
@@ -321,7 +350,8 @@ storage:
 - **服务站鉴权**：客户端凭据只在服务站校验（`-tokens`，按 token 的 sha256 存取，拒绝空 token），`kb_ids: ["*"]` 表示所有知识库，`storage_admin: true` 授予存储管理权限。节点侧要求四个对外服务带服务站的 HMAC 信任标记（`-station-secret` / `node.station_secret`，两边必须成对配置）；节点间服务不受影响。
 - **网关**：默认只绑回环 `127.0.0.1:8081`（`/ops` 能启停服务）。控制台的兜底凭据只施加给同源的 `/api/*` 请求，其余匿名请求返回 401；`bin_dir`、编排脚本路径、`station_secret` 等决定"执行什么"的字段不接受 HTTP 改写。
 - **环境变量**：`STRATUM_HTTP_ADDR`、`STRATUM_ROUTER_ADDR`（默认 `127.0.0.1:7009`）、`STRATUM_GRPC_ADDR`、`STRATUM_STATION_SECRET`、`STRATUM_STATION_TOKENS`。
-- Docker 集群模式下若 vecstore 跑在宿主机，需监听 `0.0.0.0:7100`，否则容器内无法访问。
+- vecstore 使用明文 gRPC，仅向配对的存储进程开放端口。单层 Docker 需允许节点容器访问宿主机对应端口，并限制其他来源。
+- FLAT 和 IVF 的 `RemoveChunks` 要求配对进程共享 `STRATUM_VECSTORE_REMOVE_TOKEN`。网关托管和 Docker 脚本自动配置。手动部署时为每对进程注入相同的独立随机值（建议 32 字节转十六进制）。升级单层 Docker 时重启宿主 vecstore 并重建节点容器。旧 Go 或凭据缺失、错误时，新 vecstore 会拒绝逐项删除，影响增量构建和墓碑回收。其他 RPC 仍依赖网络隔离。
 - 浏览器打不开 `:7009` 是正常的：那是 gRPC 端口，看界面请用网关 `:8081`。
 
 </details>

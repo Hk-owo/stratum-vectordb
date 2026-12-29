@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"stratum/internal/kvstorage"
+	"stratum/testutil"
 )
 
 // testNode bundles everything needed to drive one simulated cluster
@@ -203,7 +204,7 @@ func TestCluster_ElectsExactlyOneLeader(t *testing.T) {
 		// A follower's term only converges once it has received the
 		// leader's first heartbeat, which may lag a freshly won election —
 		// wait for convergence instead of asserting immediately.
-		if !waitFor(t, 2*time.Second, func() bool { return n.rf.Term() == term }) {
+		if !testutil.Eventually(2*time.Second, func() bool { return n.rf.Term() == term }) {
 			t.Fatalf("node %d term = %d, want %d (same as leader)", n.id, n.rf.Term(), term)
 		}
 	}
@@ -214,7 +215,7 @@ func TestCluster_AllNodesAgreeOnLeaderID(t *testing.T) {
 	leader := waitForSingleLeader(t, nodes, 5*time.Second)
 
 	for _, n := range nodes {
-		if !waitFor(t, 2*time.Second, func() bool {
+		if !testutil.Eventually(2*time.Second, func() bool {
 			id, known := n.rf.LeaderID()
 			return known && id == leader.id
 		}) {
@@ -234,7 +235,7 @@ func TestCluster_ProposeReplicatesToAllNodes(t *testing.T) {
 	}
 
 	for _, n := range nodes {
-		if !waitFor(t, 3*time.Second, func() bool { return n.rf.LastApplied() >= index }) {
+		if !testutil.Eventually(3*time.Second, func() bool { return n.rf.LastApplied() >= index }) {
 			t.Fatalf("node %d never applied index %d (LastApplied=%d)", n.id, index, n.rf.LastApplied())
 		}
 	}
@@ -274,7 +275,9 @@ func TestCluster_LeaderFailureTriggersReElectionWithoutDataLoss(t *testing.T) {
 		t.Fatalf("Propose before failover: %v", err)
 	}
 	for _, n := range nodes {
-		waitFor(t, 3*time.Second, func() bool { return n.rf.LastApplied() >= index1 })
+		if !testutil.Eventually(3*time.Second, func() bool { return n.rf.LastApplied() >= index1 }) {
+			t.Fatalf("node %d did not apply index %d before failover", n.id, index1)
+		}
 	}
 
 	// Simulate the leader crashing.
@@ -302,7 +305,7 @@ func TestCluster_LeaderFailureTriggersReElectionWithoutDataLoss(t *testing.T) {
 		t.Fatalf("Propose after failover: %v", err)
 	}
 	for _, n := range survivors {
-		if !waitFor(t, 3*time.Second, func() bool { return n.rf.LastApplied() >= index2 }) {
+		if !testutil.Eventually(3*time.Second, func() bool { return n.rf.LastApplied() >= index2 }) {
 			t.Fatalf("surviving node %d never applied post-failover index %d", n.id, index2)
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"stratum/internal/kvstorage"
+	"stratum/testutil"
 )
 
 func newTestRaft(t *testing.T, id int64, opts ...Option) (*Raft, *Transport, chan ApplyMsg) {
@@ -21,18 +22,6 @@ func newTestRaft(t *testing.T, id int64, opts ...Option) (*Raft, *Transport, cha
 	}
 	t.Cleanup(rf.Stop)
 	return rf, transport, applyCh
-}
-
-func waitFor(t *testing.T, timeout time.Duration, cond func() bool) bool {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return true
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	return cond()
 }
 
 // readUntilIndex reads from applyCh, discarding any messages (such as
@@ -60,7 +49,7 @@ func TestSingleNode_BecomesLeader(t *testing.T) {
 	rf, _, _ := newTestRaft(t, 1)
 	rf.Run()
 
-	if !waitFor(t, 2*time.Second, rf.IsLeader) {
+	if !testutil.Eventually(2*time.Second, rf.IsLeader) {
 		t.Fatalf("single node never became leader")
 	}
 	id, known := rf.LeaderID()
@@ -73,7 +62,7 @@ func TestSingleNode_ProposeCommitsAndApplies(t *testing.T) {
 	rf, _, applyCh := newTestRaft(t, 1)
 	rf.Run()
 
-	if !waitFor(t, 2*time.Second, rf.IsLeader) {
+	if !testutil.Eventually(2*time.Second, rf.IsLeader) {
 		t.Fatalf("never became leader")
 	}
 
@@ -110,7 +99,9 @@ func TestSingleNode_ProposeOnNonLeaderFails(t *testing.T) {
 func TestSingleNode_ProposeRespectsCancelledContext(t *testing.T) {
 	rf, _, _ := newTestRaft(t, 1)
 	rf.Run()
-	waitFor(t, 2*time.Second, rf.IsLeader)
+	if !testutil.Eventually(2*time.Second, rf.IsLeader) {
+		t.Fatal("never became leader")
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -134,15 +125,16 @@ func TestSingleNode_PersistsAndRecoversStateAcrossRestart(t *testing.T) {
 		t.Fatalf("NewRaft: %v", err)
 	}
 	rf1.Run()
-	if !waitFor(t, 2*time.Second, rf1.IsLeader) {
+	if !testutil.Eventually(2*time.Second, rf1.IsLeader) {
 		t.Fatalf("never became leader")
 	}
-	if _, _, err := rf1.Propose(context.Background(), []byte("persisted-entry")); err != nil {
+	idx, _, err := rf1.Propose(t.Context(), []byte("persisted-entry"))
+	if err != nil {
 		t.Fatalf("Propose: %v", err)
 	}
-	// Give the apply loop a moment to actually apply it before we tear
-	// down, so LastApplied reflects it.
-	waitFor(t, time.Second, func() bool { return rf1.LastApplied() >= 1 })
+	if got := readUntilIndex(t, applyCh1, idx, time.Second); string(got.Command) != "persisted-entry" {
+		t.Fatalf("unexpected apply: %v", got)
+	}
 	rf1.Stop()
 
 	// Reopen against the same persisted state. The node ID need not match
@@ -158,6 +150,9 @@ func TestSingleNode_PersistsAndRecoversStateAcrossRestart(t *testing.T) {
 		t.Fatalf("NewRaft after reopen: %v", err)
 	}
 	t.Cleanup(rf2.Stop)
+	if rf2.lastLogIndex() < idx || string(rf2.logEntry(idx).Data) != "persisted-entry" {
+		t.Fatalf("reopened log missing proposal at %d", idx)
+	}
 
 	if rf2.Term() < 1 {
 		t.Fatalf("Term() after reopen = %d, want >= 1 (persisted term must survive restart)", rf2.Term())
@@ -167,7 +162,9 @@ func TestSingleNode_PersistsAndRecoversStateAcrossRestart(t *testing.T) {
 func TestSingleNode_StopIsGraceful(t *testing.T) {
 	rf, _, _ := newTestRaft(t, 1)
 	rf.Run()
-	waitFor(t, 2*time.Second, rf.IsLeader)
+	if !testutil.Eventually(2*time.Second, rf.IsLeader) {
+		t.Fatal("never became leader")
+	}
 
 	done := make(chan struct{})
 	go func() {
@@ -191,7 +188,9 @@ func TestSingleNode_StopIsGraceful(t *testing.T) {
 func TestSingleNode_StopIsIdempotent(t *testing.T) {
 	rf, _, _ := newTestRaft(t, 1)
 	rf.Run()
-	waitFor(t, 2*time.Second, rf.IsLeader)
+	if !testutil.Eventually(2*time.Second, rf.IsLeader) {
+		t.Fatal("never became leader")
+	}
 
 	rf.Stop()
 	rf.Stop() // must not panic or block

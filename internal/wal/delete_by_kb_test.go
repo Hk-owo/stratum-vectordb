@@ -2,19 +2,8 @@ package wal
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
-
-	"stratum/internal/types"
 )
-
-// walReader is the read surface both implementations share, so one assertion can
-// cover the real log and the in-memory one.
-type walReader interface {
-	ChangesInRange(ctx context.Context, kbID string, fromExclusive, toInclusive int64) (map[int64]VersionDelta, error)
-	RecoverCursors(ctx context.Context) (map[string]int64, error)
-	Recover(ctx context.Context) ([]types.PendingRecord, error)
-}
 
 // assertOneKnowledgeBaseDropped checks both halves of the rewrite: the deleted
 // knowledge base is gone from every read, and the other one is untouched.
@@ -22,7 +11,7 @@ type walReader interface {
 // The version ids are deliberately interleaved (kb-drop owns 1 and 3, kb-keep owns 2
 // and 4) so that membership has to be decided by what the records say rather than by
 // a numeric range.
-func assertOneKnowledgeBaseDropped(t *testing.T, w walReader, dropped, kept string, keptVersions []int64) {
+func assertOneKnowledgeBaseDropped(t *testing.T, w WAL, dropped, kept string, keptVersions []int64) {
 	t.Helper()
 	ctx := context.Background()
 
@@ -64,93 +53,22 @@ func assertOneKnowledgeBaseDropped(t *testing.T, w walReader, dropped, kept stri
 	}
 }
 
-// A knowledge-base deletion has to take its WAL records with it — and only its own.
-// The log is shared by every knowledge base on the node, so a rewrite that
-// over-matches would silently destroy another one's replay input.
-func TestFileWAL_DeleteByKBDropsOneKnowledgeBaseOnly(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "wal")
-	ctx := context.Background()
-
-	seed, err := NewFileWAL(path)
-	if err != nil {
-		t.Fatalf("NewFileWAL: %v", err)
-	}
-	writeCommittedVersion(t, seed, "kb-drop", 0, 1)
-	writeCommittedVersion(t, seed, "kb-drop", 1, 3)
-	writeCommittedVersion(t, seed, "kb-keep", 0, 2)
-	writeCommittedVersion(t, seed, "kb-keep", 2, 4)
-	for _, c := range []struct {
-		kb string
-		v  int64
-	}{{"kb-drop", 3}, {"kb-keep", 4}} {
-		if err := seed.WriteCursor(ctx, c.kb, c.v); err != nil {
-			t.Fatalf("WriteCursor(%s): %v", c.kb, err)
+func testDeleteByKB(t *testing.T, w WAL, reopen func() WAL) {
+	ctx := t.Context()
+	for i, kb := range []string{"kb-drop", "kb-keep"} {
+		first := int64(i + 1)
+		writeCommittedVersion(t, w, kb, 0, first)
+		writeCommittedVersion(t, w, kb, first, first+2)
+		if err := w.WriteCursor(ctx, kb, first+2); err != nil {
+			t.Fatal(err)
 		}
-	}
-	// An unfinished delete mark would be a pending record on the NEXT open, which is
-	// what the assertion below has to find gone.
-	if err := seed.WriteDeleteMark(ctx, "kb-drop"); err != nil {
-		t.Fatalf("WriteDeleteMark: %v", err)
-	}
-	if err := seed.Close(); err != nil {
-		t.Fatalf("close: %v", err)
-	}
-
-	// Delete through a freshly opened log, the way a restarted node reaches it.
-	w, err := NewFileWAL(path)
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
-	if err := w.DeleteByKB(ctx, "kb-drop"); err != nil {
-		t.Fatalf("DeleteByKB: %v", err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatalf("close after rewrite: %v", err)
-	}
-
-	// Read everything back from the FILE — the test must not trust the in-memory
-	// index the call just trimmed.
-	got, err := NewFileWAL(path)
-	if err != nil {
-		t.Fatalf("reopen after rewrite: %v", err)
-	}
-	defer got.Close()
-	assertOneKnowledgeBaseDropped(t, got, "kb-drop", "kb-keep", []int64{2, 4})
-}
-
-// The mock keeps the same contract, so module tests can rely on it.
-func TestMockWAL_DeleteByKBDropsOneKnowledgeBaseOnly(t *testing.T) {
-	ctx := context.Background()
-	w := NewMockWAL()
-
-	write := func(kb string, parent, version int64) {
-		t.Helper()
-		if err := w.WriteBegin(ctx, kb, parent, changesFixture("doc")); err != nil {
-			t.Fatalf("WriteBegin(%s): %v", kb, err)
-		}
-		if err := w.WriteVersionID(ctx, kb, version); err != nil {
-			t.Fatalf("WriteVersionID(v%d): %v", version, err)
-		}
-		if err := w.WriteCommit(ctx, version); err != nil {
-			t.Fatalf("WriteCommit(v%d): %v", version, err)
-		}
-	}
-	write("kb-drop", 0, 1)
-	write("kb-drop", 1, 3)
-	write("kb-keep", 0, 2)
-	write("kb-keep", 2, 4)
-	if err := w.WriteCursor(ctx, "kb-drop", 3); err != nil {
-		t.Fatalf("WriteCursor(kb-drop): %v", err)
-	}
-	if err := w.WriteCursor(ctx, "kb-keep", 4); err != nil {
-		t.Fatalf("WriteCursor(kb-keep): %v", err)
 	}
 	if err := w.WriteDeleteMark(ctx, "kb-drop"); err != nil {
-		t.Fatalf("WriteDeleteMark: %v", err)
+		t.Fatal(err)
 	}
-
+	w = reopen()
 	if err := w.DeleteByKB(ctx, "kb-drop"); err != nil {
-		t.Fatalf("DeleteByKB: %v", err)
+		t.Fatal(err)
 	}
-	assertOneKnowledgeBaseDropped(t, w, "kb-drop", "kb-keep", []int64{2, 4})
+	assertOneKnowledgeBaseDropped(t, reopen(), "kb-drop", "kb-keep", []int64{2, 4})
 }

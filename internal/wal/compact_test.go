@@ -5,29 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"stratum/internal/types"
 )
-
-func changesFixture(docID string) []types.DocChange {
-	return []types.DocChange{{Op: types.ChangeOpAdd, DocID: docID, Content: docID + "-content"}}
-}
-
-// writeCommittedVersion appends a complete BEGIN/VERSION_ID/COMMIT triple, the
-// shape a successful CreateVersion leaves behind.
-func writeCommittedVersion(t *testing.T, w *FileWAL, kbID string, parentVersionID, versionID int64) {
-	t.Helper()
-	ctx := context.Background()
-	if err := w.WriteBegin(ctx, kbID, parentVersionID, changesFixture("doc")); err != nil {
-		t.Fatalf("WriteBegin(v%d): %v", versionID, err)
-	}
-	if err := w.WriteVersionID(ctx, kbID, versionID); err != nil {
-		t.Fatalf("WriteVersionID(v%d): %v", versionID, err)
-	}
-	if err := w.WriteCommit(ctx, versionID); err != nil {
-		t.Fatalf("WriteCommit(v%d): %v", versionID, err)
-	}
-}
 
 // A committed version at or below the watermark is dropped: after compaction and a
 // reopen, its changes are GONE — reported as a missing key, which is what tells a

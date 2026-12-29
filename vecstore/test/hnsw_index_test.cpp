@@ -930,6 +930,17 @@ std::string FindSidecarLine(const std::vector<std::string>& lines, const std::st
   return "";
 }
 
+TEST_F(HNSWVectorIndexTest, QuantizedBaselineCountsOnlyTrainingBatch) {
+  std::mt19937 rng(46);
+  QuantizerConfig cfg;
+  cfg.type = QuantizerType::kSQ8;
+  HNSWVectorIndex index(cfg);
+  ASSERT_TRUE(index.Build(MakeRandomChunks(40, rng), MetricType::COSINE).ok());
+  ASSERT_TRUE(index.AddChunks({ChunkVector{"extra", RandomVector(rng)}}).ok());
+  ASSERT_TRUE(index.Save(save_path_).ok());
+  EXPECT_EQ(FindSidecarLine(ReadLines(save_path_ + ".ids"), "trained "), "trained 40 0");
+}
+
 TEST_F(HNSWVectorIndexTest, SidecarRecordsCodebookBaselineAndInheritsItOnAppend) {
   std::mt19937 rng(46);
   const auto base_chunks = MakeRandomChunks(40, rng);

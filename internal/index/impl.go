@@ -399,7 +399,7 @@ type IndexManagerImpl struct {
 	// installShards serialise InstallIndex per version (see install.go). They
 	// exist because one version can be shipped more than once, and two installs
 	// interleaving their renames leaves an index file beside the wrong sidecar.
-	installShards [installShardCount]sync.Mutex
+	installShards [installShardCount]installShard
 
 	// readInflight merges concurrent ReadIndexFiles calls for the SAME version:
 	// the first caller reads the pair off disk, the rest wait for it and share

@@ -42,7 +42,7 @@ func TestPushHandler_VersionPresence(t *testing.T) {
 	}
 
 	// After the version is pushed, the same query answers true.
-	leader, _, _ := startLeaderServer(t, newFakeVecstore())
+	leader := newLeaderFixture(t)
 	if err := leader.versionDoc.Write(ctx, "kb-1", 5, "doc-1"); err != nil {
 		t.Fatal(err)
 	}

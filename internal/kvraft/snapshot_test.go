@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+
+	"stratum/testutil"
 )
 
 // TestSnapshot_LocalCompactionRoundTrip exercises the snapshot machinery
@@ -18,7 +20,7 @@ func TestSnapshot_LocalCompactionRoundTrip(t *testing.T) {
 	rf, _, applyCh := newTestRaft(t, 1, WithMaxLogLength(8), WithLogger(zap.NewNop()))
 	rf.Run()
 
-	if !waitFor(t, 2*time.Second, rf.IsLeader) {
+	if !testutil.Eventually(2*time.Second, rf.IsLeader) {
 		t.Fatalf("single node never became leader")
 	}
 
@@ -90,7 +92,7 @@ func TestSnapshot_LocalCompactionRoundTrip(t *testing.T) {
 func TestSnapshot_Bookkeeping(t *testing.T) {
 	rf, _, applyCh := newTestRaft(t, 1, WithMaxLogLength(64), WithLogger(zap.NewNop()))
 	rf.Run()
-	if !waitFor(t, 2*time.Second, rf.IsLeader) {
+	if !testutil.Eventually(2*time.Second, rf.IsLeader) {
 		t.Fatalf("single node never became leader")
 	}
 
@@ -265,7 +267,7 @@ func TestCluster_SnapshotCatchesUpLaggingFollower(t *testing.T) {
 	baselineDeadline := time.Now().Add(15 * time.Second)
 	for i := 0; ; i++ {
 		idx, _ := proposeToLeader(t, nodes, []byte(fmt.Sprintf("pre-partition-%d", i)), 5*time.Second)
-		if waitFor(t, 2*time.Second, func() bool {
+		if testutil.Eventually(2*time.Second, func() bool {
 			for _, nd := range nodes {
 				if nd.rf.LastApplied() < idx {
 					return false
@@ -300,7 +302,7 @@ func TestCluster_SnapshotCatchesUpLaggingFollower(t *testing.T) {
 	if leaderBase <= laggardLastApplied {
 		t.Fatalf("leader log base %d never passed laggard's last applied %d", leaderBase, laggardLastApplied)
 	}
-	if !waitFor(t, 5*time.Second, func() bool { return leader.rf.LastApplied() >= leaderBase }) {
+	if !testutil.Eventually(5*time.Second, func() bool { return leader.rf.LastApplied() >= leaderBase }) {
 		t.Fatalf("leader never applied up to its own log base %d", leaderBase)
 	}
 
@@ -318,14 +320,14 @@ func TestCluster_SnapshotCatchesUpLaggingFollower(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("laggard never installed a snapshot from the leader")
 	}
-	if !waitFor(t, 10*time.Second, func() bool { return restarted.rf.LastApplied() >= leaderBase }) {
+	if !testutil.Eventually(10*time.Second, func() bool { return restarted.rf.LastApplied() >= leaderBase }) {
 		t.Fatalf("laggard never caught up: LastApplied=%d, want >= %d", restarted.rf.LastApplied(), leaderBase)
 	}
 
 	// Phase 5: normal incremental replication resumes on top of the
 	// installed snapshot.
 	idx, _ := proposeToLeader(t, nodes, []byte("after-catchup"), 5*time.Second)
-	if !waitFor(t, 5*time.Second, func() bool { return restarted.rf.LastApplied() >= idx }) {
+	if !testutil.Eventually(5*time.Second, func() bool { return restarted.rf.LastApplied() >= idx }) {
 		t.Fatalf("laggard never applied post-snapshot index %d (LastApplied=%d)", idx, restarted.rf.LastApplied())
 	}
 }

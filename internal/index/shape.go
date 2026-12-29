@@ -242,16 +242,22 @@ func (im *IndexManagerImpl) canReshape(ctx context.Context, key indexKey) bool {
 	if fixed {
 		return false
 	}
-	if im.kbMetaGetter != nil {
-		kb, err := im.kbMetaGetter(ctx, key.kbID)
-		if err != nil {
-			return false
-		}
-		fixed = kb.IndexType != "" && kb.IndexType != "AUTO"
+	kb, err := im.buildMetadata(ctx, key.kbID)
+	if err != nil {
+		return false
 	}
-	if !fixed && im.cfg.IVFThresholdChunks > 0 && im.cfg.FlatThresholdChunks > 0 {
+	fixed = kb.IndexType != "" && kb.IndexType != "AUTO"
+	if !fixed && im.cfg.IVFThresholdChunks > 0 && (im.cfg.FlatThresholdChunks > 0 || kb.QuantizerType == "PQ") {
 		n, err := im.artifactChunkCount(key.kbID, key.versionID)
-		fixed = err == nil && n <= im.cfg.FlatThresholdChunks
+		if err == nil {
+			fixed = im.cfg.FlatThresholdChunks > 0 && n <= im.cfg.FlatThresholdChunks
+			// A hot rebuild must not reproduce the same full-precision fallback.
+			q, _, bits := quantizerForKB(kb, false)
+			if pqSamplesShort(q, bits, n) && im.artifactShape(key.kbID, key.versionID) == shapeFlat &&
+				im.chooseShape(ctx, key.kbID, key.versionID, kb.IndexType, n, false) == shapeIVF {
+				fixed = true
+			}
+		}
 	}
 	if fixed && entry != nil {
 		im.mu.Lock()

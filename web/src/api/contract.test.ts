@@ -1,25 +1,9 @@
-/**
- * 契约测试：用**前端自己的代码**（`api` / `kbPath` / `awaitVersionOnce`）去打一个
- * 真在跑的 gateway，验证它发出的请求形状网关能正确理解。
- *
- * 为什么需要它——curl 验证的是"网关的端点没问题"，而这份文件验证的是"**前端的
- * 调用没问题**"。两者的差别是真实存在的：路径拼错、枚举名写成别的写法、`int64`
- * 忘了转字符串，这些都能让 curl 通过而前端静默失败。
- *
- * 它是一个**集成**测试：网关不可达时整体跳过，所以 `npm test` 在没有后端的机器上
- * 仍然全绿。跑它之前先起链路：
- *
- *     ./start.sh        # 或手动起 router + gateway + /ops/start
- *
- * **后端必须只服务这一个测试。** 这份文件建库、删库、放弃版本，前提是没有别人在
- * 动同一个集群。实测过一次反面：另一套集成测试（1000+ 个知识库）共用同一批节点时，
- * 建库返回成功而紧随其后的 GET 报 not found —— 不是代码错，是两端在同一份状态上
- * 互相踩。遇到这种间歇失败，先确认后端是独占的，再怀疑代码；用 STRATUM_GATEWAY
- * 指向一个专属实例即可。
- */
+// 此套件会建库、写版本和删库，请使用独占的测试网关。
 import { beforeAll, describe, expect, it } from 'vitest'
 
-import { ApiError, api, kbPath, setApiBase } from './client'
+import { STAGES } from '../pending/decide'
+import { ApiError, api, kbPath } from './client'
+import { useTestGateway } from './testGateway'
 import { awaitVersionOnce } from './queries'
 import {
   AwaitTarget,
@@ -32,58 +16,59 @@ import {
 import type { GetSystemStatusResponse, HealthCheckResponse } from './gen/admin'
 import type { QueryResponse } from './gen/query'
 
-const GATEWAY = process.env.STRATUM_GATEWAY ?? 'http://127.0.0.1:8081'
+// 单次服务端等待最多 5 秒。超过窗口后，调用方在总预算内继续查询。
+const SERVER_WAIT_TIMEOUT_MS = 5_000
+const TARGET_BUDGET_MS = 30_000
 
-/** 先探一次。不可达就整体跳过——没有后端的机器上不该红。 */
-async function gatewayAlive(): Promise<boolean> {
-  try {
-    const res = await fetch(`${GATEWAY}/api/health`, { signal: AbortSignal.timeout(3000) })
-    return res.status === 200
-  } catch {
-    return false
+// 刚提交的元数据可能还没应用到接待读请求的副本。只重试已知对象的可见性错误。
+async function readAfterWrite<T>(
+  read: () => Promise<T>,
+  reasons: string[],
+  deadline = Date.now() + TARGET_BUDGET_MS,
+): Promise<T> {
+  for (;;) {
+    try {
+      return await read()
+    } catch (error) {
+      if (!(error instanceof ApiError) || !reasons.includes(error.reason) || Date.now() >= deadline) throw error
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
   }
 }
-
-const alive = await gatewayAlive()
-
-/**
- * 等服务端单次窗口到点就再问一次，直到目标达成或超出总预算。
- *
- * 服务端每次等待的上限是 5s（Go 侧 awaitMaxWait），传更大的值不会等更久——
- * 它到点就带着当前状态返回。所以"等到 INDEX_READY"这件事必须由调用方轮询，
- * 而不是把一个很大的 timeout 塞进单次请求（那正是 awaitUntilTerminal 的做法）。
- */
-const SERVER_WAIT_TIMEOUT_MS = 5_000
 
 async function awaitTarget(
   kbId: string,
   versionId: string,
   target: AwaitTarget,
-  totalBudgetMs = 30_000,
-): Promise<string> {
-  const deadline = Date.now() + totalBudgetMs
+  requireIndex = false,
+): Promise<void> {
+  const deadline = Date.now() + TARGET_BUDGET_MS
   for (;;) {
-    const resp = await awaitVersionOnce(kbId, {
-      knowledge_base_id: kbId,
-      version_id: versionId,
-      target,
-      wait_timeout_ms: String(SERVER_WAIT_TIMEOUT_MS),
-    })
-    const reached =
-      target === AwaitTarget.AWAIT_TARGET_QUERYABLE
-        ? resp.stage === 'INDEX_READY'
-        : resp.stage !== 'DATA_PENDING'
-    if (reached || Date.now() > deadline) return resp.stage
+    const resp = await readAfterWrite(
+      () => awaitVersionOnce(kbId, {
+        knowledge_base_id: kbId,
+        version_id: versionId,
+        target,
+        wait_timeout_ms: String(SERVER_WAIT_TIMEOUT_MS),
+      }),
+      ['version_not_found'],
+      deadline,
+    )
+    // 两种目标都以数据持久化为完成条件，首次查询才会触发按需建索引。
+    if (resp.stage === STAGES.indexReady) return
+    if (resp.stage === STAGES.dataDurable && !requireIndex) return
+    if ((resp.stage !== STAGES.dataPending && resp.stage !== STAGES.dataDurable) || Date.now() >= deadline) {
+      throw new Error(`版本 ${versionId} 未达成 ${target}，当前阶段 ${resp.stage}`)
+    }
+    if (resp.stage === STAGES.dataDurable) await new Promise((resolve) => setTimeout(resolve, 100))
   }
 }
 
-describe.skipIf(!alive)('与真实 gateway 的契约', () => {
+describe('与真实 gateway 的契约', () => {
   let kbId = ''
+  let versionId = ''
 
-  beforeAll(() => {
-    // 关键一步：桌面壳就是这么用的（WebView 非同源，必须给绝对地址）。
-    setApiBase(GATEWAY)
-  })
+  beforeAll(useTestGateway)
 
   it('GET /api/health → 枚举是字符串（protojson）', async () => {
     const h = await api.get<HealthCheckResponse>('/api/health')
@@ -91,7 +76,7 @@ describe.skipIf(!alive)('与真实 gateway 的契约', () => {
     expect(h.status).toMatch(/^HEALTH_STATUS_/)
   })
 
-  it('GET /api/system-status → 九个字段都在（含旧界面缺的那四个）', async () => {
+  it('GET /api/system-status → 九个字段都在（含旧界面缺的那四个）', { timeout: 15_000 }, async () => {
     const s = await api.get<GetSystemStatusResponse>('/api/system-status')
     for (const k of [
       'stuck_versions',
@@ -113,14 +98,20 @@ describe.skipIf(!alive)('与真实 gateway 的契约', () => {
       chunk_overlap_size: 64,
       index_type: 'INDEX_TYPE_HNSW',
       similarity: 'SIMILARITY_COSINE',
-      embed_config: { service_addr: 'http://localhost:8080', model_id: 'mock-embed-v1' },
+      embed_config: {
+        service_addr: process.env.STRATUM_TEST_EMBED_URL || 'http://localhost:8080',
+        model_id: 'mock-embed-v1',
+      },
     })
     expect(r.knowledge_base_id).not.toBe('')
     kbId = r.knowledge_base_id
   })
 
-  it('GET /api/knowledge-bases/{id} → 单一 KB 详情', async () => {
-    const r = await api.get<GetKnowledgeBaseResponse>(kbPath(kbId))
+  it('GET /api/knowledge-bases/{id} → 单一 KB 详情', { timeout: 35_000 }, async () => {
+    const r = await readAfterWrite(
+      () => api.get<GetKnowledgeBaseResponse>(kbPath(kbId)),
+      ['knowledge_base_not_found'],
+    )
     expect(r.knowledge_base?.knowledge_base_id).toBe(kbId)
   })
 
@@ -132,60 +123,56 @@ describe.skipIf(!alive)('与真实 gateway 的契约', () => {
       changes: [{ op: 'CHANGE_OP_ADD', doc_id: 'docs/契约.txt', content: '契约测试内容' }],
     })
     // 响应里的 int64 也必须是字符串——前端的类型就是这么声明的。
-    expect(typeof r.version_id).toBe('string')
+    expect(r.version_id).toMatch(/^[1-9]\d*$/)
+    versionId = r.version_id
   })
 
-  it('POST …/await → 两种 target 都认', async () => {
-    const vs = await api.get<ListVersionsResponse>(kbPath(kbId, '/versions'))
-    const vid = vs.versions[vs.versions.length - 1]?.version_id ?? '0'
-
-    const durableStage = await awaitTarget(kbId, vid, AwaitTarget.AWAIT_TARGET_DATA_DURABLE)
-    expect(typeof durableStage).toBe('string')
-
-    // 轮询到 READY：单次窗口只有 5s，靠一个大的 timeout 是等不到的。
-    expect(await awaitTarget(kbId, vid, AwaitTarget.AWAIT_TARGET_QUERYABLE)).toBe('INDEX_READY')
+  it('POST …/await → 两种 target 都认', { timeout: 2 * TARGET_BUDGET_MS + 10_000 }, async () => {
+    for (const target of [AwaitTarget.AWAIT_TARGET_DATA_DURABLE, AwaitTarget.AWAIT_TARGET_QUERYABLE]) {
+      await awaitTarget(kbId, versionId, target)
+    }
   })
 
   it('GET …/versions → 两个状态位都是字符串枚举', async () => {
     const vs = await api.get<ListVersionsResponse>(kbPath(kbId, '/versions'))
-    const v = vs.versions[0]
-    expect(typeof v?.version_id).toBe('string')
+    const v = vs.versions.find((version) => version.version_id === versionId)
+    expect(v?.version_id).toBe(versionId)
     expect(v?.data_status).toMatch(/^DATA_STATUS_/)
     expect(v?.index_status).toMatch(/^INDEX_STATUS_/)
   })
 
-  it('POST /api/query-text → 文本检索（网关代 embed）', async () => {
-    const r = await api.post<QueryResponse>('/api/query-text', {
-      knowledge_base_id: kbId,
-      text: '契约测试内容',
-      top_k: 3,
-    })
+  function queryVersion(id: string, text: string) {
+    return readAfterWrite(
+      () => api.post<QueryResponse>('/api/query-text', {
+        knowledge_base_id: kbId, version_id: id, text, top_k: 3,
+      }),
+      ['version_not_found', 'version_pending', 'index_not_ready'],
+    )
+  }
+
+  it('POST /api/query-text → 文本检索（网关代 embed）', { timeout: 35_000 }, async () => {
+    const r = await queryVersion(versionId, '契约测试内容')
     expect(Array.isArray(r.results)).toBe(true)
-    expect(typeof r.version_id).toBe('string')
+    expect(r.version_id).toBe(versionId)
+    expect(r.results.length).toBeGreaterThan(0)
     // storage_degraded 必须存在：它是只读用户唯一的降级信号。
     expect(typeof r.storage_degraded).toBe('boolean')
   })
 
   it('POST …/rollback → 激活（target_version_id，不是 version_id）', async () => {
-    const vs = await api.get<ListVersionsResponse>(kbPath(kbId, '/versions'))
-    const vid = vs.versions[vs.versions.length - 1]?.version_id ?? '0'
-
     const r = await api.post<RollbackVersionResponse>(kbPath(kbId, '/rollback'), {
       knowledge_base_id: kbId,
-      target_version_id: vid,
+      target_version_id: versionId,
     })
     expect(r.success).toBe(true)
   })
 
   it('POST …/warmup 与 …/rebuild → 端点与契约', async () => {
-    const vs = await api.get<ListVersionsResponse>(kbPath(kbId, '/versions'))
-    const vid = vs.versions[vs.versions.length - 1]?.version_id ?? '0'
-
     await expect(
-      api.post(kbPath(kbId, '/warmup'), { knowledge_base_id: kbId, version_id: vid }),
+      api.post(kbPath(kbId, '/warmup'), { knowledge_base_id: kbId, version_id: versionId }),
     ).resolves.toBeDefined()
     await expect(
-      api.post(kbPath(kbId, '/rebuild'), { knowledge_base_id: kbId, version_id: vid }),
+      api.post(kbPath(kbId, '/rebuild'), { knowledge_base_id: kbId, version_id: versionId }),
     ).resolves.toBeDefined()
   })
 
@@ -209,7 +196,7 @@ describe.skipIf(!alive)('与真实 gateway 的契约', () => {
   })
 
   it('POST …/discard-version → 只接受仍 PENDING 的版本', async () => {
-    // 新提交的版本此刻还是 PENDING——这正是 discard 唯一接受的输入。
+    // 在写入刚提交时尝试放弃该版本。
     const created = await api.post<CreateVersionResponse>(kbPath(kbId, '/versions'), {
       knowledge_base_id: kbId,
       parent_version_id: '0',
@@ -220,10 +207,10 @@ describe.skipIf(!alive)('与真实 gateway 的契约', () => {
       knowledge_base_id: kbId,
       version_id: created.version_id,
     })
-    expect(typeof r.discarded).toBe('boolean')
+    expect(r.discarded).toBe(true)
   })
 
-  it('POST …/delete-version → mode 用完整枚举名', async () => {
+  it('POST …/delete-version → mode 用完整枚举名', { timeout: 3 * TARGET_BUDGET_MS + 10_000 }, async () => {
     const created = await api.post<CreateVersionResponse>(kbPath(kbId, '/versions'), {
       knowledge_base_id: kbId,
       parent_version_id: '0',
@@ -231,10 +218,11 @@ describe.skipIf(!alive)('与真实 gateway 的契约', () => {
       changes: [{ op: 'CHANGE_OP_ADD', doc_id: 'docs/待删.txt', content: '将被删除' }],
     })
 
-    // **必须先等就绪**：还没落地的 PENDING 版本属于 `discard-version` 的辖区，
-    // 对它调 delete-version 服务端会以 `router: no leader available` 回绝
-    // （那个错名是误导性的，见下面的用例）。
-    await awaitTarget(kbId, created.version_id, AwaitTarget.AWAIT_TARGET_QUERYABLE)
+    // 删除要求索引已经离开 PENDING。先等待数据落盘，再查询触发建索引。
+    await awaitTarget(kbId, created.version_id, AwaitTarget.AWAIT_TARGET_DATA_DURABLE)
+    await queryVersion(created.version_id, '将被删除')
+    // 首次查询成功时，索引就绪通知可能尚未提交到 Raft。
+    await awaitTarget(kbId, created.version_id, AwaitTarget.AWAIT_TARGET_QUERYABLE, true)
 
     const r = await api.post<{ success: boolean }>(kbPath(kbId, '/delete-version'), {
       knowledge_base_id: kbId,
@@ -292,10 +280,11 @@ describe.skipIf(!alive)('与真实 gateway 的契约', () => {
   it('错误翻译：不存在的库 → 404 + grpc_code', async () => {
     await expect(api.get(kbPath('definitely-not-a-real-kb'))).rejects.toMatchObject({
       status: 404,
+      grpcCode: 'NotFound',
     })
   })
 
-  it('POST /api/knowledge-bases/delete → 收尾', async () => {
+  it('POST /api/knowledge-bases/delete → 收尾', { timeout: 30_000 }, async () => {
     const r = await api.post<{ success: boolean }>('/api/knowledge-bases/delete', {
       knowledge_base_id: kbId,
     })

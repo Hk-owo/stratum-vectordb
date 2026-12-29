@@ -126,12 +126,8 @@ func TestT4_ClientSDK_WaitsForReadinessAndDiscards(t *testing.T) {
 
 	// A batch that can never land: the embedder is stopped, so nothing reaches
 	// the storage tier.
-	//
-	// The container name is the same in both supported topologies
-	// (scripts/cluster.sh --topology single and scripts/cluster.sh --topology two-tier both call it
-	// stratum-embed), so this runs unchanged under CI's all-in-one cluster.
-	dockerCmd(t, "stop", "stratum-embed")
-	defer dockerCmd(t, "start", "stratum-embed")
+	dockerCmd(t, "stop", embedService)
+	defer dockerCmd(t, "start", embedService)
 
 	doomed, err := c.Submit(ctx, kbID, []client.Change{
 		{Op: "ADD", DocID: "doc-2", Content: "embedder 停着，这篇永远落不了地。"},

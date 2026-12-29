@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"stratum/testutil"
 )
 
 func sameOrder(a, b []string) bool { return strings.Join(a, ",") == strings.Join(b, ",") }
@@ -124,8 +126,8 @@ func TestLocalHealthView_NeverDropsAnAddress(t *testing.T) {
 // a peer that keeps refusing ends up last in the next dispatch's candidate order.
 func TestCoordinatorDispatcher_HealthViewMovesUnreachablePeersBack(t *testing.T) {
 	ctx := context.Background()
-	failing := startFakeDataSyncServer(t, &fakeDataSyncServer{fail: true})
-	healthy := startFakeDataSyncServer(t, &fakeDataSyncServer{})
+	failing := testutil.ServeDataSync(t, &fakeDataSyncServer{fail: true})
+	healthy := testutil.ServeDataSync(t, &fakeDataSyncServer{})
 
 	d := NewCoordinatorDispatcher(CoordinatorDispatcherConfig{
 		Replicas: func(context.Context) ([]string, error) { return []string{failing, healthy}, nil },

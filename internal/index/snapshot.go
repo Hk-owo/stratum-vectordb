@@ -72,7 +72,7 @@ func (im *IndexManagerImpl) abortRewrite(key indexKey, metric vecstorepb.MetricT
 		// Recheck under the publication lock: a peer may already have repaired it.
 		cleanupErr := im.withInstallShard(key.kbID, key.versionID, func() error {
 			path := im.indexPath(key.kbID, key.versionID)
-			if !errors.Is(checkSnapshotCRC(path), errCorruptSnapshot) {
+			if !errors.Is(checkSnapshotCRC(context.Background(), path), errCorruptSnapshot) {
 				return nil
 			}
 			im.loggerOrNop().Error("index: removing corrupt snapshot after failed rewrite", zap.String("path", path), zap.Error(err))
@@ -117,7 +117,7 @@ var errCorruptSnapshot = errors.New("index: invalid snapshot checksum")
 
 // checkSnapshotCRC streams the payload only for checksummed snapshots.
 // Distinguish a torn pair from an I/O failure, which must never trigger deletion.
-func checkSnapshotCRC(path string) error {
+func checkSnapshotCRC(ctx context.Context, path string) error {
 	f, err := os.Open(path + ".ids")
 	if err != nil {
 		return err
@@ -150,11 +150,29 @@ func checkSnapshotCRC(path string) error {
 		return err
 	}
 	defer func() { _ = payload.Close() }()
+	return verifyPayloadCRC(ctx, payload, uint32(want))
+}
+
+func verifyPayloadCRC(ctx context.Context, payload io.Reader, want uint32) error {
 	sum := crc32.New(sidecarCastagnoliTable)
-	if _, err = io.Copy(sum, payload); err != nil {
+	buf := make([]byte, 64<<10)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, err := payload.Read(buf)
+		_, _ = sum.Write(buf[:n])
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if sum.Sum32() != uint32(want) {
+	if sum.Sum32() != want {
 		return errCorruptSnapshot
 	}
 	return nil

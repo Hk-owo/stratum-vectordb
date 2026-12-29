@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"stratum/testutil"
 )
 
 type ensureCall struct {
@@ -13,92 +15,50 @@ type ensureCall struct {
 	target int64
 }
 
-// A knowledge base whose own cursor is behind the tail is picked up; one that is
-// level with it is not. The threshold is what draws the line, and 1 makes "cursor 7,
-// tail 7" not a lag while "cursor 3, tail 9" is.
-func TestLagCatchup_CatchesUpWhatIsBehind(t *testing.T) {
-	var mu sync.Mutex
-	var calls []ensureCall
-	done := make(chan struct{}, 4)
-
-	l := NewLagCatchup(LagCatchupConfig{
-		MinLagVersions: 1,
-		Ensure: func(_ context.Context, kbID string, versionID int64) error {
-			mu.Lock()
-			calls = append(calls, ensureCall{kbID, versionID})
-			mu.Unlock()
-			done <- struct{}{}
-			return nil
-		},
-		Cursor: func() map[string]int64 {
-			return map[string]int64{"kb-behind": 3, "kb-level": 7}
-		},
-	})
-
-	l.SetChainTails(map[string]int64{"kb-behind": 9, "kb-level": 7})
-
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("a knowledge base six versions behind was never picked up")
-	}
-	// Give a wrongly-started second catch-up a chance to show up before asserting.
-	time.Sleep(50 * time.Millisecond)
-
-	mu.Lock()
-	defer mu.Unlock()
-	if len(calls) != 1 || calls[0].kbID != "kb-behind" || calls[0].target != 9 {
-		t.Fatalf("calls = %v, want exactly one: kb-behind → 9", calls)
+// SetChainTails reserves slots synchronously, releasing each after Ensure.
+func waitCatchups(t *testing.T, l *LagCatchup) {
+	t.Helper()
+	if !testutil.Eventually(3*time.Second, func() bool { return l.cfg.NodeState.CatchingUpCount() == 0 }) {
+		t.Fatalf("%d catch-ups still running", l.cfg.NodeState.CatchingUpCount())
 	}
 }
 
-// MinLagVersions raises the bar: at 2, a one-version gap is left alone.
-func TestLagCatchup_MinLagVersionsRaisesTheBar(t *testing.T) {
-	var mu sync.Mutex
-	var calls []ensureCall
-
-	l := NewLagCatchup(LagCatchupConfig{
-		MinLagVersions: 2,
-		Ensure: func(_ context.Context, kbID string, versionID int64) error {
-			mu.Lock()
-			calls = append(calls, ensureCall{kbID, versionID})
-			mu.Unlock()
-			return nil
-		},
-		Cursor: func() map[string]int64 {
-			return map[string]int64{"kb-one-behind": 8, "kb-two-behind": 7}
-		},
-	})
-
-	l.SetChainTails(map[string]int64{"kb-one-behind": 9, "kb-two-behind": 9})
-	// Wait for whichever catch-up starts; then check only the two-behind one did.
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		mu.Lock()
-		n := len(calls)
-		mu.Unlock()
-		if n > 0 || time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if len(calls) != 1 || calls[0].kbID != "kb-two-behind" {
-		t.Fatalf("calls = %v, want only kb-two-behind (the other is just one behind)", calls)
+func TestLagCatchup_Threshold(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		minLag, behind, other int64
+	}{
+		{"default", 0, 8, 9},
+		{"level", 1, 3, 9},
+		{"one_below_threshold", 2, 7, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := make(chan ensureCall, 2)
+			l := NewLagCatchup(LagCatchupConfig{
+				MinLagVersions: tc.minLag,
+				Ensure:         func(_ context.Context, kb string, target int64) error { calls <- ensureCall{kb, target}; return nil },
+				Cursor:         func() map[string]int64 { return map[string]int64{"behind": tc.behind, "other": tc.other} },
+			})
+			l.SetChainTails(map[string]int64{"behind": 9, "other": 9})
+			waitCatchups(t, l)
+			if len(calls) != 1 {
+				t.Fatalf("catch-up count = %d, want 1", len(calls))
+			}
+			if got := <-calls; got != (ensureCall{"behind", 9}) {
+				t.Fatalf("caught up %v, want behind to v9", got)
+			}
+		})
 	}
 }
 
-// Nothing wired, nothing done: a node that never assembled the catch-up must absorb a
-// signal without starting anything (and without panicking). The component is
-// unconditional now, so "not wired" is the only remaining absent state.
 func TestLagCatchup_UnwiredDoesNothing(t *testing.T) {
 	l := NewLagCatchup(LagCatchupConfig{})
 
 	// No Ensure and no Cursor: this must be a no-op, not a panic.
 	l.SetChainTails(map[string]int64{"kb": 99})
-	time.Sleep(50 * time.Millisecond)
+	if l.cfg.NodeState.CatchingUpCount() != 0 {
+		t.Fatal("started without a data source")
+	}
 }
 
 // A knowledge base already catching up is not started again: the signal repeats every
@@ -107,6 +67,8 @@ func TestLagCatchup_UnwiredDoesNothing(t *testing.T) {
 func TestLagCatchup_DoesNotStartTheSameKnowledgeBaseTwice(t *testing.T) {
 	started := make(chan struct{}, 4)
 	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 
 	l := NewLagCatchup(LagCatchupConfig{
 		Ensure: func(ctx context.Context, _ string, _ int64) error {
@@ -128,10 +90,10 @@ func TestLagCatchup_DoesNotStartTheSameKnowledgeBaseTwice(t *testing.T) {
 	l.SetChainTails(map[string]int64{"kb": 99})
 	l.SetChainTails(map[string]int64{"kb": 99})
 	l.SetChainTails(map[string]int64{"kb": 99})
-	close(release)
+	unblock()
 
 	// Drain: exactly one start, and after it finishes the slot is free again.
-	time.Sleep(100 * time.Millisecond)
+	waitCatchups(t, l)
 	if n := len(started); n != 0 {
 		t.Fatalf("%d further catch-ups started while one was already running", n)
 	}
@@ -142,6 +104,8 @@ func TestLagCatchup_DoesNotStartTheSameKnowledgeBaseTwice(t *testing.T) {
 func TestLagCatchup_BoundsConcurrentCatchUps(t *testing.T) {
 	started := make(chan struct{}, 8)
 	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 
 	l := NewLagCatchup(LagCatchupConfig{
 		MaxConcurrentKBs: 1,
@@ -161,11 +125,17 @@ func TestLagCatchup_BoundsConcurrentCatchUps(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("nothing started")
 	}
-	time.Sleep(100 * time.Millisecond)
+	if n := l.cfg.NodeState.CatchingUpCount(); n != 1 {
+		t.Fatalf("active=%d, want 1", n)
+	}
 	if n := len(started); n != 0 {
 		t.Fatalf("%d catch-ups started past the bound of 1", n)
 	}
-	close(release)
+	unblock()
+	waitCatchups(t, l)
+	if n := len(started); n != 0 {
+		t.Fatalf("extra starts: %d", n)
+	}
 }
 
 // The delay is real, bounded by Jitter, and derived from the knowledge base id — two

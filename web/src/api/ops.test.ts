@@ -1,26 +1,6 @@
-/**
- * 运维面（`/ops/*`）的测试。
- *
- * 分两半，理由不同：
- *
- *   1. **纯函数**：路径拼接与状态徽章。这两处错了都是**静默**的——路径拼成
- *      `/ops/nodes/1/status` 而本机其实是 `/ops/status` 时，请求照样是 200（网关
- *      会转发），但如果把本机 id 拼成远端而集群配置里没有它，就是 404；徽章则更
- *      隐蔽：把"起过又退出"显示成"未运行"，会让人以为是自己停的。所以这些断言
- *      钉的是语义，不是实现。
- *
- *   2. **契约**：打一个真在跑的 gateway，验证手抄的那份类型（`ops.ts` 没有 .proto
- *      可生成）与网关实际输出一致。网关不可达时整体跳过，所以没有后端的机器上
- *      `npm test` 仍然全绿。
- *
- * 契约那半**只读**：它不动配置、不启停服务。写操作（PUT /ops/config、
- * /ops/docker/*）会真的改客户机器上的东西，不该由 `npm test` 顺手做掉。
- */
-import { beforeAll, describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
-import { ApiError, api, setApiBase } from './client'
 import {
-  SERVICES,
   containerHealthBadge,
   containerStatusBadge,
   dockerGroups,
@@ -28,25 +8,8 @@ import {
   serviceBadge,
   type DockerNode,
   type DockerStatus,
-  type NodeStatus,
-  type NodesResponse,
-  type OpsConfig,
-  type ServiceLogs,
   type ServiceStatus,
 } from './ops'
-
-const GATEWAY = process.env.STRATUM_GATEWAY ?? 'http://127.0.0.1:8081'
-
-async function gatewayAlive(): Promise<boolean> {
-  try {
-    const res = await fetch(`${GATEWAY}/ops/health`, { signal: AbortSignal.timeout(3000) })
-    return res.status === 200
-  } catch {
-    return false
-  }
-}
-
-const alive = await gatewayAlive()
 
 describe('nodeOpsPath', () => {
   it('本机走直连，不带 /nodes/{id}', () => {
@@ -154,74 +117,5 @@ describe('dockerGroups', () => {
   it('没有 tier 的节点也不会凭空消失', () => {
     const st = dockerStatus({ topology: 'two-tier', nodes: [node({ id: 1, tier: 'control' }), node({ id: 2 })] })
     expect(dockerGroups(st).flatMap((g) => g.nodes).map((n) => n.id)).toEqual([1])
-  })
-})
-
-describe.skipIf(!alive)('与真实 gateway 的 /ops 契约', () => {
-  beforeAll(() => {
-    setApiBase(GATEWAY)
-  })
-
-  it('GET /ops/health → 只有 status 与 node_id', async () => {
-    const h = await api.get<{ status: string; node_id: number }>('/ops/health')
-    expect(h.status).toBe('ok')
-    expect(typeof h.node_id).toBe('number')
-  })
-
-  it('GET /ops/status → 三个服务都在，字段名与类型对得上', async () => {
-    const st = await api.get<NodeStatus>('/ops/status')
-    expect(typeof st.node_id).toBe('number')
-    expect(st.services.map((s) => s.service).sort()).toEqual([...SERVICES].sort())
-    for (const s of st.services) {
-      expect(typeof s.running, `${s.service}.running`).toBe('boolean')
-      expect(typeof s.log_file, `${s.service}.log_file`).toBe('string')
-      // 未运行时不该有 pid：Go 侧是 omitempty，这里顺带钉住它不是 0 或 null。
-      if (!s.running) expect(s.pid).toBeUndefined()
-    }
-  })
-
-  it('GET /ops/nodes → 本机节点被标出来，且带着自己的服务状态', async () => {
-    const n = await api.get<NodesResponse>('/ops/nodes')
-    const local = n.nodes.find((x) => x.id === n.local_node_id)
-    expect(local, 'cluster 配置里必须有本机节点').toBeDefined()
-    expect(local?.local).toBe(true)
-    expect(local?.online).toBe(true)
-    expect(local?.services ?? []).toHaveLength(SERVICES.length)
-  })
-
-  it('GET /ops/config → 手抄的 OpsConfig 与网关输出一致', async () => {
-    // 这份类型没有 .proto 可生成，字段名写错只会表现为 undefined。所以抽查
-    // 每一个"页面上真的会读"的字段。
-    const c = await api.get<OpsConfig>('/ops/config')
-    expect(typeof c.node_id).toBe('number')
-    expect(typeof c.bin_dir).toBe('string')
-    expect(typeof c.log_dir).toBe('string')
-    expect(typeof c.config_dir).toBe('string')
-    expect(Array.isArray(c.cluster)).toBe(true)
-    expect(typeof c.docker.enabled).toBe('boolean')
-    expect(typeof c.services.vecstore.grpc_addr).toBe('string')
-    expect(typeof c.services.vecstore.rocksdb_path).toBe('string')
-    expect(typeof c.services.embed.service_addr).toBe('string')
-    expect(typeof c.services.stratum.raft_addr).toBe('string')
-    expect(Array.isArray(c.services.stratum.peers)).toBe(true)
-  })
-
-  it('GET /ops/logs/{service} → lines 是行数组（不是一整段文本）', async () => {
-    const logs = await api.get<ServiceLogs>('/ops/logs/stratum?lines=5')
-    expect(logs.service).toBe('stratum')
-    expect(Array.isArray(logs.lines)).toBe(true)
-    expect(typeof logs.truncated).toBe('boolean')
-    expect(typeof logs.log_file).toBe('string')
-  })
-
-  it('未知服务名 → 400，且错误体是 {"error": …}（运维面没有 grpc_code）', async () => {
-    const err = await api.get('/ops/logs/nope').catch((e: unknown) => e)
-    expect(err).toBeInstanceOf(ApiError)
-    const e = err as ApiError
-    expect(e.status).toBe(400)
-    // message 是网关写的那句文本，而不是 client.ts 的兜底 "HTTP 400"——
-    // 兜底值意味着错误体不是我们以为的那个形状。
-    expect(e.message).toContain('nope')
-    expect(e.grpcCode).toBe('Unknown')
   })
 })

@@ -74,4 +74,4 @@ jobs:
           clang-tidy -p build --extra-arg="-I${extra_inc}" vecstore/src/*.cpp vecstore/cmd/*.cpp
 
       - name: 运行 ctest
-        run: ctest --test-dir build --output-on-failure
+        run: make test-cpp

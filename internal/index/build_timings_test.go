@@ -9,6 +9,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"stratum/internal/types"
+	"stratum/testutil"
 )
 
 // TestIndexManager_ReportsBuildStageTimings pins stage 6's line — the version's
@@ -57,11 +58,7 @@ func TestIndexManager_ReportsBuildStageTimings(t *testing.T) {
 		t.Fatal("the build never completed")
 	}
 
-	entry, ok := buildTimingsEntry(logs, "index: build timings")
-	if !ok {
-		t.Fatalf("no build-timings line was emitted; got %v", buildLogMessages(logs))
-	}
-	fields := entry.ContextMap()
+	fields := testutil.LogFields(t, logs, "index: build timings")
 	if got := fields["kb_id"]; got != "kb-1" {
 		t.Errorf("kb_id = %v, want kb-1", got)
 	}
@@ -132,32 +129,11 @@ func TestIndexManager_ReportsBuildStageTimingsOnFailure(t *testing.T) {
 		t.Fatal("the build never reported an outcome")
 	}
 
-	entry, ok := buildTimingsEntry(logs, "index: build timings")
-	if !ok {
-		t.Fatalf("no build-timings line was emitted for a failed build; got %v", buildLogMessages(logs))
-	}
-	fields := entry.ContextMap()
+	fields := testutil.LogFields(t, logs, "index: build timings")
 	if got, ok := fields["build_us"].(int64); !ok || got <= 0 {
 		t.Errorf("build_us = %v, want the failed attempt's time", fields["build_us"])
 	}
 	if got := fields["status"]; got == types.IndexStatusReady.String() {
 		t.Errorf("status = %v, want a failed status", got)
 	}
-}
-
-func buildTimingsEntry(logs *observer.ObservedLogs, message string) (observer.LoggedEntry, bool) {
-	for _, entry := range logs.All() {
-		if entry.Message == message {
-			return entry, true
-		}
-	}
-	return observer.LoggedEntry{}, false
-}
-
-func buildLogMessages(logs *observer.ObservedLogs) []string {
-	var out []string
-	for _, entry := range logs.All() {
-		out = append(out, entry.Message)
-	}
-	return out
 }

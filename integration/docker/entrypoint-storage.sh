@@ -40,6 +40,8 @@ if [ "$ROLE" = "control" ]; then
 fi
 
 mkdir -p "$VECSTORE_DATA"
+STRATUM_VECSTORE_REMOVE_TOKEN="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+export STRATUM_VECSTORE_REMOVE_TOKEN
 
 # The host's loader runs the host-linked binary with the host's libraries
 # alongside it — see the note in Dockerfile.storage.

@@ -18,6 +18,7 @@ import (
 	"stratum/internal/storage"
 	"stratum/internal/types"
 	"stratum/internal/wal"
+	"stratum/testutil"
 )
 
 var directoryTestNodes = []storage.Node{{ID: 1, Addr: "s1"}, {ID: 2, Addr: "s2"}, {ID: 3, Addr: "s3"}}
@@ -377,7 +378,7 @@ func TestStorageDirectorySurvivesSnapshotRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(r.Stop)
-		if !waitForCond(t, 2*time.Second, r.IsLeader) {
+		if !testutil.Eventually(2*time.Second, r.IsLeader) {
 			t.Fatal("no leader")
 		}
 		return r
@@ -404,7 +405,7 @@ func TestStorageDirectorySurvivesSnapshotRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !waitForCond(t, 5*time.Second, func() bool {
+	if !testutil.Eventually(5*time.Second, func() bool {
 		data, _, err := r.persister.LoadSnapshot()
 		if err != nil || len(data) == 0 {
 			return false
@@ -447,7 +448,7 @@ func TestStorageDirectorySurvivesControlLeaderFailover(t *testing.T) {
 		}
 		return false
 	}
-	if !waitForCond(t, 10*time.Second, findLeader) {
+	if !testutil.Eventually(10*time.Second, findLeader) {
 		t.Fatal("no initial leader")
 	}
 	leader := nodes[leaderIndex]
@@ -475,7 +476,7 @@ func TestStorageDirectorySurvivesControlLeaderFailover(t *testing.T) {
 		t.Fatal(err)
 	}
 	want, _ := leader.StorageDirectory(ctx)
-	if !waitForCond(t, 5*time.Second, func() bool {
+	if !testutil.Eventually(5*time.Second, func() bool {
 		for _, r := range nodes {
 			d, err := r.StorageDirectory(ctx)
 			if err != nil || !reflect.DeepEqual(d, want) {
@@ -488,7 +489,7 @@ func TestStorageDirectorySurvivesControlLeaderFailover(t *testing.T) {
 	}
 	leader.Stop()
 	nodes[leaderIndex] = nil
-	if !waitForCond(t, 10*time.Second, findLeader) {
+	if !testutil.Eventually(10*time.Second, findLeader) {
 		t.Fatal("no replacement leader")
 	}
 	leader = nodes[leaderIndex]

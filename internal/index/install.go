@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"stratum/internal/fsutil"
 	"stratum/internal/types"
@@ -44,6 +45,25 @@ func verifyIndexSidecarChecksum(indexData, sidecarData []byte) error {
 	}
 	return nil
 }
+
+// All publishers and readers share the same zero-value, cancellable mutex.
+type installShard struct {
+	once sync.Once
+	held chan struct{}
+}
+
+func (s *installShard) lock(ctx context.Context) error {
+	s.once.Do(func() { s.held = make(chan struct{}, 1) })
+	select {
+	case s.held <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *installShard) Lock()   { _ = s.lock(context.Background()) }
+func (s *installShard) Unlock() { <-s.held }
 
 // installShardCount is the size of the install-lock table (see
 // IndexManagerImpl.installShards). Fixed, so nothing ever has to be reclaimed:

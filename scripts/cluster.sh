@@ -572,6 +572,7 @@ run_node() {
     log "启动 $name（gRPC :$gport / raft :$rport / metrics :$mport）…"
     docker run -d --name "$name" \
       --network "$NETWORK" \
+      --env-file "$(run_dir)/vecstore/node${id}.env" \
       -p "${gport}:7000" -p "${rport}:8000" -p "${mport}:9000" \
       -v "$(node_cfg "$id"):/etc/stratum/config.yaml:ro" \
       -v "${hostdir}:/var/lib/stratum/node${id}" \
@@ -962,7 +963,11 @@ vecstore_start() {
     log "启动 vecstore-$id（:${port}，数据目录 $dir/node${id}）…"
     mkdir -p "$dir/node${id}"
     # setsid：完全脱离调用进程组，避免脚本/会话退出时被连带清理
-    setsid nohup "$ROOT/run/bin/vecstore_server" \
+    local env_file="$dir/node${id}.env"
+    if [[ ! -s "$env_file" ]]; then
+      (umask 077; printf 'STRATUM_VECSTORE_REMOVE_TOKEN=%s\n' "$(random_hex 32)" >"$env_file")
+    fi
+    STRATUM_VECSTORE_REMOVE_TOKEN="$(cut -d= -f2 "$env_file")" setsid nohup "$ROOT/run/bin/vecstore_server" \
       --rocksdb_path="$dir/node${id}" \
       --grpc_addr="0.0.0.0:${port}" \
       --index_dir="$VECSTORE_INDEX_ROOT/node${id}/index" \

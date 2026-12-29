@@ -38,10 +38,15 @@ import (
 // Set STRATUM_T4_STATION_ADDR to use an existing station instead of starting
 // one — CI may want the station it deployed rather than a second one.
 func TestMain(m *testing.M) {
+	os.Exit(runSuite(m))
+}
+
+// Let deferred station cleanup finish before TestMain exits the process.
+func runSuite(m *testing.M) int {
 	station, cleanup, err := startStation()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "docker_test: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer cleanup()
 
@@ -87,10 +92,10 @@ func TestMain(m *testing.M) {
 			"docker_test: %d storage containers but %d storage addresses; "+
 				"set STRATUM_T4_STORAGE_NODE_ADDRS to match STRATUM_T4_STORAGE_SERVICES\n",
 			len(storageServices), len(storageAddrs))
-		os.Exit(1)
+		return 1
 	}
 
-	os.Exit(m.Run())
+	return m.Run()
 }
 
 // startStation returns the station's address, or an existing one when

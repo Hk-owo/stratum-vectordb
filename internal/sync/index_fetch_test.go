@@ -1,9 +1,10 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"net"
+	"strconv"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	pb "stratum/api/proto/stratum"
+	"stratum/testutil"
 )
 
 // stubArtifactReader is the export side of FetchIndexData: it answers with fixed
@@ -26,111 +28,100 @@ func (s stubArtifactReader) ReadIndexFiles(string, int64) ([]byte, []byte, error
 	return s.indexData, s.sidecarData, s.err
 }
 
-// startFetchServer hosts a NodeHandler whose artifact export is the given
-// reader. Nothing else on the service is wired, because FetchIndexData is the
-// only method under test — and reading it that way keeps the failure obvious if
-// the handler ever starts depending on something else.
-func startFetchServer(t *testing.T, reader IndexArtifactReader) string {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
+func TestIndexFetcher(t *testing.T) {
+	index := make([]byte, indexChunkSize+1234)
+	for i := range index {
+		index[i] = byte(i)
 	}
-	srv := grpc.NewServer()
-	pb.RegisterDataSyncServiceServer(srv, NewNodeHandler(nil, nil, WithNodeIndexReader(reader)))
-	go srv.Serve(lis)
-	t.Cleanup(srv.Stop)
-	return lis.Addr().String()
-}
-
-// TestIndexPusher_FetchIndexRoundTrip: an artifact that a peer holds comes back
-// intact, sidecar included, so the receiving side can hand both straight to
-// InstallIndex.
-func TestIndexPusher_FetchIndexRoundTrip(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	// Larger than one chunk, so the framing (not just a single Send) is exercised.
-	indexData := make([]byte, indexChunkSize+1234)
-	for i := range indexData {
-		indexData[i] = byte(i)
-	}
-	sidecarData := []byte("checksum-sidecar")
-
-	addr := startFetchServer(t, stubArtifactReader{indexData: indexData, sidecarData: sidecarData})
-
-	gotIndex, gotSidecar, err := NewIndexFetcher().FetchIndex(ctx, addr, "kb-1", 7)
-	if err != nil {
-		t.Fatalf("FetchIndex: %v", err)
-	}
-	if len(gotIndex) != len(indexData) {
-		t.Fatalf("fetched %d index bytes, want %d", len(gotIndex), len(indexData))
-	}
-	for i := range indexData {
-		if gotIndex[i] != indexData[i] {
-			t.Fatalf("index byte %d = %d, want %d — the payload was corrupted in transit", i, gotIndex[i], indexData[i])
-		}
-	}
-	if string(gotSidecar) != string(sidecarData) {
-		t.Fatalf("sidecar = %q, want %q", gotSidecar, sidecarData)
+	sidecar := []byte("checksum-sidecar")
+	for _, tc := range []struct {
+		name       string
+		reader     IndexArtifactReader
+		wantAbsent bool
+		code       codes.Code
+	}{
+		{"round_trip", stubArtifactReader{indexData: index, sidecarData: sidecar}, false, codes.OK},
+		{"missing", stubArtifactReader{err: errors.New("not held")}, true, codes.Unknown},
+		{"empty", stubArtifactReader{}, true, codes.Unknown},
+		{"not_wired", nil, false, codes.Unimplemented},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			addr := testutil.ServeDataSync(t, NewNodeHandler(nil, nil, WithNodeIndexReader(tc.reader)))
+			got, meta, err := NewIndexFetcher().FetchIndex(ctx, addr, "kb", 7)
+			if errors.Is(err, ErrIndexNotExported) != tc.wantAbsent || (!tc.wantAbsent && status.Code(err) != tc.code) {
+				t.Fatalf("FetchIndex: %v, want absent=%v code=%s", err, tc.wantAbsent, tc.code)
+			}
+			if err == nil && (!bytes.Equal(got, index) || !bytes.Equal(meta, sidecar)) {
+				t.Fatal("index or sidecar changed in transit")
+			}
+			if err != nil && (got != nil || meta != nil) {
+				t.Fatal("returned data on failure")
+			}
+		})
 	}
 }
 
-// TestIndexPusher_FetchIndex_PeerDoesNotHoldIt: the answer that means "ask
-// someone else, or build" has to be distinguishable from "the call failed",
-// because those two lead the caller in opposite directions.
-func TestIndexPusher_FetchIndex_PeerDoesNotHoldIt(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	addr := startFetchServer(t, stubArtifactReader{err: errors.New("no artifact on this node")})
-
-	_, _, err := NewIndexFetcher().FetchIndex(ctx, addr, "kb-1", 7)
-	if err == nil {
-		t.Fatal("FetchIndex succeeded against a peer that does not hold the artifact")
-	}
-	if !errors.Is(err, ErrIndexNotExported) {
-		t.Fatalf("err = %v, want it to wrap ErrIndexNotExported so the caller moves on", err)
+// Like grpc-go TestMultipleParsing, verify each message boundary separately
+// so concatenation cannot hide reordered frames or a missing terminator.
+func TestSendIndexArtifact(t *testing.T) {
+	for _, size := range []int{1, indexChunkSize - 1, indexChunkSize, indexChunkSize + 1, 2 * indexChunkSize} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			index := bytes.Repeat([]byte{3}, size)
+			meta := bytes.Repeat([]byte{7}, indexChunkSize+1)
+			index[len(index)-1] = 9
+			meta[len(meta)-1] = 11
+			frames := 0
+			err := sendIndexArtifact(func(c *pb.IndexChunk) error {
+				if c.KnowledgeBaseId != "kb" || c.VersionId != 7 {
+					t.Fatalf("wrong identity on frame %d", frames)
+				}
+				frames++
+				if c.Last {
+					if len(c.Data) != 0 || c.Sidecar || len(index)+len(meta) != 0 {
+						t.Fatal("invalid end frame")
+					}
+					return nil
+				}
+				if c.Sidecar != (len(meta) > 0) {
+					t.Fatalf("sidecar order at frame %d", frames)
+				}
+				remaining := &index
+				if c.Sidecar {
+					remaining = &meta
+				}
+				n := min(len(*remaining), indexChunkSize)
+				if n == 0 || !bytes.Equal(c.Data, (*remaining)[:n]) {
+					t.Fatalf("frame %d: got %d bytes, want %d", frames, len(c.Data), n)
+				}
+				*remaining = (*remaining)[n:]
+				return nil
+			}, "kb", 7, index, meta)
+			if want := 3 + (size+indexChunkSize-1)/indexChunkSize; err != nil || frames != want {
+				t.Fatalf("frames=%d, want %d, err=%v", frames, want, err)
+			}
+		})
 	}
 }
 
-// TestIndexPusher_FetchIndex_ExportNotWired: a node that does not export answers
-// Unimplemented, which must NOT read as "nobody has it" — the caller cannot
-// conclude anything about other peers from one that cannot answer.
-func TestIndexPusher_FetchIndex_ExportNotWired(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	addr := startFetchServer(t, nil)
-
-	_, _, err := NewIndexFetcher().FetchIndex(ctx, addr, "kb-1", 7)
-	if err == nil {
-		t.Fatal("FetchIndex succeeded against a node with no artifact export")
-	}
-	if errors.Is(err, ErrIndexNotExported) {
-		t.Fatalf("err = %v; an Unimplemented export must not be read as \"this peer has nothing\"", err)
-	}
-	if status.Code(err) != codes.Unimplemented {
-		t.Fatalf("err code = %v, want Unimplemented", status.Code(err))
-	}
+type interruptedExport struct {
+	pb.UnimplementedDataSyncServiceServer
 }
 
-// TestIndexPusher_FetchIndex_EmptyArtifactReadsAsAbsent: a zero-byte index file
-// is not an artifact. The export side answers NotFound for it, which is the
-// answer the caller must move on from — installing nothing would look like a
-// successful fetch and leave the version just as cold.
-func TestIndexPusher_FetchIndex_EmptyArtifactReadsAsAbsent(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	addr := startFetchServer(t, stubArtifactReader{indexData: nil})
-
-	_, _, err := NewIndexFetcher().FetchIndex(ctx, addr, "kb-1", 7)
-	if err == nil {
-		t.Fatal("FetchIndex accepted an empty artifact")
+func (interruptedExport) FetchIndexData(req *pb.FetchIndexDataRequest, stream grpc.ServerStreamingServer[pb.IndexChunk]) error {
+	if err := stream.Send(&pb.IndexChunk{KnowledgeBaseId: req.KnowledgeBaseId, VersionId: req.VersionId, Data: []byte("partial")}); err != nil {
+		return err
 	}
-	if !errors.Is(err, ErrIndexNotExported) {
-		t.Fatalf("err = %v, want ErrIndexNotExported: a zero-byte artifact is "+
-			"\"this peer does not have one\", not a transport failure", err)
+	return status.Error(codes.Unavailable, "transfer interrupted")
+}
+
+func TestIndexFetcher_DiscardsPartialStream(t *testing.T) {
+	addr := testutil.ServeDataSync(t, interruptedExport{})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	index, meta, err := NewIndexFetcher().FetchIndex(ctx, addr, "kb", 7)
+	if status.Code(err) != codes.Unavailable || errors.Is(err, ErrIndexNotExported) || index != nil || meta != nil {
+		t.Fatalf("partial stream: index=%v meta=%v err=%v", index, meta, err)
 	}
 }

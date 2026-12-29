@@ -3,16 +3,14 @@ package plane
 import (
 	"context"
 	"errors"
-	"net"
 	"strconv"
 	"sync"
 	"testing"
 	"time"
 
-	"google.golang.org/grpc"
-
 	pb "stratum/api/proto/stratum"
 	"stratum/internal/types"
+	"stratum/testutil"
 )
 
 // fakeDataSyncServer is the minimum of DataSyncService this test needs: it
@@ -44,19 +42,6 @@ func (s *fakeDataSyncServer) got() []string {
 	return append([]string(nil), s.received...)
 }
 
-func startFakeDataSyncServer(t *testing.T, srv *fakeDataSyncServer) string {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	gs := grpc.NewServer()
-	pb.RegisterDataSyncServiceServer(gs, srv)
-	go func() { _ = gs.Serve(lis) }()
-	t.Cleanup(gs.Stop)
-	return lis.Addr().String()
-}
-
 func dispatchChanges() []types.DocChange {
 	return []types.DocChange{{Op: types.ChangeOpAdd, DocID: "doc-1", Content: "alpha"}}
 }
@@ -70,8 +55,8 @@ func TestCoordinatorDispatcher_TriesCandidatesInStableOrderUntilOneTakesIt(t *te
 
 	refusing := &fakeDataSyncServer{fail: true}
 	accepting := &fakeDataSyncServer{}
-	refusingAddr := startFakeDataSyncServer(t, refusing)
-	acceptingAddr := startFakeDataSyncServer(t, accepting)
+	refusingAddr := testutil.ServeDataSync(t, refusing)
+	acceptingAddr := testutil.ServeDataSync(t, accepting)
 
 	d := NewCoordinatorDispatcher(CoordinatorDispatcherConfig{
 		Replicas: func(context.Context) ([]string, error) {
@@ -108,8 +93,8 @@ func TestCoordinatorDispatcher_AcceptedButNotCompletedIsAFailure(t *testing.T) {
 
 	half := &fakeDataSyncServer{acceptOnly: true}
 	real := &fakeDataSyncServer{}
-	halfAddr := startFakeDataSyncServer(t, half)
-	realAddr := startFakeDataSyncServer(t, real)
+	halfAddr := testutil.ServeDataSync(t, half)
+	realAddr := testutil.ServeDataSync(t, real)
 
 	d := NewCoordinatorDispatcher(CoordinatorDispatcherConfig{
 		Replicas: func(context.Context) ([]string, error) { return []string{halfAddr, realAddr}, nil },
@@ -130,7 +115,7 @@ func TestCoordinatorDispatcher_FallsBackToCoordinatingLocally(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	refusingAddr := startFakeDataSyncServer(t, &fakeDataSyncServer{fail: true})
+	refusingAddr := testutil.ServeDataSync(t, &fakeDataSyncServer{fail: true})
 
 	var mu sync.Mutex
 	localCalls := 0
@@ -164,7 +149,7 @@ func TestCoordinatorDispatcher_AllCandidatesFailingIsAnError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	addr := startFakeDataSyncServer(t, &fakeDataSyncServer{fail: true})
+	addr := testutil.ServeDataSync(t, &fakeDataSyncServer{fail: true})
 	d := NewCoordinatorDispatcher(CoordinatorDispatcherConfig{
 		Replicas: func(context.Context) ([]string, error) { return []string{addr}, nil },
 	})

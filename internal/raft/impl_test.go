@@ -11,6 +11,7 @@ import (
 	"stratum/internal/storage"
 	"stratum/internal/types"
 	"stratum/internal/wal"
+	"stratum/testutil"
 )
 
 // newTestRaftNodeImpl constructs a single-node RaftNodeImpl wired to a
@@ -34,7 +35,7 @@ func newTestRaftNodeImpl(t *testing.T, opts ...RaftOption) (*RaftNodeImpl, *wal.
 	}
 	t.Cleanup(impl.Stop)
 
-	if !waitForCond(t, 2*time.Second, impl.raft.IsLeader) {
+	if !testutil.Eventually(2*time.Second, impl.raft.IsLeader) {
 		t.Fatalf("single-node RaftNodeImpl never became leader")
 	}
 	return impl, w
@@ -68,167 +69,10 @@ func freeLoopbackAddrForTest(t *testing.T) string {
 	return addr
 }
 
-func waitForCond(t *testing.T, timeout time.Duration, cond func() bool) bool {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return true
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	return cond()
-}
-
-func TestRaftNodeImpl_CreateKBAndGetKB(t *testing.T) {
-	ctx := proposeCtx(t)
-	impl, _ := newTestRaftNodeImpl(t)
-
-	kb := types.KnowledgeBaseMeta{KBID: "kb1", Name: "test-kb"}
-	if err := impl.ProposeCreateKB(ctx, kb); err != nil {
-		t.Fatalf("ProposeCreateKB: %v", err)
-	}
-
-	got, err := impl.GetKB(ctx, "kb1")
-	if err != nil {
-		t.Fatalf("GetKB: %v", err)
-	}
-	if got.KBID != "kb1" || got.Name != "test-kb" {
-		t.Fatalf("GetKB = %+v, want KBID=kb1 Name=test-kb", got)
-	}
-	if got.Status != types.KBStatusActive {
-		t.Fatalf("GetKB.Status = %v, want Active", got.Status)
-	}
-}
-
-func TestRaftNodeImpl_GetKB_NotFound(t *testing.T) {
-	impl, _ := newTestRaftNodeImpl(t)
-	_, err := impl.GetKB(context.Background(), "missing")
-	if !errors.Is(err, stratumerrors.ErrKnowledgeBaseNotFound) {
-		t.Fatalf("err = %v, want ErrKnowledgeBaseNotFound", err)
-	}
-}
-
-func TestRaftNodeImpl_VersionIDMonotonic(t *testing.T) {
-	ctx := proposeCtx(t)
-	impl, _ := newTestRaftNodeImpl(t)
-	mustCreateKBImpl(t, impl, "kb1")
-
-	v1, err := impl.ProposeCreateVersion(ctx, "kb1", 0)
-	if err != nil {
-		t.Fatalf("ProposeCreateVersion #1: %v", err)
-	}
-	mustUpdateStatusImpl(t, impl, v1, types.IndexStatusReady)
-
-	v2, err := impl.ProposeCreateVersion(ctx, "kb1", v1)
-	if err != nil {
-		t.Fatalf("ProposeCreateVersion #2: %v", err)
-	}
-	if v2 <= v1 {
-		t.Fatalf("version IDs not monotonic: v1=%d v2=%d", v1, v2)
-	}
-}
-
-func TestRaftNodeImpl_ParentMustBeSameKB(t *testing.T) {
-	ctx := proposeCtx(t)
-	impl, _ := newTestRaftNodeImpl(t)
-	mustCreateKBImpl(t, impl, "kb1")
-	mustCreateKBImpl(t, impl, "kb2")
-
-	v1, err := impl.ProposeCreateVersion(ctx, "kb1", 0)
-	if err != nil {
-		t.Fatalf("ProposeCreateVersion: %v", err)
-	}
-	mustUpdateStatusImpl(t, impl, v1, types.IndexStatusReady)
-
-	_, err = impl.ProposeCreateVersion(ctx, "kb2", v1)
-	if !errors.Is(err, stratumerrors.ErrInvalidParentVersion) {
-		t.Fatalf("err = %v, want ErrInvalidParentVersion (cross-KB parent)", err)
-	}
-}
-
-func TestRaftNodeImpl_ParentMustNotBePending(t *testing.T) {
-	ctx := proposeCtx(t)
-	impl, _ := newTestRaftNodeImpl(t)
-	mustCreateKBImpl(t, impl, "kb1")
-
-	v1, err := impl.ProposeCreateVersion(ctx, "kb1", 0)
-	if err != nil {
-		t.Fatalf("ProposeCreateVersion: %v", err)
-	}
-	// v1 stays PENDING.
-
-	_, err = impl.ProposeCreateVersion(ctx, "kb1", v1)
-	if !errors.Is(err, stratumerrors.ErrParentNotDurable) {
-		t.Fatalf("err = %v, want ErrParentNotDurable (a PENDING parent is a \"not yet\", not an invalid request)", err)
-	}
-}
-
-// The version chain is strictly linear: a parent may have at most one child,
-// because docstore.ReadAt resolves a document by numeric version order, which
-// is only equivalent to the ancestor chain when there are no forks.
-func TestRaftNodeImpl_ForkRejected(t *testing.T) {
-	ctx := proposeCtx(t)
-	impl, _ := newTestRaftNodeImpl(t)
-	mustCreateKBImpl(t, impl, "kb1")
-
-	v1, err := impl.ProposeCreateVersion(ctx, "kb1", 0)
-	if err != nil {
-		t.Fatalf("ProposeCreateVersion: %v", err)
-	}
-	mustUpdateStatusImpl(t, impl, v1, types.IndexStatusReady)
-
-	v2, err := impl.ProposeCreateVersion(ctx, "kb1", v1)
-	if err != nil {
-		t.Fatalf("ProposeCreateVersion (first child): %v", err)
-	}
-	mustUpdateStatusImpl(t, impl, v2, types.IndexStatusReady)
-
-	if _, err := impl.ProposeCreateVersion(ctx, "kb1", v1); !errors.Is(err, stratumerrors.ErrInvalidParentVersion) {
-		t.Fatalf("second child of v%d = %v, want ErrInvalidParentVersion", v1, err)
-	}
-
-	// The chain may continue from the only child.
-	if _, err := impl.ProposeCreateVersion(ctx, "kb1", v2); err != nil {
-		t.Fatalf("chained child of v%d failed: %v", v2, err)
-	}
-
-	versions, err := impl.ListVersions(ctx, "kb1")
-	if err != nil {
-		t.Fatalf("ListVersions: %v", err)
-	}
-	parentCount := 0
-	for _, v := range versions {
-		if v.ParentVersionID == v1 {
-			parentCount++
-		}
-	}
-	if parentCount != 1 {
-		t.Fatalf("expected 1 child of v1, found %d", parentCount)
-	}
-}
-
-func TestRaftNodeImpl_ProposeRemoveKBMeta_Idempotent(t *testing.T) {
-	ctx := proposeCtx(t)
-	impl, _ := newTestRaftNodeImpl(t)
-
-	if err := impl.ProposeRemoveKBMeta(ctx, "ghost"); err != nil {
-		t.Fatalf("ProposeRemoveKBMeta on nonexistent KB = %v, want nil (idempotent)", err)
-	}
-
-	mustCreateKBImpl(t, impl, "kb1")
-	if err := impl.ProposeRemoveKBMeta(ctx, "kb1"); err != nil {
-		t.Fatalf("ProposeRemoveKBMeta #1: %v", err)
-	}
-	if err := impl.ProposeRemoveKBMeta(ctx, "kb1"); err != nil {
-		t.Fatalf("ProposeRemoveKBMeta #2 (already removed) = %v, want nil (idempotent)", err)
-	}
-}
-
 func TestRaftNodeImpl_ProposeCreateVersion_WritesWALBeforeReturning(t *testing.T) {
 	ctx := proposeCtx(t)
 	impl, w := newTestRaftNodeImpl(t)
-	mustCreateKBImpl(t, impl, "kb1")
+	mustCreateKB(t, impl, "kb1")
 
 	versionID, err := impl.ProposeCreateVersion(ctx, "kb1", 0)
 	if err != nil {
@@ -244,28 +88,6 @@ func TestRaftNodeImpl_ProposeCreateVersion_WritesWALBeforeReturning(t *testing.T
 	}
 	if !found {
 		t.Fatalf("WAL has no VERSION_ID record for newly created version %d; PendingVersionIDs = %v", versionID, pending)
-	}
-}
-
-func TestRaftNodeImpl_Rollback(t *testing.T) {
-	ctx := proposeCtx(t)
-	impl, _ := newTestRaftNodeImpl(t)
-	mustCreateKBImpl(t, impl, "kb1")
-
-	v1, _ := impl.ProposeCreateVersion(ctx, "kb1", 0)
-	mustUpdateStatusImpl(t, impl, v1, types.IndexStatusReady)
-	v2, _ := impl.ProposeCreateVersion(ctx, "kb1", v1)
-	mustUpdateStatusImpl(t, impl, v2, types.IndexStatusReady)
-
-	if err := impl.ProposeRollback(ctx, "kb1", v1); err != nil {
-		t.Fatalf("ProposeRollback: %v", err)
-	}
-	kb, err := impl.GetKB(ctx, "kb1")
-	if err != nil {
-		t.Fatalf("GetKB: %v", err)
-	}
-	if kb.ActiveVersionID != v1 {
-		t.Fatalf("ActiveVersionID = %d, want %d", kb.ActiveVersionID, v1)
 	}
 }
 
@@ -302,16 +124,16 @@ func TestRaftNodeImpl_SingleNodeSurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRaftNodeImpl: %v", err)
 	}
-	if !waitForCond(t, 2*time.Second, impl1.raft.IsLeader) {
+	if !testutil.Eventually(2*time.Second, impl1.raft.IsLeader) {
 		t.Fatalf("never became leader")
 	}
 
-	mustCreateKBImpl(t, impl1, "kb1")
+	mustCreateKB(t, impl1, "kb1")
 	v1, err := impl1.ProposeCreateVersion(ctx, "kb1", 0)
 	if err != nil {
 		t.Fatalf("ProposeCreateVersion: %v", err)
 	}
-	mustUpdateStatusImpl(t, impl1, v1, types.IndexStatusReady)
+	mustUpdateStatus(t, impl1, v1, types.IndexStatusReady)
 
 	impl1.Stop()
 
@@ -331,7 +153,7 @@ func TestRaftNodeImpl_SingleNodeSurvivesRestart(t *testing.T) {
 		t.Fatalf("NewRaftNodeImpl (restart): %v", err)
 	}
 	t.Cleanup(impl2.Stop)
-	if !waitForCond(t, 2*time.Second, impl2.raft.IsLeader) {
+	if !testutil.Eventually(2*time.Second, impl2.raft.IsLeader) {
 		t.Fatalf("new incarnation never became leader")
 	}
 
@@ -340,7 +162,7 @@ func TestRaftNodeImpl_SingleNodeSurvivesRestart(t *testing.T) {
 	// actually makes pre-restart entries visible; this can lag slightly
 	// behind IsLeader() becoming true, so poll rather than checking once.
 	var kb types.KnowledgeBaseMeta
-	if !waitForCond(t, 2*time.Second, func() bool {
+	if !testutil.Eventually(2*time.Second, func() bool {
 		var err error
 		kb, err = impl2.GetKB(ctx, "kb1")
 		return err == nil
@@ -374,29 +196,6 @@ func TestRaftNodeImpl_SingleNodeSurvivesRestart(t *testing.T) {
 	}
 	if v2 <= v1 {
 		t.Fatalf("post-restart version ID %d is not greater than pre-restart version ID %d (counter did not survive restart)", v2, v1)
-	}
-}
-
-func mustCreateKBImpl(t *testing.T, impl *RaftNodeImpl, kbID string) {
-	t.Helper()
-	if err := impl.ProposeCreateKB(proposeCtx(t), types.KnowledgeBaseMeta{KBID: kbID}); err != nil {
-		t.Fatalf("ProposeCreateKB(%s): %v", kbID, err)
-	}
-}
-
-func mustUpdateStatusImpl(t *testing.T, impl *RaftNodeImpl, versionID int64, status types.IndexStatus) {
-	t.Helper()
-	// A version only reaches INDEX_READY after its data has landed, so a test that
-	// uses READY to mean "this version is complete" must mark the data side too:
-	// the parent gate reads the DATA side now (stateMachine.applyCreateVersion).
-	// Doing it here keeps every fixture as truthful as production.
-	if status == types.IndexStatusReady {
-		if err := impl.ProposeMarkVersionDataDurable(proposeCtx(t), versionID); err != nil {
-			t.Fatalf("ProposeMarkVersionDataDurable(%d): %v", versionID, err)
-		}
-	}
-	if err := impl.ProposeUpdateVersionStatus(proposeCtx(t), versionID, status, 0); err != nil {
-		t.Fatalf("ProposeUpdateVersionStatus(%d, %v): %v", versionID, status, err)
 	}
 }
 

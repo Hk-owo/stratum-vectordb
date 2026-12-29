@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	pb "stratum/api/proto/stratum"
@@ -212,165 +213,76 @@ func TestAdmin_GetSystemStatus_StuckAndFailed(t *testing.T) {
 	_ = goodV
 }
 
-func TestAdmin_RebuildIndex_Success(t *testing.T) {
-	h := newAdminHarness()
-	ctx := context.Background()
-	if err := h.raftNode.ProposeCreateKB(ctx, kbMeta("kb-1", types.KBStatusActive)); err != nil {
-		t.Fatal(err)
-	}
-	vID, err := h.raftNode.ProposeCreateVersion(ctx, "kb-1", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := h.raftNode.ProposeUpdateVersionStatus(ctx, vID, types.IndexStatusFailed, 0); err != nil {
-		t.Fatal(err)
-	}
-
-	resp, err := h.svc.RebuildIndex(ctx, &pb.RebuildIndexRequest{
-		KnowledgeBaseId: "kb-1",
-		VersionId:       vID,
-	})
-	if err != nil {
-		t.Fatalf("RebuildIndex: %v", err)
-	}
-	if !resp.Success {
-		t.Error("expected success=true")
-	}
-
-	// Status must have been reset to PENDING before the rebuild.
-	versions, err := h.raftNode.ListVersions(ctx, "kb-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, v := range versions {
-		if v.VersionID == vID && v.IndexStatus != types.IndexStatusPending {
-			t.Errorf("version status after RebuildIndex = %v, want PENDING", v.IndexStatus)
+// Both entry points must validate the KB/version pair before changing
+// status or registering retention interest.
+func TestAdmin_IndexRequests(t *testing.T) {
+	for _, op := range []string{"rebuild", "warmup"} {
+		for _, scenario := range []string{"success", "missing", "foreign", "build_error"} {
+			t.Run(op+"/"+scenario, func(t *testing.T) {
+				ctx := t.Context()
+				h := newAdminHarness()
+				if scenario == "build_error" {
+					h.svc.indexManager = &failingTriggerBuild{MockIndexManager: h.indexMgr}
+				}
+				create := func(kb string) int64 {
+					t.Helper()
+					if err := h.raftNode.ProposeCreateKB(ctx, kbMeta(kb, types.KBStatusActive)); err != nil {
+						t.Fatal(err)
+					}
+					id, err := h.raftNode.ProposeCreateVersion(ctx, kb, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return id
+				}
+				id := create("kb-a")
+				owner := "kb-a"
+				if scenario == "foreign" {
+					owner = "kb-b"
+					id = create(owner)
+				}
+				initial := types.IndexStatusFailed
+				if op == "warmup" || scenario == "foreign" {
+					if err := h.raftNode.ProposeMarkVersionDataDurable(ctx, id); err != nil {
+						t.Fatal(err)
+					}
+					initial = types.IndexStatusReady
+				}
+				if err := h.raftNode.ProposeUpdateVersionStatus(ctx, id, initial, 0); err != nil {
+					t.Fatal(err)
+				}
+				requestID := id
+				if scenario == "missing" {
+					requestID += 999
+				}
+				var success bool
+				var err error
+				if op == "warmup" {
+					resp, e := h.svc.WarmupVersion(ctx, &pb.WarmupVersionRequest{KnowledgeBaseId: "kb-a", VersionId: requestID})
+					success, err = resp.GetSuccess(), e
+				} else {
+					resp, e := h.svc.RebuildIndex(ctx, &pb.RebuildIndexRequest{KnowledgeBaseId: "kb-a", VersionId: requestID})
+					success, err = resp.GetSuccess(), e
+				}
+				wantSuccess := scenario == "success"
+				if (err == nil) != wantSuccess || success != wantSuccess {
+					t.Fatalf("success=%v err=%v", success, err)
+				}
+				wantStatus := types.IndexStatusPending
+				wantInterest := []int64{id}
+				if scenario == "missing" || scenario == "foreign" {
+					wantStatus = initial
+					wantInterest = nil
+				}
+				versions, err := h.raftNode.ListVersions(ctx, owner)
+				if err != nil || len(versions) != 1 || versions[0].VersionID != id || versions[0].IndexStatus != wantStatus {
+					t.Fatalf("%s versions=%v err=%v, want v%d %v", owner, versions, err, id, wantStatus)
+				}
+				if got := h.indexMgr.Interested(); !slices.Equal(got, wantInterest) {
+					t.Fatalf("interest=%v, want %v", got, wantInterest)
+				}
+			})
 		}
-	}
-}
-
-func TestAdmin_RebuildIndex_StatusUpdateError(t *testing.T) {
-	h := newAdminHarness()
-	ctx := context.Background()
-	if err := h.raftNode.ProposeCreateKB(ctx, kbMeta("kb-1", types.KBStatusActive)); err != nil {
-		t.Fatal(err)
-	}
-	vID, err := h.raftNode.ProposeCreateVersion(ctx, "kb-1", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// An unknown version ID makes ProposeUpdateVersionStatus fail.
-	if _, err := h.svc.RebuildIndex(ctx, &pb.RebuildIndexRequest{
-		KnowledgeBaseId: "kb-1",
-		VersionId:       vID + 999,
-	}); err == nil {
-		t.Fatal("expected RebuildIndex to fail when the status update fails")
-	}
-}
-
-func TestAdmin_RebuildIndex_TriggerBuildError(t *testing.T) {
-	w := wal.NewMockWAL()
-	rn := raft.NewMockRaftNode(w)
-	im := &failingTriggerBuild{MockIndexManager: index.NewMockIndexManager(index.MockIndexManagerDeps{}, 16, 0)}
-	svc := NewAdminService(1, rn, im, docstore.NewMockDocStore(), chunkstore.NewMockChunkStore(), w, nil, nil)
-
-	ctx := context.Background()
-	if err := rn.ProposeCreateKB(ctx, kbMeta("kb-1", types.KBStatusActive)); err != nil {
-		t.Fatal(err)
-	}
-	vID, err := rn.ProposeCreateVersion(ctx, "kb-1", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := svc.RebuildIndex(ctx, &pb.RebuildIndexRequest{KnowledgeBaseId: "kb-1", VersionId: vID}); err == nil {
-		t.Fatal("expected RebuildIndex to fail when TriggerBuild fails")
-	}
-}
-
-func TestAdmin_WarmupVersion_Success(t *testing.T) {
-	h := newAdminHarness()
-	ctx := context.Background()
-	if err := h.raftNode.ProposeCreateKB(ctx, kbMeta("kb-1", types.KBStatusActive)); err != nil {
-		t.Fatal(err)
-	}
-	vID, err := h.raftNode.ProposeCreateVersion(ctx, "kb-1", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = h.raftNode.ProposeMarkVersionDataDurable(ctx, vID)
-	if err := h.raftNode.ProposeUpdateVersionStatus(ctx, vID, types.IndexStatusReady, 0); err != nil {
-		t.Fatal(err)
-	}
-
-	resp, err := h.svc.WarmupVersion(context.Background(), &pb.WarmupVersionRequest{
-		KnowledgeBaseId: "kb-1",
-		VersionId:       vID,
-	})
-	if err != nil {
-		t.Fatalf("WarmupVersion: %v", err)
-	}
-	if !resp.Success {
-		t.Error("expected success=true")
-	}
-
-	// Status must have been reset to PENDING before the warmup build.
-	versions, err := h.raftNode.ListVersions(ctx, "kb-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, v := range versions {
-		if v.VersionID == vID && v.IndexStatus != types.IndexStatusPending {
-			t.Errorf("version status after WarmupVersion = %v, want PENDING", v.IndexStatus)
-		}
-	}
-}
-
-func TestAdmin_WarmupVersion_StatusUpdateError(t *testing.T) {
-	h := newAdminHarness()
-	ctx := context.Background()
-	if err := h.raftNode.ProposeCreateKB(ctx, kbMeta("kb-1", types.KBStatusActive)); err != nil {
-		t.Fatal(err)
-	}
-	vID, err := h.raftNode.ProposeCreateVersion(ctx, "kb-1", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// An unknown version ID makes ProposeUpdateVersionStatus fail.
-	if _, err := h.svc.WarmupVersion(ctx, &pb.WarmupVersionRequest{
-		KnowledgeBaseId: "kb-1",
-		VersionId:       vID + 999,
-	}); err == nil {
-		t.Fatal("expected WarmupVersion to fail when the status update fails")
-	}
-}
-
-func TestAdmin_WarmupVersion_TriggerBuildError(t *testing.T) {
-	w := wal.NewMockWAL()
-	rn := raft.NewMockRaftNode(w)
-	im := &failingTriggerBuild{MockIndexManager: index.NewMockIndexManager(index.MockIndexManagerDeps{}, 16, 0)}
-	svc := NewAdminService(1, rn, im, docstore.NewMockDocStore(), chunkstore.NewMockChunkStore(), w, nil, nil)
-
-	ctx := context.Background()
-	if err := rn.ProposeCreateKB(ctx, kbMeta("kb-1", types.KBStatusActive)); err != nil {
-		t.Fatal(err)
-	}
-	vID, err := rn.ProposeCreateVersion(ctx, "kb-1", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = rn.ProposeMarkVersionDataDurable(ctx, vID)
-	if err := rn.ProposeUpdateVersionStatus(ctx, vID, types.IndexStatusReady, 0); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := svc.WarmupVersion(ctx, &pb.WarmupVersionRequest{
-		KnowledgeBaseId: "kb-1",
-		VersionId:       vID,
-	}); err == nil {
-		t.Fatal("expected WarmupVersion to fail when TriggerBuild fails")
 	}
 }
 
@@ -433,96 +345,6 @@ func TestAdmin_RebuildAndWarmupRegisterRetentionInterest(t *testing.T) {
 	for i := range want {
 		if got[i] != want[i] {
 			t.Fatalf("RecordInterest called for %v, want %v", got, want)
-		}
-	}
-}
-
-// TestAdmin_RebuildIndex_RefusesVersionFromAnotherKB pins C6 of
-// docs/参考/code-review-2026-10-18.md.
-//
-// Version ids are global; a caller's authorization is per knowledge base. The
-// status change is keyed by version id alone in the state machine, so naming your
-// own kb_id together with somebody else's version_id used to flip that version to
-// PENDING — which refuses queries, rollback and parenting — for as long as the
-// caller cared to keep asking.
-func TestAdmin_RebuildIndex_RefusesVersionFromAnotherKB(t *testing.T) {
-	h := newAdminHarness()
-	ctx := context.Background()
-	for _, kb := range []string{"kb-a", "kb-b"} {
-		if err := h.raftNode.ProposeCreateKB(ctx, kbMeta(kb, types.KBStatusActive)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := h.raftNode.ProposeCreateVersion(ctx, "kb-a", 0); err != nil {
-		t.Fatal(err)
-	}
-	otherKBsVersion, err := h.raftNode.ProposeCreateVersion(ctx, "kb-b", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A version someone is actually serving, which is what makes the status change
-	// worth attacking.
-	_ = h.raftNode.ProposeMarkVersionDataDurable(ctx, otherKBsVersion)
-	if err := h.raftNode.ProposeUpdateVersionStatus(ctx, otherKBsVersion, types.IndexStatusReady, 0); err != nil {
-		t.Fatal(err)
-	}
-
-	// kb-a's name with kb-b's version.
-	if _, err := h.svc.RebuildIndex(ctx, &pb.RebuildIndexRequest{
-		KnowledgeBaseId: "kb-a",
-		VersionId:       otherKBsVersion,
-	}); err == nil {
-		t.Fatal("RebuildIndex must refuse a version that does not belong to the named knowledge base")
-	}
-
-	versions, err := h.raftNode.ListVersions(ctx, "kb-b")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, v := range versions {
-		if v.VersionID == otherKBsVersion && v.IndexStatus != types.IndexStatusReady {
-			t.Errorf("the other knowledge base's version was changed to %v by a cross-KB request", v.IndexStatus)
-		}
-	}
-}
-
-// TestAdmin_WarmupVersion_RefusesVersionFromAnotherKB is the same rule on the other
-// entry point (it takes the same (kbID, versionID) pair and proposes the same kind
-// of status change).
-func TestAdmin_WarmupVersion_RefusesVersionFromAnotherKB(t *testing.T) {
-	h := newAdminHarness()
-	ctx := context.Background()
-	for _, kb := range []string{"kb-a", "kb-b"} {
-		if err := h.raftNode.ProposeCreateKB(ctx, kbMeta(kb, types.KBStatusActive)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := h.raftNode.ProposeCreateVersion(ctx, "kb-a", 0); err != nil {
-		t.Fatal(err)
-	}
-	otherKBsVersion, err := h.raftNode.ProposeCreateVersion(ctx, "kb-b", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = h.raftNode.ProposeMarkVersionDataDurable(ctx, otherKBsVersion)
-	if err := h.raftNode.ProposeUpdateVersionStatus(ctx, otherKBsVersion, types.IndexStatusReady, 0); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := h.svc.WarmupVersion(ctx, &pb.WarmupVersionRequest{
-		KnowledgeBaseId: "kb-a",
-		VersionId:       otherKBsVersion,
-	}); err == nil {
-		t.Fatal("WarmupVersion must refuse a version that does not belong to the named knowledge base")
-	}
-
-	versions, err := h.raftNode.ListVersions(ctx, "kb-b")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, v := range versions {
-		if v.VersionID == otherKBsVersion && v.IndexStatus != types.IndexStatusReady {
-			t.Errorf("the other knowledge base's version was changed to %v by a cross-KB request", v.IndexStatus)
 		}
 	}
 }

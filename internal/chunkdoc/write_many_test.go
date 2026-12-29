@@ -3,6 +3,8 @@ package chunkdoc
 import (
 	"context"
 	"testing"
+
+	"stratum/testutil"
 )
 
 // WriteMany is how the write path records one document's chunk mappings now: a
@@ -18,13 +20,7 @@ import (
 func TestWriteMany_RecordsBothDirections(t *testing.T) {
 	ctx := context.Background()
 
-	for _, tc := range []struct {
-		name string
-		open func(t *testing.T) ChunkDocMapper
-	}{
-		{"pebble", func(t *testing.T) ChunkDocMapper { return newTestPebbleChunkDocMapper(t) }},
-		{"mock", func(t *testing.T) ChunkDocMapper { return NewMockChunkDocMapper() }},
-	} {
+	for _, tc := range storeBackends {
 		t.Run(tc.name, func(t *testing.T) {
 			m := tc.open(t)
 
@@ -49,7 +45,7 @@ func TestWriteMany_RecordsBothDirections(t *testing.T) {
 				if err != nil {
 					t.Fatalf("ListDocIDs(%s): %v", chunkID, err)
 				}
-				assertSetEqualPebble(t, got, []string{"doc-1"})
+				testutil.EqualStrings(t, got, []string{"doc-1"})
 			}
 
 			// Reverse direction: the document maps back to every chunk. This is the
@@ -59,7 +55,7 @@ func TestWriteMany_RecordsBothDirections(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ListChunkIDsByDocs: %v", err)
 			}
-			assertSetEqualPebble(t, got, chunkIDs)
+			testutil.EqualStrings(t, got, chunkIDs)
 
 			// Knowledge-base scoping holds.
 			if got, err := m.ListChunkIDs(ctx, "kb-2"); err != nil || len(got) != 0 {
@@ -76,18 +72,9 @@ func TestWriteMany_RecordsBothDirections(t *testing.T) {
 
 			// And it composes with the single-mapping Write: a second document
 			// sharing one chunk must show up in that chunk's forward list.
-			mustWritePebbleOrMock(t, m, "kb-1", "chunk-1", "doc-2")
+			mustWrite(t, m, "kb-1", "chunk-1", "doc-2")
 			got, _ = m.ListDocIDs(ctx, "kb-1", "chunk-1")
-			assertSetEqualPebble(t, got, []string{"doc-1", "doc-2"})
+			testutil.EqualStrings(t, got, []string{"doc-1", "doc-2"})
 		})
-	}
-}
-
-// mustWritePebbleOrMock writes one mapping through the interface, so the case
-// above runs unchanged against either implementation.
-func mustWritePebbleOrMock(t *testing.T, m ChunkDocMapper, kbID, chunkID, docID string) {
-	t.Helper()
-	if err := m.Write(context.Background(), kbID, chunkID, docID); err != nil {
-		t.Fatalf("Write(%s,%s,%s): %v", kbID, chunkID, docID, err)
 	}
 }

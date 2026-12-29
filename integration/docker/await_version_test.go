@@ -444,12 +444,9 @@ func TestT4_DiscardVersion_AbandonsAWriteThatCannotLand(t *testing.T) {
 
 	kbID := createKB(t, ctx, "discard-pending")
 
-	// The container name is the same in both supported topologies
-	// (scripts/cluster.sh --topology single and scripts/cluster.sh --topology two-tier both call it
-	// stratum-embed), so this case runs unchanged under CI's all-in-one cluster.
-	dockerCmd(t, "stop", "stratum-embed")
+	dockerCmd(t, "stop", embedService)
 	defer func() {
-		dockerCmd(t, "start", "stratum-embed")
+		dockerCmd(t, "start", embedService)
 	}()
 
 	requestID := fmt.Sprintf("discard-t4-%d", time.Now().UnixNano())
@@ -519,7 +516,7 @@ func TestT4_DiscardVersion_AbandonsAWriteThatCannotLand(t *testing.T) {
 
 	// Starting over: the abandoned key must not drag the caller back to a
 	// version that no longer exists.
-	dockerCmd(t, "start", "stratum-embed")
+	dockerCmd(t, "start", embedService)
 	time.Sleep(2 * time.Second)
 	retryID := createVersionThroughControlWithKey(t, ctx, kbID, requestID, []*pb.DocChange{{
 		Op:      pb.ChangeOp_CHANGE_OP_ADD,

@@ -22,7 +22,7 @@ func TestHoldersCacheExpiresEntries(t *testing.T) {
 		t.Fatal("an entry inside its TTL must still answer")
 	}
 
-	now = now.Add(2 * time.Second)
+	now = now.Add(time.Millisecond) // exactly TTL
 	if _, ok := holders.Lookup("kb-1", 3); ok {
 		t.Fatal("an expired entry must not answer")
 	}
@@ -144,4 +144,37 @@ func TestHoldersCacheIsConcurrencySafe(t *testing.T) {
 		}(i == 0)
 	}
 	wg.Wait()
+}
+
+// HashiCorp golang-lru's same-key eviction scenario, with freshness based on
+// fetch time. Reading a peer list must not extend its lifetime.
+func TestHoldersCache_RefreshAndEviction(t *testing.T) {
+	now := time.Unix(100, 0)
+	cache := NewHoldersCache(HoldersCacheConfig{Limit: 2, TTL: 10 * time.Second, Now: func() time.Time { return now }})
+	cache.Store("a", 1, []string{"old"})
+	now = now.Add(time.Second)
+	cache.Store("b", 1, []string{"peer-b"})
+	now = now.Add(time.Second)
+	peers := []string{"new"}
+	cache.Store("a", 2, peers)
+	peers[0] = "changed"
+	if cache.Len() != 2 || cache.Stats().Evicted != 0 {
+		t.Fatal("replacing a key evicted another entry")
+	}
+	if _, ok := cache.Lookup("b", 1); !ok {
+		t.Fatal("b disappeared before overflow")
+	}
+	now = now.Add(time.Second)
+	cache.Store("c", 1, []string{"peer-c"})
+	if _, ok := cache.Lookup("b", 1); ok || cache.Stats().Evicted != 1 {
+		t.Fatal("lookup protected the oldest fetch")
+	}
+	now = now.Add(7 * time.Second)
+	if got, ok := cache.Lookup("a", 1); !ok || len(got) != 1 || got[0] != "new" {
+		t.Fatalf("refreshed answer = %v, %v", got, ok)
+	}
+	now = now.Add(2 * time.Second)
+	if _, ok := cache.Lookup("a", 2); ok {
+		t.Fatal("read extended TTL")
+	}
 }

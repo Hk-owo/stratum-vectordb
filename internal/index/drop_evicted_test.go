@@ -20,16 +20,11 @@ func newDropTestManager(t *testing.T, lruCapacity int) (*IndexManagerImpl, *mock
 	ds.addDoc(1, "doc-1", []string{"chunk-x"}, map[string][]float32{"chunk-x": {0.5, 0.5}})
 	ds.addDoc(2, "doc-2", []string{"chunk-y"}, map[string][]float32{"chunk-y": {0.4, 0.6}})
 
-	im := NewIndexManager(IndexManagerConfig{
+	im := newTestManager(t, vc, ds, IndexManagerConfig{
 		LRUCapacity:     lruCapacity,
 		LoadWaitTimeout: 5 * time.Second,
 		IndexDataDir:    t.TempDir(),
 	})
-	im.vectorIndexClient = vc
-	im.listDocIDs = ds.ListDocIDs
-	im.listChunkIDsByDocs = ds.ListChunkIDsByDocs
-	im.readChunkVector = ds.ReadChunkVector
-	t.Cleanup(func() { _ = im.Close() })
 	return im, vc, ds
 }
 
@@ -46,7 +41,7 @@ func TestEvictByKBFreesTheVecstoreIndexObject(t *testing.T) {
 	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
 		t.Fatalf("TriggerBuild: %v", err)
 	}
-	waitLoaded(t, im, "kb-1", 1)
+	waitIndexLoaded(t, im, "kb-1", 1)
 
 	if err := im.EvictByKB(context.Background(), "kb-1"); err != nil {
 		t.Fatalf("EvictByKB: %v", err)
@@ -63,7 +58,7 @@ func TestDiscardFreesTheVecstoreIndexObject(t *testing.T) {
 	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
 		t.Fatalf("TriggerBuild: %v", err)
 	}
-	waitLoaded(t, im, "kb-1", 1)
+	waitIndexLoaded(t, im, "kb-1", 1)
 
 	if err := im.Discard(context.Background(), "kb-1", 1); err != nil {
 		t.Fatalf("Discard: %v", err)
@@ -82,13 +77,13 @@ func TestLRUEvictionFreesTheVecstoreIndexObject(t *testing.T) {
 	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
 		t.Fatalf("TriggerBuild(kb-1/1): %v", err)
 	}
-	waitLoaded(t, im, "kb-1", 1)
+	waitIndexLoaded(t, im, "kb-1", 1)
 
 	// A second version with LRUCapacity=1 must evict the first to make room.
 	if err := im.TriggerBuild(context.Background(), "kb-2", 2); err != nil {
 		t.Fatalf("TriggerBuild(kb-2/2): %v", err)
 	}
-	waitLoaded(t, im, "kb-2", 2)
+	waitIndexLoaded(t, im, "kb-2", 2)
 
 	got := vc.droppedKeys()
 	if len(got) != 1 || got[0] != (indexKey{"kb-1", 1}) {
@@ -105,7 +100,7 @@ func TestEvictByKBStaysSuccessfulWhenTheVecstoreDropFails(t *testing.T) {
 	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
 		t.Fatalf("TriggerBuild: %v", err)
 	}
-	waitLoaded(t, im, "kb-1", 1)
+	waitIndexLoaded(t, im, "kb-1", 1)
 
 	vc.mu.Lock()
 	vc.dropErr = context.DeadlineExceeded
@@ -132,7 +127,7 @@ func TestDropEvictedSkipsAVersionThatWasLoadedAgain(t *testing.T) {
 	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
 		t.Fatalf("TriggerBuild: %v", err)
 	}
-	waitLoaded(t, im, "kb-1", 1)
+	waitIndexLoaded(t, im, "kb-1", 1)
 
 	// Still loaded: exactly the state a concurrent load leaves behind.
 	im.dropEvicted([]indexKey{{"kb-1", 1}})
@@ -150,7 +145,7 @@ func TestDropEvictedDropsAVersionThatIsNoLongerLoaded(t *testing.T) {
 	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
 		t.Fatalf("TriggerBuild: %v", err)
 	}
-	waitLoaded(t, im, "kb-1", 1)
+	waitIndexLoaded(t, im, "kb-1", 1)
 	if err := im.Evict(context.Background(), "kb-1", 1); err != nil {
 		t.Fatalf("Evict: %v", err)
 	}
@@ -180,7 +175,7 @@ func TestReloadAfterDropAsksForTheVersionBack(t *testing.T) {
 	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
 		t.Fatalf("TriggerBuild: %v", err)
 	}
-	waitLoaded(t, im, "kb-1", 1)
+	waitIndexLoaded(t, im, "kb-1", 1)
 
 	vc.mu.Lock()
 	before := vc.loadCalls
@@ -233,17 +228,4 @@ func TestReloadAfterDropSwallowsAFailedLoad(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("Load calls = %d, want exactly one attempt", calls)
 	}
-}
-
-// waitLoaded blocks until the (asynchronous) build has published the version.
-func waitLoaded(t *testing.T, im *IndexManagerImpl, kbID string, versionID int64) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if im.IsLoaded(kbID, versionID) {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("index %s/%d was never loaded", kbID, versionID)
 }

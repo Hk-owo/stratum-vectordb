@@ -9,6 +9,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	pb "stratum/api/proto/stratum"
+	"stratum/testutil"
 )
 
 // TestForwardWrite_ReportsStageTimings pins the station's share of the write
@@ -39,11 +40,7 @@ func TestForwardWrite_ReportsStageTimings(t *testing.T) {
 		t.Fatalf("forwardWrite: %v", err)
 	}
 
-	entry, ok := routerTimingsEntry(logs, "router: write forward timings")
-	if !ok {
-		t.Fatalf("no stage-timings line was emitted; got %v", routerLogMessages(logs))
-	}
-	fields := entry.ContextMap()
+	fields := testutil.LogFields(t, logs, "router: write forward timings")
 	if got := fields["kb_id"]; got != "kb-1" {
 		t.Errorf("kb_id = %v, want kb-1", got)
 	}
@@ -92,32 +89,11 @@ func TestForwardWrite_ReportsStageTimingsWithoutAVersion(t *testing.T) {
 		t.Fatal("a not-leader answer from every node must fail the call")
 	}
 
-	entry, ok := routerTimingsEntry(logs, "router: write forward timings")
-	if !ok {
-		t.Fatalf("no stage-timings line was emitted; got %v", routerLogMessages(logs))
-	}
-	fields := entry.ContextMap()
+	fields := testutil.LogFields(t, logs, "router: write forward timings")
 	if got := fields["version_id"]; got != int64(0) {
 		t.Errorf("version_id = %v, want 0 when the write produced no version", got)
 	}
 	if got, ok := fields["attempts"].(int64); !ok || got < 1 {
 		t.Errorf("attempts = %v, want the retries to be counted", fields["attempts"])
 	}
-}
-
-func routerTimingsEntry(logs *observer.ObservedLogs, message string) (observer.LoggedEntry, bool) {
-	for _, entry := range logs.All() {
-		if entry.Message == message {
-			return entry, true
-		}
-	}
-	return observer.LoggedEntry{}, false
-}
-
-func routerLogMessages(logs *observer.ObservedLogs) []string {
-	var out []string
-	for _, entry := range logs.All() {
-		out = append(out, entry.Message)
-	}
-	return out
 }

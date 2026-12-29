@@ -129,7 +129,7 @@ func TestLocalDataPlane_RecoverLocalCursors_PrefersTheRecord(t *testing.T) {
 
 	idx := &countingIndexStore{stubIndexStore: stubIndexStore{exists: map[int64]bool{}}}
 	dp := NewLocalDataPlane(LocalDataPlaneConfig{IndexManager: idx, CursorWAL: store})
-	meta := &stubMetadata{
+	meta := &stubMeta{
 		kbs:      []types.KnowledgeBaseMeta{{KBID: kbID}},
 		versions: map[string][]types.VersionMeta{kbID: versionChain(kbID, 1, 10)},
 	}
@@ -156,7 +156,7 @@ func TestLocalDataPlane_RecoverLocalCursors_FallbackInfersAndPersists(t *testing
 	store := wal.NewMockWAL() // no cursor record: an older log
 	idx := &countingIndexStore{stubIndexStore: stubIndexStore{exists: map[int64]bool{1: true, 2: true}}}
 	dp := NewLocalDataPlane(LocalDataPlaneConfig{IndexManager: idx, CursorWAL: store})
-	meta := &stubMetadata{
+	meta := &stubMeta{
 		kbs:      []types.KnowledgeBaseMeta{{KBID: kbID}},
 		versions: map[string][]types.VersionMeta{kbID: versionChain(kbID, 1, 3)},
 	}
@@ -208,7 +208,7 @@ func TestLocalDataPlane_CrashBetweenDataAndCursorLeavesTheCursorLow(t *testing.T
 		IndexManager: &countingIndexStore{stubIndexStore: stubIndexStore{exists: map[int64]bool{}}},
 		CursorWAL:    &failingCursorStore{},
 	})
-	meta := &stubMetadata{
+	meta := &stubMeta{
 		kbs:      []types.KnowledgeBaseMeta{{KBID: kbID}},
 		versions: map[string][]types.VersionMeta{kbID: versionChain(kbID, 1, 7)},
 	}
@@ -301,7 +301,7 @@ func TestLocalDataPlane_RecoverLocalCursors_MixesTheRecordAndTheFallback(t *test
 	// the fallback is the only evidence available for it.
 	idx := &countingIndexStore{stubIndexStore: stubIndexStore{exists: map[int64]bool{1: true, 2: true}}}
 	dp := NewLocalDataPlane(LocalDataPlaneConfig{IndexManager: idx, CursorWAL: store})
-	meta := &stubMetadata{
+	meta := &stubMeta{
 		kbs: []types.KnowledgeBaseMeta{{KBID: recorded}, {KBID: inferred}},
 		versions: map[string][]types.VersionMeta{
 			recorded: versionChain(recorded, 1, 9),
@@ -364,7 +364,7 @@ func TestLocalDataPlane_RecoverLocalCursors_LogsWhichEvidenceWasUsed(t *testing.
 		CursorWAL:    store,
 		Logger:       zap.New(core),
 	})
-	meta := &stubMetadata{
+	meta := &stubMeta{
 		kbs: []types.KnowledgeBaseMeta{{KBID: recorded}, {KBID: inferred}},
 		versions: map[string][]types.VersionMeta{
 			recorded: versionChain(recorded, 1, 9),

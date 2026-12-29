@@ -42,6 +42,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	pb "stratum/api/proto/stratum"
+	"stratum/internal/wire"
 )
 
 // storageNodeID is the stable node ID of the i-th storage node (0-based), i.e.
@@ -786,24 +787,19 @@ func placementContains(p *pb.KBPlacementEntry, nodeID int64) bool {
 	return false
 }
 
-// waitForPlacementExcluding polls until the KB's effective set no longer holds
-// nodeID, and returns that placement. The epoch is not pinned: a drain may bump it
-// more than once when several replacements are planned for one node.
-func waitForPlacementExcluding(t *testing.T, ctx context.Context, kbID string, nodeID int64, timeout time.Duration) *pb.KBPlacementEntry {
+// A drain moves every KB on the node. Blocking service when only the
+// test KB has moved can strand another migration or its replica cleanup.
+func waitForDrain(t *testing.T, ctx context.Context, kbID string, nodeID int64, timeout time.Duration) *pb.KBPlacementEntry {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
-	var last *pb.KBPlacementEntry
 	for {
-		last = placementOf(storageDirectory(t, ctx), kbID)
-		if last != nil && !placementContains(last, nodeID) {
-			return last
+		dir := storageDirectory(t, ctx)
+		placement := placementOf(dir, kbID)
+		if placement != nil && !wire.StorageDirectoryFromProto(dir).NodeReferenced(nodeID) {
+			return placement
 		}
-		if time.Now().After(deadline) {
-			if last == nil {
-				t.Fatalf("KB %s never got a placement while draining %d", kbID, nodeID)
-			}
-			t.Fatalf("KB %s still holds node %d after %v: %v (epoch %d)",
-				kbID, nodeID, timeout, last.GetReplicaIds(), last.GetPlacementEpoch())
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			t.Fatalf("node %d drain incomplete at revision %d after %v, %s replicas=%v", nodeID, dir.GetRevision(), timeout, kbID, placement.GetReplicaIds())
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
@@ -976,7 +972,7 @@ func TestStorageTopology_DrainRetireAndAddressRules(t *testing.T) {
 		NodeId:           drainNode,
 		ExpectedRevision: dir.GetRevision(),
 		Action:           "address",
-		Address:          "stratum-node-storage5-moved:7000",
+		Address:          storageServiceOf(t, drainNode) + "-moved:7000",
 	}); err == nil {
 		t.Fatalf("an address update was accepted for node %d while it still holds placements", drainNode)
 	} else {
@@ -1012,9 +1008,9 @@ func TestStorageTopology_DrainRetireAndAddressRules(t *testing.T) {
 
 	// What must hold afterwards is "the drained node is gone from the set", not one
 	// particular replacement: which node the planner picked is its business.
-	moved := waitForPlacementExcluding(t, ctx, kbID, drainNode, 20*time.Minute)
-	if !placementContains(moved, 12) {
-		t.Fatalf("KB %s lost its kept member 12 while draining %d: %v", kbID, drainNode, moved.GetReplicaIds())
+	moved := waitForDrain(t, ctx, kbID, drainNode, 20*time.Minute)
+	if placementContains(moved, drainNode) || !placementContains(moved, 12) {
+		t.Fatalf("KB %s must keep 12 and exclude %d: %v", kbID, drainNode, moved.GetReplicaIds())
 	}
 	t.Logf("KB %s moved to %v (drained node %d gone)", kbID, moved.GetReplicaIds(), drainNode)
 
@@ -1091,7 +1087,7 @@ func TestStorageTopology_DrainRetireAndAddressRules(t *testing.T) {
 		ExpectedRevision: dir.GetRevision(),
 		Nodes: []*pb.StorageNodeEntry{{
 			NodeId:          drainNode,
-			Address:         "stratum-node-storage5:7000",
+			Address:         storageServiceOf(t, drainNode) + ":7000",
 			ManagementState: "active",
 		}},
 	}); err == nil {

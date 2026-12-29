@@ -93,25 +93,41 @@ type leaderFixture struct {
 	ctx        context.Context
 }
 
-func newLeaderFixture(t *testing.T) *leaderFixture {
+func newSyncStores(t *testing.T) (*docstore.PebbleDocStore, *chunkdoc.PebbleChunkDocMapper, *versiondoc.PebbleVersionDocList) {
 	t.Helper()
 	ds, err := docstore.NewPebbleDocStore(t.TempDir())
 	if err != nil {
-		t.Fatalf("docstore: %v", err)
-	}
-	cdm, err := chunkdoc.NewPebbleChunkDocMapper(t.TempDir())
-	if err != nil {
-		t.Fatalf("chunkdoc: %v", err)
-	}
-	vd, err := versiondoc.NewPebbleVersionDocList(t.TempDir())
-	if err != nil {
-		t.Fatalf("versiondoc: %v", err)
+		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ds.Close()
-		cdm.Close()
-		vd.Close()
+		if err := ds.Close(); err != nil {
+			t.Error(err)
+		}
 	})
+	cdm, err := chunkdoc.NewPebbleChunkDocMapper(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := cdm.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	vd, err := versiondoc.NewPebbleVersionDocList(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := vd.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return ds, cdm, vd
+}
+
+func newLeaderFixture(t *testing.T) *leaderFixture {
+	t.Helper()
+	ds, cdm, vd := newSyncStores(t)
 
 	fv := newFakeVecstore()
 	return &leaderFixture{

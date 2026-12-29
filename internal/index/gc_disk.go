@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/metadata"
 	"os"
 	"path/filepath"
 	"sort"
@@ -189,6 +190,9 @@ func (im *IndexManagerImpl) removeIfStale(dir, kbID string, e os.DirEntry, now t
 func (im *IndexManagerImpl) removeDeadChunks(
 	ctx context.Context, kbID string, versionID int64, dead []string,
 ) (int64, error) {
+	if token := os.Getenv("STRATUM_VECSTORE_REMOVE_TOKEN"); token != "" {
+		ctx = metadata.AppendToOutgoingContext(ctx, "x-stratum-remove-token", token)
+	}
 	const batchIDs = maxBuildMessageBytes / 66 // SHA-256 hex + proto tag and length
 	var removed int64
 	for len(dead) > 0 {

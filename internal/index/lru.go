@@ -355,9 +355,14 @@ func (im *IndexManagerImpl) reloadAfterDrop(ctx context.Context, key indexKey) {
 	if im.cfg.IndexDataDir == "" {
 		return
 	}
+	im.mu.Lock()
+	original := im.loaded[key]
+	im.mu.Unlock()
 	if _, err := im.loadSnapshot(ctx, key); err != nil {
 		im.mu.Lock()
-		im.forgetLoadedLocked(key)
+		if original != nil && im.loaded[key] == original {
+			im.forgetLoadedLocked(key)
+		}
 		im.mu.Unlock()
 		im.logger.Warn("index: could not reload an index a concurrent load re-added during a Drop",
 			zap.String("kb_id", key.kbID), zap.Int64("version_id", key.versionID), zap.Error(err))

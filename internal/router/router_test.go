@@ -3,12 +3,14 @@ package router
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
-	"google.golang.org/grpc/metadata"
 	"time"
+
+	"google.golang.org/grpc/metadata"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -93,53 +95,30 @@ func TestForwardWrite_AlwaysRediscover(t *testing.T) {
 	}
 }
 
-func TestForwardWrite_NotLeaderRediscover(t *testing.T) {
-	fr := &fakeResolver{order: []int{1, 2}, ok: true}
-	r := &Router{controlAddrs: []string{"a", "b", "c"}, discoverer: fr}
-
-	got, err := forwardWrite(r, context.Background(), "", 0, func(idx int, ctx context.Context) (string, error) {
-		if idx == 1 {
-			return "", notLeaderErr() // stale leader: redirect
-		}
-		if idx == 2 {
-			return "ok", nil
-		}
-		t.Errorf("fn called with unexpected idx %d", idx)
-		return "", errors.New("unexpected")
-	})
-	if err != nil {
-		t.Fatalf("forwardWrite: %v", err)
-	}
-	if got != "ok" {
-		t.Errorf("got %q, want ok", got)
-	}
-	if fr.nowCalls != 2 {
-		t.Errorf("LeaderNow calls = %d, want 2 (retry re-discovers)", fr.nowCalls)
-	}
-}
-
-func TestForwardWrite_UnavailableRediscover(t *testing.T) {
-	fr := &fakeResolver{order: []int{2, 1}, ok: true}
-	r := &Router{controlAddrs: []string{"a", "b", "c"}, discoverer: fr}
-
-	got, err := forwardWrite(r, context.Background(), "", 0, func(idx int, ctx context.Context) (string, error) {
-		if idx == 2 {
-			return "", unavailableErr() // stale leader went down
-		}
-		if idx == 1 {
-			return "ok", nil // re-discovered leader accepts
-		}
-		t.Errorf("fn called with unexpected idx %d", idx)
-		return "", errors.New("unexpected")
-	})
-	if err != nil {
-		t.Fatalf("forwardWrite: %v", err)
-	}
-	if got != "ok" {
-		t.Errorf("got %q, want ok", got)
-	}
-	if fr.nowCalls != 2 {
-		t.Errorf("LeaderNow calls = %d, want 2 (retry re-discovers)", fr.nowCalls)
+func TestForwardWrite_Rediscover(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second int
+		failure       error
+	}{
+		{"redirect", 1, 2, notLeaderErr()},
+		{"unavailable", 2, 1, unavailableErr()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fr := &fakeResolver{order: []int{tc.first, tc.second}, ok: true}
+			r := &Router{controlAddrs: []string{"a", "b", "c"}, discoverer: fr}
+			var tried []int
+			got, err := forwardWrite(r, t.Context(), "", 0, func(idx int, _ context.Context) (string, error) {
+				tried = append(tried, idx)
+				if idx == tc.first {
+					return "", tc.failure
+				}
+				return "ok", nil
+			})
+			if err != nil || got != "ok" || fr.nowCalls != 2 || !slices.Equal(tried, []int{tc.first, tc.second}) {
+				t.Fatalf("result=%q err=%v discoveries=%d attempts=%v", got, err, fr.nowCalls, tried)
+			}
+		})
 	}
 }
 

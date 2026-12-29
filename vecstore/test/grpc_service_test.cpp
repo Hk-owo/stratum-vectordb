@@ -74,6 +74,14 @@ class GrpcServiceTest : public ::testing::Test {
   std::unique_ptr<::vecstore::VectorIndexService::Stub> index_stub_;
 };
 
+TEST_F(GrpcServiceTest, RemoveChunksRequiresStorageCredentialsBeforeIndexLookup) {
+  grpc::ClientContext ctx;
+  ::vecstore::RemoveChunksRequest req;
+  ::vecstore::RemoveChunksResponse resp;
+  EXPECT_EQ(index_stub_->RemoveChunks(&ctx, req, &resp).error_code(),
+            grpc::StatusCode::UNAUTHENTICATED);
+}
+
 TEST_F(GrpcServiceTest, ChunkStorageWriteReadExistsDeleteRoundTrip) {
   grpc::ClientContext write_ctx;
   ::vecstore::WriteChunkRequest write_req;

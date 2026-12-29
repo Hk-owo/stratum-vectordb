@@ -415,3 +415,62 @@ func TestT4_DataVolume(t *testing.T) {
 	t.Logf("DATA-VOLUME SUMMARY: docs=%d write=%v build=%v nodeBytes=%d replicaBytes=%d",
 		docCount, writeDur, buildDur, totalNodeBytes, replicaNodeBytes)
 }
+
+// Measure the station path with one persistent connection. Latencies are
+// observations, while serving the requested snapshot on every call is mandatory.
+func TestT4_PerformanceBaseline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), stressTimeout())
+	defer cancel()
+	addr := nodeAddrs[0]
+	kbID := createKB(t, ctx, "baseline")
+	start := time.Now()
+	version := writeVersion(t, ctx, addr, kbID, genUniqueDocs(128, 128))
+	if resp := awaitServable(t, ctx, addr, kbID, version, indexBuildTimeout()); resp == nil || resp.GetVersionId() != version {
+		t.Fatalf("first query: got version %d, want %d", resp.GetVersionId(), version)
+	}
+	first := time.Since(start)
+	_, q, _, conn, err := dialNode(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	vector := queryVector(768)
+	samples := make([]time.Duration, stressQueries())
+	for i := range samples {
+		start = time.Now()
+		resp, err := serveVectorWithClient(ctx, q, kbID, version, vector, 5)
+		samples[i] = time.Since(start)
+		if err != nil || resp.GetVersionId() != version || len(resp.GetResults()) != 5 {
+			t.Fatalf("query %d: version=%d (want %d), hits=%d (want 5), err=%v", i, resp.GetVersionId(), version, len(resp.GetResults()), err)
+		}
+	}
+	p50, p95, p99, mean := percentiles(samples)
+	t.Logf("write to first hit=%v, queries=%d p50=%v p95=%v p99=%v mean=%v", first, len(samples), p50, p95, p99, mean)
+}
+
+// Content-addressed chunks should share vectors even across distinct doc IDs.
+// Compare two equally sized corpora, scoped to their own persisted artifacts.
+func TestT4_StorageEfficiency(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), stressTimeout())
+	defer cancel()
+	measure := func(label string, docs []docUnit) int64 {
+		t.Helper()
+		kbID := createKB(t, ctx, label)
+		version := writeVersion(t, ctx, nodeAddrs[0], kbID, docs)
+		if awaitServable(t, ctx, nodeAddrs[0], kbID, version, indexBuildTimeout()) == nil {
+			t.Fatalf("%s v%d never returned a result", kbID, version)
+		}
+		awaitOneReplicaArtifact(t, kbID, version, indexBuildTimeout())
+		return versionIndexBytes(t, kbID, version)
+	}
+	docs := genUniqueDocs(128, 128)
+	unique := measure("unique", docs)
+	for i := range docs {
+		docs[i].content = docs[0].content
+	}
+	shared := measure("shared", docs)
+	t.Logf("index and sidecar bytes for %d document IDs: unique=%d, repeated=%d", len(docs), unique, shared)
+	if shared <= 0 || shared >= unique {
+		t.Fatalf("expected repeated content to use fewer bytes, got %d vs %d", shared, unique)
+	}
+}

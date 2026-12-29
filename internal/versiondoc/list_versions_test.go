@@ -12,20 +12,7 @@ import (
 // against the interface.
 func TestListVersions_EnumeratesTheLocalVersions(t *testing.T) {
 	ctx := context.Background()
-	for _, tc := range []struct {
-		name string
-		open func(t *testing.T) VersionDocList
-	}{
-		{"pebble", func(t *testing.T) VersionDocList {
-			l, err := NewPebbleVersionDocList(t.TempDir())
-			if err != nil {
-				t.Fatalf("NewPebbleVersionDocList: %v", err)
-			}
-			t.Cleanup(func() { _ = l.Close() })
-			return l
-		}},
-		{"mock", func(t *testing.T) VersionDocList { return NewMockVersionDocList() }},
-	} {
+	for _, tc := range storeBackends {
 		t.Run(tc.name, func(t *testing.T) {
 			l := tc.open(t)
 

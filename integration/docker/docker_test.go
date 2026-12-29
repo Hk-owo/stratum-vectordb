@@ -99,6 +99,15 @@ func asStation(ctx context.Context) context.Context {
 //	STRATUM_T4_NODE_SERVICES=stratum-node-control1,stratum-node-control2,stratum-node-control3
 var nodeAddrs = splitEnv("STRATUM_T4_NODE_ADDRS", "localhost:17000,localhost:17001,localhost:17002")
 
+func envOr(key, fallback string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return fallback
+}
+
+var embedService = envOr("STRATUM_T4_EMBED_SERVICE", "stratum-embed")
+
 // splitEnv reads a comma-separated list from the environment, or the default
 // when unset.
 //
@@ -107,10 +116,7 @@ var nodeAddrs = splitEnv("STRATUM_T4_NODE_ADDRS", "localhost:17000,localhost:170
 // fault-injection test, where the failure (a kill that hits the wrong node, or
 // none) is the hardest kind to debug from the output alone.
 func splitEnv(key, def string) []string {
-	raw := os.Getenv(key)
-	if raw == "" {
-		raw = def
-	}
+	raw := envOr(key, def)
 	parts := strings.Split(raw, ",")
 	out := make([]string, 0, len(parts))
 	for _, p := range parts {
@@ -683,16 +689,4 @@ func TestT4_NodeRestartRecovery(t *testing.T) {
 	// The restarted node must catch up with the committed KB.
 	waitForNodeToSeeKB(t, ctx, victimAddr, kbID, 40*time.Second)
 	t.Logf("node %d (%s) caught up with KB %s", victimIdx, victimAddr, kbID)
-}
-
-// === T4-3: Cluster performance ===
-
-func TestT4_PerformanceBaseline(t *testing.T) {
-	t.Skip("performance benchmarks — run with dedicated benchmarking harness")
-}
-
-// === T4-4: Storage efficiency ===
-
-func TestT4_StorageEfficiency(t *testing.T) {
-	t.Skip("requires populating 100万 chunks — long-running storage benchmark")
 }

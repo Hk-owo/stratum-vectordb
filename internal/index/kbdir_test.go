@@ -30,7 +30,7 @@ func TestDeleteFilesByKB_RefusesAKBIDThatWouldEscapeTheDataDir(t *testing.T) {
 	}
 
 	vc := newMockVectorIndexClient()
-	im := newColdPolicyManager(t, vc, newDocSource(), IndexManagerConfig{
+	im := newTestManager(t, vc, newDocSource(), IndexManagerConfig{
 		LRUCapacity:     4,
 		LoadWaitTimeout: time.Second,
 		IndexDataDir:    dataDir,
@@ -65,7 +65,7 @@ func TestEnforceDiskRetention_RefusesAKBIDThatWouldEscapeTheDataDir(t *testing.T
 	}
 
 	vc := newMockVectorIndexClient()
-	im := newColdPolicyManager(t, vc, newDocSource(), IndexManagerConfig{
+	im := newTestManager(t, vc, newDocSource(), IndexManagerConfig{
 		LRUCapacity:         4,
 		LoadWaitTimeout:     time.Second,
 		IndexDataDir:        dataDir,

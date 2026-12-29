@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"google.golang.org/protobuf/proto"
+	"math"
 	"stratum/internal/storage"
 	"strings"
 
@@ -137,6 +138,12 @@ func NewQueryServer(r *Router) *QueryServer {
 }
 
 func (s *QueryServer) Query(ctx context.Context, req *pb.QueryRequest) (*pb.QueryResponse, error) {
+	// Older storage nodes interpret an omitted threshold as zero. Send the
+	// unfiltered default explicitly during rolling upgrades.
+	if req.Threshold == nil {
+		req = proto.Clone(req).(*pb.QueryRequest)
+		req.Threshold = proto.Float32(float32(math.Inf(-1)))
+	}
 	// §9.3(2): attach the freshness credential — the version the control layer
 	// says this knowledge base should be served at. A node whose cursor has not
 	// reached it refuses rather than answering from a state that is complete but

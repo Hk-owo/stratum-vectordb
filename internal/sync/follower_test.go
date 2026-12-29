@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -20,6 +19,7 @@ import (
 	"stratum/internal/docstore"
 	"stratum/internal/types"
 	"stratum/internal/versiondoc"
+	"stratum/testutil"
 )
 
 // recordingTrigger is an IndexBuildTrigger that records TriggerBuild calls.
@@ -252,7 +252,7 @@ func TestFollower_applyEntry_DocStoreUnknownTag(t *testing.T) {
 // real Pebble stores and the given fake vecstore, returning the server,
 // the fixture stores (so the test can seed the leader's data), and the
 // listener address.
-func startLeaderServer(t *testing.T, fv *fakeVecstore) (*leaderFixture, *grpc.Server, string) {
+func startLeaderServer(t *testing.T, fv *fakeVecstore) (*leaderFixture, string) {
 	t.Helper()
 	f := newLeaderFixture(t)
 	if fv != nil {
@@ -260,16 +260,7 @@ func startLeaderServer(t *testing.T, fv *fakeVecstore) (*leaderFixture, *grpc.Se
 		f.handler = NewLeaderHandler(f.docStore.DB(), f.chunkDoc.DB(), f.versionDoc.DB(), fv)
 	}
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	srv := grpc.NewServer()
-	pb.RegisterDataSyncServiceServer(srv, f.handler)
-	go srv.Serve(lis)
-
-	t.Cleanup(srv.Stop)
-	return f, srv, lis.Addr().String()
+	return f, testutil.ServeDataSync(t, f.handler)
 }
 
 // TestFollower_PullVersion_EndToEnd is the module-interaction test for
@@ -282,7 +273,7 @@ func TestFollower_PullVersionData_EndToEnd(t *testing.T) {
 	defer cancel()
 
 	// Leader side: real Pebble stores + fake vecstore with one vector.
-	leader, _, addr := startLeaderServer(t, newFakeVecstore())
+	leader, addr := startLeaderServer(t, newFakeVecstore())
 	kbID, versionID := "kb-sync", int64(7)
 	if err := leader.docStore.Write(ctx, kbID, "doc-1", 7, []byte("synced content")); err != nil {
 		t.Fatal(err)
@@ -296,24 +287,8 @@ func TestFollower_PullVersionData_EndToEnd(t *testing.T) {
 	leader.vecstore.vectors[encodeVecstoreKey(kbID, "c-1")] = []float32{1, 2, 3, 4}
 
 	// Follower side: real Pebble stores + recording trigger.
-	ds, err := docstore.NewPebbleDocStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	cdm, err := chunkdoc.NewPebbleChunkDocMapper(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	vd, err := versiondoc.NewPebbleVersionDocList(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	ds, cdm, vd := newSyncStores(t)
 	follower := NewFollower(ds, cdm, vd, chunkstore.NewMockChunkStore(), &recordingTrigger{})
-	t.Cleanup(func() {
-		ds.Close()
-		cdm.Close()
-		vd.Close()
-	})
 
 	if err := follower.PullVersionData(ctx, addr, kbID, versionID); err != nil {
 		t.Fatalf("PullVersionData: %v", err)
@@ -363,7 +338,7 @@ func TestFollower_PullVersionData_Idempotent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	leader, _, addr := startLeaderServer(t, newFakeVecstore())
+	leader, addr := startLeaderServer(t, newFakeVecstore())
 	kbID := "kb-dup"
 	if err := leader.docStore.Write(ctx, kbID, "doc-1", 5, []byte("content")); err != nil {
 		t.Fatal(err)
@@ -376,23 +351,7 @@ func TestFollower_PullVersionData_Idempotent(t *testing.T) {
 	}
 	leader.vecstore.vectors[encodeVecstoreKey(kbID, "c-1")] = []float32{1}
 
-	ds, err := docstore.NewPebbleDocStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	cdm, err := chunkdoc.NewPebbleChunkDocMapper(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	vd, err := versiondoc.NewPebbleVersionDocList(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		ds.Close()
-		cdm.Close()
-		vd.Close()
-	})
+	ds, cdm, vd := newSyncStores(t)
 	trig := &recordingTrigger{}
 	follower := NewFollower(ds, cdm, vd, chunkstore.NewMockChunkStore(), trig)
 
@@ -448,7 +407,7 @@ func TestFollower_PullVersion_ServerError(t *testing.T) {
 
 	fv := newFakeVecstore()
 	fv.err = status.Error(codes.Unavailable, "vecstore down") // fail the vector read at the end of the stream
-	leader, _, addr := startLeaderServer(t, fv)
+	leader, addr := startLeaderServer(t, fv)
 	kbID := "kb-fail"
 	if err := leader.docStore.Write(ctx, kbID, "doc-1", 1, []byte("x")); err != nil {
 		t.Fatal(err)
@@ -510,39 +469,16 @@ func (s *slowStreamServer) PullVersionData(req *pb.PullVersionDataRequest, strea
 // now covers the handshake only, and this pins that by keeping the stream open far
 // longer than the bound the test sets.
 func TestFollower_PullVersion_HandshakeBoundDoesNotBoundTheTransfer(t *testing.T) {
-	ds, err := docstore.NewPebbleDocStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	cdm, err := chunkdoc.NewPebbleChunkDocMapper(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	vd, err := versiondoc.NewPebbleVersionDocList(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		ds.Close()
-		cdm.Close()
-		vd.Close()
-	})
+	ds, cdm, vd := newSyncStores(t)
 
 	f := NewFollower(ds, cdm, vd, chunkstore.NewMockChunkStore(), &recordingTrigger{})
 	f.pullDialTimeout = 50 * time.Millisecond // far shorter than the transfer below
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := grpc.NewServer()
-	pb.RegisterDataSyncServiceServer(srv, &slowStreamServer{entries: 8, delay: 40 * time.Millisecond}) // ~320 ms
-	go srv.Serve(lis)
-	t.Cleanup(srv.Stop)
+	addr := testutil.ServeDataSync(t, &slowStreamServer{entries: 8, delay: 40 * time.Millisecond})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := f.PullVersionData(ctx, lis.Addr().String(), "kb-slow", 3); err != nil {
+	if err := f.PullVersionData(ctx, addr, "kb-slow", 3); err != nil {
 		t.Fatalf("PullVersionWith: %v — the handshake bound must not bound the transfer", err)
 	}
 	docs, err := vd.ListDocIDs(ctx, "kb-slow", 3)
@@ -572,7 +508,7 @@ func TestFollower_PullVersion_EmptyTransferIsConfirmedAgainstTheMetadata(t *test
 	defer cancel()
 
 	// The leader holds nothing at all for this version, so what it streams is empty.
-	_, _, addr := startLeaderServer(t, newFakeVecstore())
+	_, addr := startLeaderServer(t, newFakeVecstore())
 
 	newFollower := func(reader VersionDocIDSetHash) (*Follower, *recordingAdvancer) {
 		ds, err := docstore.NewPebbleDocStore(t.TempDir())
@@ -616,7 +552,7 @@ func TestFollower_PullVersion_UnreadableDigestFailsTheEmptyTransfer(t *testing.T
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	_, _, addr := startLeaderServer(t, newFakeVecstore())
+	_, addr := startLeaderServer(t, newFakeVecstore())
 	ds, err := docstore.NewPebbleDocStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -643,7 +579,7 @@ func TestFollower_PullVersion_NonEmptyTransferNeedsNoConfirmation(t *testing.T) 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	leader, _, addr := startLeaderServer(t, newFakeVecstore())
+	leader, addr := startLeaderServer(t, newFakeVecstore())
 	if err := leader.versionDoc.Write(ctx, "kb-1", 3, "doc-1"); err != nil {
 		t.Fatal(err)
 	}
@@ -709,41 +645,18 @@ func TestFollower_PullVersion_DefersVersionDocListUntilStreamCompletes(t *testin
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	ds, err := docstore.NewPebbleDocStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	cdm, err := chunkdoc.NewPebbleChunkDocMapper(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	vd, err := versiondoc.NewPebbleVersionDocList(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		ds.Close()
-		cdm.Close()
-		vd.Close()
-	})
+	ds, cdm, vd := newSyncStores(t)
 
 	f := NewFollower(ds, cdm, vd, chunkstore.NewMockChunkStore(), &recordingTrigger{})
 	srvImpl := &stagedPullServer{
 		sentVD:  make(chan struct{}),
 		unblock: make(chan struct{}),
 	}
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := grpc.NewServer()
-	pb.RegisterDataSyncServiceServer(srv, srvImpl)
-	go srv.Serve(lis)
-	t.Cleanup(srv.Stop)
+	addr := testutil.ServeDataSync(t, srvImpl)
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- f.PullVersionData(ctx, lis.Addr().String(), "kb-stage", 3)
+		errCh <- f.PullVersionData(ctx, addr, "kb-stage", 3)
 	}()
 
 	<-srvImpl.sentVD

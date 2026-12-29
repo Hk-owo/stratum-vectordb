@@ -463,7 +463,7 @@ func (w *FileWAL) rebuildIndex() error {
 	// another knowledge base's changes.
 	var validEnd int64
 	pendingBegin := make(map[string]beginData) // KB → BEGIN awaiting its VERSION_ID
-	var pendingVersionID int64                 // VERSION_ID seen, waiting for its BEGIN
+	pendingIDs := make(map[string]int64)       // KB → VERSION_ID awaiting its BEGIN
 	for {
 		rec, recLen, err := readRecord(r)
 		if err != nil {
@@ -487,9 +487,13 @@ func (w *FileWAL) rebuildIndex() error {
 		switch rec.kind {
 		case recordTypeBegin:
 			bd := rec.begin
-			if pendingVersionID != 0 {
-				w.beginDataByVersion[pendingVersionID] = bd
-				pendingVersionID = 0
+			id, ok := pendingIDs[bd.kbID]
+			if ok {
+				w.beginDataByVersion[id] = bd
+				delete(pendingIDs, bd.kbID)
+			} else if legacy, ok := pendingIDs[""]; ok && len(pendingIDs) == 1 {
+				w.beginDataByVersion[legacy] = bd
+				delete(pendingIDs, "")
 			} else {
 				pendingBegin[bd.kbID] = bd
 			}
@@ -508,11 +512,8 @@ func (w *FileWAL) rebuildIndex() error {
 				}
 				paired = true
 			}
-			if !paired {
-				// Either an ambiguous pairing or a VERSION_ID whose BEGIN comes
-				// later in the log (the historical order this file still accepts):
-				// hold it for the next BEGIN of that knowledge base.
-				pendingVersionID = rec.versionID
+			if !paired && (rec.kbID != "" || len(pendingBegin) == 0) {
+				pendingIDs[rec.kbID] = rec.versionID
 			}
 		}
 		w.applyRecordLocked(rec)

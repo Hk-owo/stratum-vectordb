@@ -116,7 +116,7 @@ func TestIndexManager_VersionViewLifecycleHooks(t *testing.T) {
 	if err := im.TriggerBuild(ctx, "kb-1", 1); err != nil {
 		t.Fatalf("TriggerBuild v1: %v", err)
 	}
-	waitLoaded(t, im, "kb-1", 1)
+	waitIndexLoaded(t, im, "kb-1", 1)
 
 	sink.mu.Lock()
 	if len(sink.warms) != 1 || sink.warms[0].versionID != 1 {
@@ -134,7 +134,7 @@ func TestIndexManager_VersionViewLifecycleHooks(t *testing.T) {
 	if err := im.TriggerBuild(ctx, "kb-1", 2); err != nil {
 		t.Fatalf("TriggerBuild v2: %v", err)
 	}
-	waitLoaded(t, im, "kb-1", 2)
+	waitIndexLoaded(t, im, "kb-1", 2)
 
 	sink.mu.Lock()
 	if len(sink.warms) != 2 || sink.warms[1].versionID != 2 {

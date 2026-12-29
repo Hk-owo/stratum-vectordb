@@ -3,7 +3,9 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <system_error>
@@ -567,6 +569,13 @@ grpc::Status VectorIndexServiceImpl::Save(grpc::ServerContext* context,
                                                      request->path()));
     }
     IndexKey key{request->kb_id(), request->version_id()};
+    // Serialize publication across instances sharing the same .tmp files.
+    const auto path = std::filesystem::weakly_canonical(request->path()).string();
+    std::lock_guard<std::mutex> guard(
+        save_locks_[std::hash<std::string>{}(path) % save_locks_.size()]);
+    if (context->IsCancelled()) {
+      return CancelledOnEntry("Save");
+    }
     // Save's work — write_index, the CRC pass over the file, the rename and the
     // fsync — is all disk IO under the instance's own write lock, not under mu_.
     std::shared_ptr<VectorIndex> index = IndexFor(key);
@@ -738,6 +747,15 @@ grpc::Status VectorIndexServiceImpl::RemoveChunks(grpc::ServerContext* context,
     return CancelledOnEntry("RemoveChunks");
   }
   return Guard("RemoveChunks", [&] {
+    // Only the paired storage process decides tombstones and replica eligibility.
+    const char* token = std::getenv("STRATUM_VECSTORE_REMOVE_TOKEN");
+    const auto& metadata = context->client_metadata();
+    const auto it = metadata.find("x-stratum-remove-token");
+    if (token == nullptr || *token == '\0' || it == metadata.end() ||
+        it->second != grpc::string_ref(token)) {
+      return grpc::Status(grpc::StatusCode::UNAUTHENTICATED,
+                          "RemoveChunks requires storage credentials");
+    }
     IndexKey key{request->kb_id(), request->version_id()};
     // Deliberately not GetOrCreate: asking to remove vectors from an index
     // that does not exist here is a caller error, not a reason to materialise an

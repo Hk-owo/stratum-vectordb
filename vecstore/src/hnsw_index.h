@@ -230,7 +230,7 @@ class HNSWVectorIndex : public VectorIndex {
   // 刻意不把"未知"折算成当期 ntotal：那等于宣告"刚训过"，会让机制就此失效。
   int64_t trained_ntotal_ = 0;
   int64_t appends_since_train_ = 0;
-  // baseline_pending_ 表示"本对象刚新建了索引 ⇒ 码本就是此刻训出来的"，
+  // baseline_pending_ 仅在新建索引且没有显式训练批次时保留，
   // Save 时据此把基线写成 (index_->ntotal, 0)。
   bool baseline_pending_ = false;
   // loaded_for_append_ 表示当前内容来自 LoadForAppend。Save 时它意味着

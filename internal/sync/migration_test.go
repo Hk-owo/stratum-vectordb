@@ -3,10 +3,11 @@ package sync
 import (
 	"context"
 	"errors"
-	pb "stratum/api/proto/stratum"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	pb "stratum/api/proto/stratum"
 
 	serrors "stratum/internal/errors"
 	"stratum/internal/raft"
@@ -79,7 +80,7 @@ func TestMigrationFenceRPCDrainsPersistsAndRejectsStaleMetadataAfterRestart(t *t
 	}
 	stale := func(context.Context, string) (storage.Snapshot, error) { return before, nil }
 	_, _, staleAddr := startPushServer(t, 3, WithStoragePlacement(stale), WithExecutionGate(restarted, r))
-	source, _, _ := startLeaderServer(t, newFakeVecstore())
+	source := newLeaderFixture(t)
 	pusher := NewPusher(PusherConfig{Exporter: source.handler, NodeID: 2})
 	if _, err := pusher.PushVersion(storage.Bind(ctx, before), staleAddr, "A", 7); serrors.ReasonOf(err) != "kb_write_paused" {
 		t.Fatal("restart with lagging metadata accepted old epoch:", err)
@@ -123,7 +124,7 @@ func TestMigrationFenceLearnerRemainsOutsideDataReplicaSet(t *testing.T) {
 	if err := client.Fence(ctx, storage.Node{ID: 4, Addr: addr}, tasks[0]); err != nil {
 		t.Fatal("learner cannot prepare its fence:", err)
 	}
-	source, _, _ := startLeaderServer(t, newFakeVecstore())
+	source := newLeaderFixture(t)
 	snap, _ := r.GetKBPlacement(ctx, "A")
 	if _, err := NewPusher(PusherConfig{Exporter: source.handler, NodeID: 2}).PushVersion(storage.Bind(ctx, snap), addr, "A", 1); serrors.ReasonOf(err) != "not_kb_replica" {
 		t.Fatal("preparation activated learner:", err)
@@ -147,7 +148,7 @@ func TestMigrationRemoteMutationRequiresEpochAndRejectsLateCleanup(t *testing.T)
 	}
 	drop := &migrationDropRecorder{}
 	_, _, addr := startPushServer(t, 3, WithStoragePlacement(r.GetKBPlacement), WithExecutionGate(gate, r), WithVersionDataDropper(drop))
-	source, _, _ := startLeaderServer(t, newFakeVecstore())
+	source := newLeaderFixture(t)
 	pusher := NewPusher(PusherConfig{Exporter: source.handler, NodeID: 2})
 	if _, err := pusher.PushVersion(ctx, addr, "A", 1); serrors.ReasonOf(err) != "placement_stale" {
 		t.Fatal("missing epoch mutation was accepted:", err)

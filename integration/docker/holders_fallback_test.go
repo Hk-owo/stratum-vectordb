@@ -16,14 +16,9 @@ import (
 	pb "stratum/api/proto/stratum"
 )
 
-// storageHostAddrs are the storage tier's PUBLISHED host ports — the addresses to
-// dial when a test has to reach one particular storage node.
-//
-// storageAddrs cannot serve that purpose: TestMain points it at the station
-// (three copies of one address), which is right for every client-facing assertion
-// and useless for "ask this node what it holds". They are indexed in step with
-// storageServices, so the name and the port always describe the same container.
-var storageHostAddrs = splitEnv("STRATUM_T4_STORAGE_HOST_ADDRS", "localhost:17100,localhost:17101,localhost:17102")
+// Keep the legacy override, but default to the same published ports as
+// all other direct probes, including clusters using nonstandard host ports.
+var storageHostAddrs = splitEnv("STRATUM_T4_STORAGE_HOST_ADDRS", strings.Join(storageReplicaAddrs, ","))
 
 // storageDial opens a node-to-node connection to one storage node.
 //

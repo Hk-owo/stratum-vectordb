@@ -166,3 +166,21 @@ func TestIVFIndependentSmallRebuild(t *testing.T) {
 		t.Fatalf("expected exact FLAT fallback: %v", r)
 	}
 }
+
+func TestAutoPQFlatFallbackReshape(t *testing.T) {
+	dir := t.TempDir()
+	im := newGCCollectManager(t, IndexManagerConfig{IndexDataDir: dir, IVFThresholdChunks: 10000, IVFLists: 64}, WithKBMetaGetter(func(context.Context, string) (types.KnowledgeBaseMeta, error) {
+		return types.KnowledgeBaseMeta{IndexType: "AUTO", QuantizerType: "PQ", QuantizerPQNBits: 14}, nil
+	}))
+	defer im.Close()
+	ids := make([]string, 1<<14)
+	for i := range ids {
+		ids[i] = gcChunkID(i)
+	}
+	for _, n := range []int{10000, 16383, 16384} {
+		gcArtifact(t, dir, "kb", 1, append(gcHeader(), "graph_free 1"), ids[:n])
+		if got := im.canReshape(context.Background(), indexKey{"kb", 1}); got != (n >= 1<<14) {
+			t.Fatalf("n=%d canReshape=%v", n, got)
+		}
+	}
+}

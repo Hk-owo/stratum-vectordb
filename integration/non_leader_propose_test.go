@@ -33,15 +33,13 @@ import (
 // below stay strict instead of tolerating "not leader".
 func waitForLeaderView(t *testing.T, n *realNode, leaderID int64) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		st, err := n.raftNode.GetClusterStatus(context.Background())
-		if err == nil && st.HasLeader && st.LeaderID == leaderID {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+	if !waitUntil(10*time.Second, func() bool {
+		st, err := n.raftNode.GetClusterStatus(t.Context())
+		return err == nil && st.HasLeader && st.LeaderID == leaderID
+	}) {
+		t.Fatalf("node %d never learned that node %d is the leader", n.nodeID, leaderID)
 	}
-	t.Fatalf("node %d never learned that node %d is the leader", n.nodeID, leaderID)
+
 }
 
 // proposeFromNonLeader runs propose, retrying only while the node still has
