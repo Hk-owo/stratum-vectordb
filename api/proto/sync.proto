@@ -244,7 +244,7 @@ message SyncEntry {
   string doc_id = 3;
   string chunk_id = 4;
   int64 version_id = 5;
-  bytes payload = 6; // DOC_STORE: docstore tag byte (0x01=content, 0x00=tombstone) + doc text; CHUNK_VECTOR: float32 vector bytes
+  bytes payload = 6; // DOC_STORE: docstore tag byte (0x01=content, 0x00=tombstone) + doc text; CHUNK_VECTOR_FP16: SF16 record
 }
 
 // ExecuteVersionWriteRequest carries what the chosen coordinator needs to run
@@ -337,7 +337,9 @@ enum SyncEntryType {
   SYNC_ENTRY_TYPE_CHUNK_DOC_FORWARD = 2; // kb_id + chunk_id + doc_id
   SYNC_ENTRY_TYPE_CHUNK_DOC_REVERSE = 3; // kb_id + doc_id + chunk_id
   SYNC_ENTRY_TYPE_VERSION_DOC_LIST = 4;  // kb_id + version_id + doc_id
-  SYNC_ENTRY_TYPE_CHUNK_VECTOR = 5;      // kb_id + chunk_id + payload (float32 vector)
+  reserved 5;
+  reserved "SYNC_ENTRY_TYPE_CHUNK_VECTOR";
+  SYNC_ENTRY_TYPE_CHUNK_VECTOR_FP16 = 6; // kb_id + chunk_id + SF16 record
 }
 
 // Dedicated migration transport; receiving a stage receipt never activates data.

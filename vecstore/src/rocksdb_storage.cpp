@@ -1,10 +1,10 @@
 #include "vecstore/src/rocksdb_storage.h"
 
-#include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
+#include "vecstore/src/vector_codec.h"
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -21,33 +21,6 @@ namespace vecstore {
 
 namespace {
 
-// EncodeVector packs vec as a flat byte string: each float32 in native
-// little-endian byte order, concatenated in order. This is a private
-// on-disk format for RocksDBChunkStorage; nothing outside this file reads
-// it directly (Go-side ChunkStore only ever sees the vector through the
-// vecstore gRPC API, never the raw RocksDB bytes).
-std::string EncodeVector(const std::vector<float>& vec) {
-  std::string out(vec.size() * sizeof(float), '\0');
-  if (!vec.empty()) {
-    std::memcpy(out.data(), vec.data(), vec.size() * sizeof(float));
-  }
-  return out;
-}
-
-// DecodeVector is the inverse of EncodeVector.
-absl::StatusOr<std::vector<float>> DecodeVector(const std::string& raw) {
-  if (raw.size() % sizeof(float) != 0) {
-    return absl::DataLossError(
-        "rocksdb_storage: stored value size is not a multiple of "
-        "sizeof(float); data is corrupt");
-  }
-  std::vector<float> out(raw.size() / sizeof(float));
-  if (!out.empty()) {
-    std::memcpy(out.data(), raw.data(), raw.size());
-  }
-  return out;
-}
-
 // ToAbslStatus converts a rocksdb::Status into the equivalent
 // absl::Status, preserving the NotFound distinction the ChunkStorage
 // interface relies on.
@@ -55,6 +28,8 @@ absl::Status ToAbslStatus(const rocksdb::Status& s) {
   if (s.ok()) {
     return absl::OkStatus();
   }
+  if (s.IsCorruption())
+    return absl::DataLossError(s.ToString());
   if (s.IsNotFound()) {
     return absl::NotFoundError(s.ToString());
   }
@@ -101,13 +76,33 @@ absl::StatusOr<std::unique_ptr<RocksDBChunkStorage>> RocksDBChunkStorage::Open(
     return absl::InternalError("rocksdb_storage: open " + path + ": " + status.ToString());
   }
 
-  return std::unique_ptr<RocksDBChunkStorage>(
-      new RocksDBChunkStorage(std::unique_ptr<rocksdb::DB>(raw_db)));
+  // The empty key cannot occur in the length-prefixed KB key space.
+  // Initialize it only in an empty database, under RocksDB's exclusive lock.
+  std::unique_ptr<rocksdb::DB> db(raw_db);
+  std::unique_ptr<rocksdb::Iterator> it(db->NewIterator(rocksdb::ReadOptions()));
+  it->SeekToFirst();
+  if (!it->status().ok())
+    return ToAbslStatus(it->status());
+  if (!it->Valid()) {
+    rocksdb::WriteOptions write;
+    write.sync = true;
+    auto put = db->Put(write, "", "SF16-v1");
+    if (!put.ok())
+      return ToAbslStatus(put);
+  } else if (!it->key().empty() || it->value() != "SF16-v1") {
+    return absl::FailedPreconditionError(
+        "unsupported chunk database format: use a fresh SF16 directory");
+  }
+  return std::unique_ptr<RocksDBChunkStorage>(new RocksDBChunkStorage(std::move(db)));
 }
 
 absl::Status RocksDBChunkStorage::Write(const std::string& key, const std::vector<float>& vector) {
-  rocksdb::Status status = db_->Put(rocksdb::WriteOptions(), key, EncodeVector(vector));
-  return ToAbslStatus(status);
+  if (key.empty())
+    return absl::InvalidArgumentError("empty chunk key is reserved");
+  auto value = EncodeVector(vector);
+  if (!value.ok())
+    return value.status();
+  return ToAbslStatus(db_->Put(rocksdb::WriteOptions(), key, *value));
 }
 
 // FlushWAL pushes the WAL out of the OS page cache and waits for the device to
@@ -126,54 +121,46 @@ absl::Status RocksDBChunkStorage::FlushWAL() {
 }
 
 absl::StatusOr<std::vector<float>> RocksDBChunkStorage::Read(const std::string& key) {
-  std::string raw;
-  rocksdb::Status status = db_->Get(rocksdb::ReadOptions(), key, &raw);
-  if (!status.ok()) {
-    return ToAbslStatus(status);
-  }
-  return DecodeVector(raw);
+  auto raw = ReadEncoded(key);
+  if (!raw.ok())
+    return raw.status();
+  return DecodeValidatedVector(*raw);
 }
 
-absl::StatusOr<ChunkStorage::MultiReadResult> RocksDBChunkStorage::ReadMulti(
-    const std::vector<std::string>& keys) {
-  if (keys.empty()) {
-    return ChunkStorage::MultiReadResult{};
-  }
+absl::StatusOr<std::string> RocksDBChunkStorage::ReadEncoded(const std::string& key) {
+  if (key.empty())
+    return absl::InvalidArgumentError("empty chunk key is reserved");
+  std::string value;
+  auto status = db_->Get(rocksdb::ReadOptions(), key, &value);
+  if (!status.ok())
+    return ToAbslStatus(status);
+  auto valid = ValidateVector(value);
+  if (!valid.ok())
+    return absl::DataLossError(valid.message());
+  return value;
+}
 
-  std::vector<rocksdb::Slice> key_slices;
-  key_slices.reserve(keys.size());
-  for (const auto& key : keys) {
-    key_slices.emplace_back(key);
-  }
-
-  std::vector<std::string> values(keys.size());
-  std::vector<rocksdb::Status> statuses =
-      db_->MultiGet(rocksdb::ReadOptions(), key_slices, &values);
-
-  MultiReadResult result;
-  for (size_t i = 0; i < keys.size(); ++i) {
-    if (statuses[i].ok()) {
-      auto vector_or = DecodeVector(values[i]);
-      if (!vector_or.ok()) {
-        return vector_or.status();
-      }
-      result.found.emplace(keys[i], std::move(vector_or.value()));
-    } else if (statuses[i].IsNotFound()) {
-      result.missing.push_back(keys[i]);
-    } else {
-      return ToAbslStatus(statuses[i]);
-    }
-  }
-  return result;
+absl::Status RocksDBChunkStorage::WriteEncoded(const std::string& key, const std::string& value) {
+  if (key.empty())
+    return absl::InvalidArgumentError("empty chunk key is reserved");
+  auto valid = ValidateVector(value);
+  if (!valid.ok())
+    return valid;
+  return ToAbslStatus(db_->Put(rocksdb::WriteOptions(), key, value));
 }
 
 absl::StatusOr<bool> RocksDBChunkStorage::Exists(const std::string& key) {
-  std::string raw;  // unused; RocksDB has no cheap existence-only check
+  if (key.empty())
+    return absl::InvalidArgumentError("empty chunk key is reserved");
+  std::string raw;  // RocksDB has no cheap existence-only check
                     // that's simpler than Get for this use case, since
                     // KeyMayExist() can still false-positive and would
                     // need a Get to confirm anyway.
   rocksdb::Status status = db_->Get(rocksdb::ReadOptions(), key, &raw);
   if (status.ok()) {
+    auto valid = ValidateVector(raw);
+    if (!valid.ok())
+      return absl::DataLossError(valid.message());
     return true;
   }
   if (status.IsNotFound()) {
@@ -183,6 +170,8 @@ absl::StatusOr<bool> RocksDBChunkStorage::Exists(const std::string& key) {
 }
 
 absl::Status RocksDBChunkStorage::Delete(const std::string& key) {
+  if (key.empty())
+    return absl::InvalidArgumentError("empty chunk key is reserved");
   rocksdb::Status status = db_->Delete(rocksdb::WriteOptions(), key);
   return ToAbslStatus(status);
 }

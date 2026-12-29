@@ -194,11 +194,6 @@ type appConfig struct {
 	// local stores (0 defaults to 128 MiB, negative uses Pebble defaults).
 	PebbleCacheMB int64
 
-	// IndexCandidateN is the coarse-pass candidate budget sent to the vector
-	// store on every search (index_manager.candidate_n, §2.2); <= 0 leaves the
-	// field unset so the vector store applies clamp(top_k × 8, 16, 4096).
-	IndexCandidateN int
-
 	// IndexColdThreshold is how long a version may go unqueried before it is
 	// built in the graph-free form (index_manager.cold_threshold_ms, §8.6a);
 	// <= 0 disables the policy. There is no sweep interval — the shape is decided
@@ -641,17 +636,14 @@ type fileConfig struct {
 		DefaultQuantizer         string `yaml:"default_quantizer"`
 		StandbyFailoverGraceMS   int    `yaml:"standby_failover_grace_ms"`
 		StandbyRecoveryGCGraceMS int    `yaml:"standby_recovery_gc_grace_ms"`
-		// CandidateN is the coarse-pass budget for quantized search (§2.2).
-		// 0 leaves it to the vector store's own clamp(top_k × 8, 16, 4096).
-		CandidateN          int   `yaml:"candidate_n"`
-		LoadWaitTimeoutMS   int   `yaml:"load_wait_timeout_ms"`
-		CallbackMaxRetries  int   `yaml:"callback_max_retries"`
-		CallbackRetryBaseMS int   `yaml:"callback_retry_base_interval_ms"`
-		IVFThresholdChunks  *int  `yaml:"ivf_threshold_chunks"`
-		FlatThresholdChunks *int  `yaml:"flat_threshold_chunks"`
-		IVFLists            int32 `yaml:"ivf_nlist"`
-		IVFProbes           int32 `yaml:"ivf_nprobe"`
-		ColdThresholdMS     int   `yaml:"cold_threshold_ms"`
+		LoadWaitTimeoutMS        int    `yaml:"load_wait_timeout_ms"`
+		CallbackMaxRetries       int    `yaml:"callback_max_retries"`
+		CallbackRetryBaseMS      int    `yaml:"callback_retry_base_interval_ms"`
+		IVFThresholdChunks       *int   `yaml:"ivf_threshold_chunks"`
+		FlatThresholdChunks      *int   `yaml:"flat_threshold_chunks"`
+		IVFLists                 int32  `yaml:"ivf_nlist"`
+		IVFProbes                int32  `yaml:"ivf_nprobe"`
+		ColdThresholdMS          int    `yaml:"cold_threshold_ms"`
 		// RetentionProtectWindowMS shields recently-queried versions from the
 		// disk retention policy. 0 takes the default (24h), negative disables.
 		RetentionProtectWindowMS int `yaml:"retention_protect_window_ms"`
@@ -961,9 +953,6 @@ func loadConfig(path string) (appConfig, error) {
 		cfg.IndexStandbyRecoveryGCGrace = -1
 	} else if fc.IndexManager.StandbyRecoveryGCGraceMS > 0 {
 		cfg.IndexStandbyRecoveryGCGrace = time.Duration(fc.IndexManager.StandbyRecoveryGCGraceMS) * time.Millisecond
-	}
-	if fc.IndexManager.CandidateN != 0 {
-		cfg.IndexCandidateN = fc.IndexManager.CandidateN
 	}
 	if fc.IndexManager.LoadWaitTimeoutMS != 0 {
 		cfg.IndexLoadWaitTimeout = time.Duration(fc.IndexManager.LoadWaitTimeoutMS) * time.Millisecond

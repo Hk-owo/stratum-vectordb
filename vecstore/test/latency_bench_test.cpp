@@ -1,8 +1,4 @@
-// latency_bench_test.cpp — end-to-end query latency comparison: OFF
-// (full-precision, single-stage, the "quantization-pre" path) vs SQ8 /
-// SQ_BF16 / SQ_FP16 / PQ (two-stage: coarse pass + disk rerank), all
-// through the real HNSWVectorIndex::SearchWithRerank with the per-
-// instance lifecycle shared_lock held across the whole call.
+// Single-stage Faiss query latency across index types.
 //
 // Tests are DISABLED_ by default so they never run in ctest; run them
 // explicitly with:
@@ -40,7 +36,6 @@ constexpr int kClusters = 24;
 constexpr int kN = 6000;
 constexpr int kQueries = 300;
 constexpr int kTopK = 10;
-constexpr int kCandidateN = 80;  // default: ceil(10 × 8), clamped
 
 std::vector<ChunkVector> MakeCorpus(std::mt19937* rng) {
   std::normal_distribution<float> noise(0.f, 1.f);
@@ -66,30 +61,20 @@ std::vector<ChunkVector> MakeCorpus(std::mt19937* rng) {
   return chunks;
 }
 
-void Measure(const char* name, const QuantizerConfig& cfg, const fs::path& store_dir,
-             const std::string& save_path, const std::vector<ChunkVector>& chunks,
+void Measure(const char* name, const QuantizerConfig& cfg, const std::string& save_path,
+             const std::vector<ChunkVector>& chunks,
              const std::vector<std::vector<float>>& queries) {
-  auto storage_or = RocksDBChunkStorage::Open(store_dir.string());
-  ASSERT_TRUE(storage_or.ok()) << storage_or.status();
-  ChunkStorage* storage = storage_or.value().get();
-  const std::string kb_id = std::string("kb-") + name;
-  for (const auto& c : chunks) {
-    auto st = storage->Write(EncodeKey(kb_id, c.chunk_id), c.vector);
-    ASSERT_TRUE(st.ok()) << st;
-  }
-
   HNSWVectorIndex index(cfg);
   ASSERT_TRUE(index.Build(chunks, MetricType::COSINE).ok());
   ASSERT_TRUE(index.Save(save_path).ok());
 
-  // Warm-up: prime the RocksDB block cache and the HNSW path.
-  auto warm = index.SearchWithRerank(storage, kb_id, queries[0], kTopK, kCandidateN);
+  auto warm = index.Search(queries[0], kTopK);
   ASSERT_TRUE(warm.ok()) << warm.status();
 
   auto t0 = std::chrono::steady_clock::now();
   int empty_results = 0;
   for (const auto& q : queries) {
-    auto r = index.SearchWithRerank(storage, kb_id, q, kTopK, kCandidateN);
+    auto r = index.Search(q, kTopK);
     ASSERT_TRUE(r.ok()) << r.status();
     if (r.value().empty())
       ++empty_results;
@@ -117,24 +102,24 @@ TEST(LatencyBenchmark, DISABLED_CompareQueryLatencyQuantizedVsOff) {
 
   QuantizerConfig off;
   off.type = QuantizerType::kOff;
-  Measure("OFF-Flat", off, root / "off_db", (root / "off.bin").string(), chunks, queries);
+  Measure("OFF-Flat", off, (root / "off.bin").string(), chunks, queries);
 
   QuantizerConfig sq8;
   sq8.type = QuantizerType::kSQ8;
-  Measure("SQ8", sq8, root / "sq8_db", (root / "sq8.bin").string(), chunks, queries);
+  Measure("SQ8", sq8, (root / "sq8.bin").string(), chunks, queries);
 
   QuantizerConfig bf16;
   bf16.type = QuantizerType::kSQBF16;
-  Measure("SQ_BF16", bf16, root / "bf16_db", (root / "bf16.bin").string(), chunks, queries);
+  Measure("SQ_BF16", bf16, (root / "bf16.bin").string(), chunks, queries);
 
   QuantizerConfig fp16;
   fp16.type = QuantizerType::kSQFP16;
-  Measure("SQ_FP16", fp16, root / "fp16_db", (root / "fp16.bin").string(), chunks, queries);
+  Measure("SQ_FP16", fp16, (root / "fp16.bin").string(), chunks, queries);
 
   QuantizerConfig pq;
   pq.type = QuantizerType::kPQ;
   pq.pq_m = 16;  // divides kDim=64
-  Measure("PQ(m16,b8)", pq, root / "pq_db", (root / "pq.bin").string(), chunks, queries);
+  Measure("PQ(m16,b8)", pq, (root / "pq.bin").string(), chunks, queries);
 
   fs::remove_all(root);
 }
@@ -166,12 +151,9 @@ TEST(LatencyBenchmark, DISABLED_IVF768) {
   };
   auto dir = fs::temp_directory_path() / ("stratum-ivf-" + std::to_string(getpid()));
   fs::create_directories(dir);
-  auto db = RocksDBChunkStorage::Open((dir / "db").string());
-  ASSERT_TRUE(db.ok());
   std::vector<ChunkVector> data;
   for (int i = 0; i < n; ++i) {
     data.push_back({std::to_string(i), point(i)});
-    ASSERT_TRUE((*db)->Write(EncodeKey("kb", data.back().chunk_id), data.back().vector).ok());
   }
   QuantizerConfig cfg;
   cfg.type = QuantizerType::kSQ8;
@@ -198,7 +180,7 @@ TEST(LatencyBenchmark, DISABLED_IVF768) {
     }
     std::partial_sort(truth.begin(), truth.begin() + k, truth.end());
     start = Clock::now();
-    auto results = idx.SearchWithRerank(db->get(), "kb", q, k, 80);
+    auto results = idx.Search(q, k);
     latency.push_back(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
     ASSERT_TRUE(results.ok()) << results.status();
     for (const auto& r : *results)
@@ -212,7 +194,6 @@ TEST(LatencyBenchmark, DISABLED_IVF768) {
   std::printf("ivf=%d n=%d build_s=%.3f recall=%.4f p50_ms=%.3f p99_ms=%.3f bytes=%lld %s\n",
               use_ivf, n, build, hits / (static_cast<double>(k) * queries), latency[99],
               latency[197], static_cast<long long>(idx.EstimatedMemoryBytes()), line.c_str());
-  db->reset();
   fs::remove_all(dir);
 }
 

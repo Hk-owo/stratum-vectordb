@@ -26,6 +26,8 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
+	ChunkStorageService_ReadEncoded_FullMethodName    = "/vecstore.ChunkStorageService/ReadEncoded"
+	ChunkStorageService_WriteEncoded_FullMethodName   = "/vecstore.ChunkStorageService/WriteEncoded"
 	ChunkStorageService_Write_FullMethodName          = "/vecstore.ChunkStorageService/Write"
 	ChunkStorageService_Read_FullMethodName           = "/vecstore.ChunkStorageService/Read"
 	ChunkStorageService_Exists_FullMethodName         = "/vecstore.ChunkStorageService/Exists"
@@ -39,6 +41,8 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type ChunkStorageServiceClient interface {
+	ReadEncoded(ctx context.Context, in *ReadChunkRequest, opts ...grpc.CallOption) (*EncodedVector, error)
+	WriteEncoded(ctx context.Context, in *WriteEncodedRequest, opts ...grpc.CallOption) (*WriteChunkResponse, error)
 	Write(ctx context.Context, in *WriteChunkRequest, opts ...grpc.CallOption) (*WriteChunkResponse, error)
 	Read(ctx context.Context, in *ReadChunkRequest, opts ...grpc.CallOption) (*ReadChunkResponse, error)
 	Exists(ctx context.Context, in *ExistsChunkRequest, opts ...grpc.CallOption) (*ExistsChunkResponse, error)
@@ -62,6 +66,26 @@ type chunkStorageServiceClient struct {
 
 func NewChunkStorageServiceClient(cc grpc.ClientConnInterface) ChunkStorageServiceClient {
 	return &chunkStorageServiceClient{cc}
+}
+
+func (c *chunkStorageServiceClient) ReadEncoded(ctx context.Context, in *ReadChunkRequest, opts ...grpc.CallOption) (*EncodedVector, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EncodedVector)
+	err := c.cc.Invoke(ctx, ChunkStorageService_ReadEncoded_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *chunkStorageServiceClient) WriteEncoded(ctx context.Context, in *WriteEncodedRequest, opts ...grpc.CallOption) (*WriteChunkResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(WriteChunkResponse)
+	err := c.cc.Invoke(ctx, ChunkStorageService_WriteEncoded_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (c *chunkStorageServiceClient) Write(ctx context.Context, in *WriteChunkRequest, opts ...grpc.CallOption) (*WriteChunkResponse, error) {
@@ -138,6 +162,8 @@ func (c *chunkStorageServiceClient) FlushWAL(ctx context.Context, in *FlushWALRe
 // All implementations must embed UnimplementedChunkStorageServiceServer
 // for forward compatibility.
 type ChunkStorageServiceServer interface {
+	ReadEncoded(context.Context, *ReadChunkRequest) (*EncodedVector, error)
+	WriteEncoded(context.Context, *WriteEncodedRequest) (*WriteChunkResponse, error)
 	Write(context.Context, *WriteChunkRequest) (*WriteChunkResponse, error)
 	Read(context.Context, *ReadChunkRequest) (*ReadChunkResponse, error)
 	Exists(context.Context, *ExistsChunkRequest) (*ExistsChunkResponse, error)
@@ -163,6 +189,12 @@ type ChunkStorageServiceServer interface {
 // pointer dereference when methods are called.
 type UnimplementedChunkStorageServiceServer struct{}
 
+func (UnimplementedChunkStorageServiceServer) ReadEncoded(context.Context, *ReadChunkRequest) (*EncodedVector, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ReadEncoded not implemented")
+}
+func (UnimplementedChunkStorageServiceServer) WriteEncoded(context.Context, *WriteEncodedRequest) (*WriteChunkResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method WriteEncoded not implemented")
+}
 func (UnimplementedChunkStorageServiceServer) Write(context.Context, *WriteChunkRequest) (*WriteChunkResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Write not implemented")
 }
@@ -203,6 +235,42 @@ func RegisterChunkStorageServiceServer(s grpc.ServiceRegistrar, srv ChunkStorage
 		t.testEmbeddedByValue()
 	}
 	s.RegisterService(&ChunkStorageService_ServiceDesc, srv)
+}
+
+func _ChunkStorageService_ReadEncoded_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReadChunkRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChunkStorageServiceServer).ReadEncoded(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChunkStorageService_ReadEncoded_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChunkStorageServiceServer).ReadEncoded(ctx, req.(*ReadChunkRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ChunkStorageService_WriteEncoded_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(WriteEncodedRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChunkStorageServiceServer).WriteEncoded(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChunkStorageService_WriteEncoded_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChunkStorageServiceServer).WriteEncoded(ctx, req.(*WriteEncodedRequest))
+	}
+	return interceptor(ctx, in, info, handler)
 }
 
 func _ChunkStorageService_Write_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
@@ -338,6 +406,14 @@ var ChunkStorageService_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "vecstore.ChunkStorageService",
 	HandlerType: (*ChunkStorageServiceServer)(nil),
 	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "ReadEncoded",
+			Handler:    _ChunkStorageService_ReadEncoded_Handler,
+		},
+		{
+			MethodName: "WriteEncoded",
+			Handler:    _ChunkStorageService_WriteEncoded_Handler,
+		},
 		{
 			MethodName: "Write",
 			Handler:    _ChunkStorageService_Write_Handler,

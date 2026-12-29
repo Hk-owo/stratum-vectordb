@@ -33,7 +33,6 @@
 #include "faiss/impl/ScalarQuantizer.h"
 #include "faiss/index_io.h"
 #include "faiss/invlists/InvertedLists.h"
-#include "vecstore/include/key_codec.h"
 #include "vecstore/include/types.h"
 #include "vecstore/include/vector_index.h"
 
@@ -79,13 +78,6 @@ constexpr int kM = 32;  // HNSW graph connectivity parameter
 // below are sized directly from top_n — no exception guard between them and a
 // caller-supplied number (M3 of docs/参考/code-review-2026-09-24.md).
 constexpr int kMaxSearchTopN = 4096;
-
-// kCancelCheckStride is how often SearchWithRerank's re-scoring loop asks the
-// caller's CancelCheck. The loop itself is arithmetic over vectors that are
-// already in memory, so a stride is enough: what the check is there for is a very
-// large candidate_n on a slow machine (see CancelCheck in vector_index.h), not
-// for cutting a few hundred float comparisons short.
-constexpr size_t kCancelCheckStride = 256;
 
 int AutoLists(int64_t n) {
   return static_cast<int>(
@@ -438,11 +430,6 @@ absl::Status HNSWVectorIndex::AddChunksLocked(const std::vector<ChunkVector>& ch
     dim_ = dim;
     // 新建索引 = 码本此刻（重新）训练出来 ⇒ 这是一条新的基线，Save 时写下去。
     baseline_pending_ = true;
-    // Quantized variants are approximate coarse retrievers whose search
-    // results need re-ranking against full-precision vectors (see
-    // SearchWithRerank); Flat stays exact and single-stage. The graph-free
-    // variants quantize the same way, so they rerank the same way.
-    quantized_ = isQuantized(config_.type);
   } else if (dim != dim_) {
     return absl::InvalidArgumentError(
         "hnsw_index: AddChunks: dimension mismatch with existing index");
@@ -543,19 +530,6 @@ absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::Search(const std::vec
   return SearchTopN(vector, top_k);
 }
 
-absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::SearchCandidates(
-    const std::vector<float>& vector, int top_n) {
-  std::shared_lock<std::shared_mutex> read_lock(state_mu_);
-  if (state_ == LifecycleState::kEmpty) {
-    return std::vector<SearchResult>{};
-  }
-  if (state_ == LifecycleState::kBuilding) {
-    return absl::FailedPreconditionError(
-        "hnsw_index: search: index is still building; not queryable yet");
-  }
-  return SearchTopN(vector, top_n);
-}
-
 absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::SearchTopN(
     const std::vector<float>& vector, int top_n) {
   // Requires the caller to hold the shared lock (state_ == kReady).
@@ -601,165 +575,6 @@ absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::SearchTopN(
     results.push_back(SearchResult{chunk_id_table_.Get(static_cast<size_t>(labels[i])), score});
   }
   return results;
-}
-
-absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::SearchWithRerank(
-    ChunkStorage* storage, const std::string& kb_id, const std::vector<float>& vector, int top_k,
-    int candidate_n, const CancelCheck& cancelled) {
-  // The shared lock is held for the WHOLE two-stage body, including the
-  // rerank disk reads: a concurrent Reset/Load/Build (writers) cannot tear
-  // the index away mid-search (docs/参考/历史/Stratum_设计文档v12.md 2.6).
-  std::shared_lock<std::shared_mutex> read_lock(state_mu_);
-  if (state_ == LifecycleState::kEmpty) {
-    return std::vector<SearchResult>{};  // nothing built/loaded: empty result
-  }
-  if (state_ == LifecycleState::kBuilding) {
-    return absl::FailedPreconditionError(
-        "hnsw_index: search: index is still building; not queryable yet");
-  }
-  if (index_ == nullptr || index_->ntotal == 0) {
-    return std::vector<SearchResult>{};
-  }
-  if (!quantized_) {
-    if (cancelled && cancelled())
-      return absl::CancelledError("cancelled before search");
-    // Full-precision index: single-stage exact search, no disk reads.
-    return SearchTopN(vector, top_k);
-  }
-  if (storage == nullptr) {
-    return absl::FailedPreconditionError(
-        "hnsw_index: SearchWithRerank: quantized index requires a "
-        "ChunkStorage to read full-precision vectors");
-  }
-  if (top_k <= 0) {
-    return std::vector<SearchResult>{};
-  }
-  // Seam 1, before the coarse pass: a caller that is already gone costs nothing
-  // here, and everything below it is the part worth not doing (see CancelCheck).
-  if (cancelled && cancelled()) {
-    return absl::CancelledError(
-        "hnsw_index: SearchWithRerank: caller cancelled before the coarse pass");
-  }
-
-  // Stage 1: coarse candidates from the in-memory quantized index.
-  // (Directly calls SearchTopN — the lock-free core — instead of the
-  // public SearchCandidates, which would try to take the shared lock
-  // again; std::shared_mutex is not reentrant.)
-  auto candidates_or = SearchTopN(vector, candidate_n);
-  if (!candidates_or.ok()) {
-    return candidates_or.status();
-  }
-  const auto& candidates = candidates_or.value();
-  if (candidates.empty()) {
-    return std::vector<SearchResult>{};
-  }
-  // Seam 2, between the coarse pass and the disk read: this is the seam that
-  // matters. The read below is a single multi-get of up to candidate_n
-  // full-precision vectors (tens of MB at 768 dims), and it cannot be
-  // interrupted once started — so the question has to be asked before it starts.
-  if (cancelled && cancelled()) {
-    return absl::CancelledError(
-        "hnsw_index: SearchWithRerank: caller cancelled before reading "
-        "candidate vectors from the chunk store");
-  }
-
-  // Stage 2: read the candidates' full-precision vectors from the chunk
-  // store, keyed by the Go-side (kb_id, chunk_id) encoding.
-  std::vector<std::string> keys;
-  keys.reserve(candidates.size());
-  for (const auto& c : candidates) {
-    keys.push_back(EncodeKey(kb_id, c.chunk_id));
-  }
-  auto read_or = storage->ReadMulti(keys);
-  if (!read_or.ok()) {
-    return read_or.status();
-  }
-  const auto& read = read_or.value();
-  if (read.found.empty()) {
-    return std::vector<SearchResult>{};
-  }
-  // Seam 3, after the read finished: the vectors are in memory, so the
-  // re-scoring could be finished cheaply — but "cheap" is not the caller's
-  // question. A cancelled caller wants nothing back, and abandoning here keeps
-  // the promise that a cancelled call stops at the next seam.
-  if (cancelled && cancelled()) {
-    return absl::CancelledError(
-        "hnsw_index: SearchWithRerank: caller cancelled after reading "
-        "candidate vectors from the chunk store");
-  }
-
-  // Stage 3: exact re-score of the candidates whose vectors were found;
-  // missing keys are skipped (defensive; see docs/参考/历史/Stratum_设计文档v12.md 2.3.3).
-  //
-  // Re-checked every kCancelCheckStride candidates rather than every one: this
-  // loop is arithmetic over vectors already in memory (microseconds for a
-  // candidate set this size), so the check is not there to cut the loop short so
-  // much as to keep the seam honest for a very large candidate_n on a slow
-  // machine.
-  std::vector<std::pair<float, std::string>> scored;  // (score, chunk_id)
-  scored.reserve(candidates.size());
-  for (size_t i = 0; i < candidates.size(); ++i) {
-    if (cancelled && (i % kCancelCheckStride) == 0 && i > 0 && cancelled()) {
-      return absl::CancelledError(
-          "hnsw_index: SearchWithRerank: caller cancelled while re-scoring "
-          "candidates");
-    }
-    auto it = read.found.find(keys[i]);
-    if (it == read.found.end()) {
-      continue;
-    }
-    scored.emplace_back(ExactScore(vector, it->second), candidates[i].chunk_id);
-  }
-  if (scored.empty()) {
-    return std::vector<SearchResult>{};
-  }
-
-  const size_t keep = std::min<size_t>(scored.size(), static_cast<size_t>(top_k));
-  std::partial_sort(scored.begin(), scored.begin() + keep, scored.end(),
-                    [](const auto& a, const auto& b) { return a.first > b.first; });
-
-  std::vector<SearchResult> results;
-  results.reserve(keep);
-  for (size_t i = 0; i < keep; ++i) {
-    results.push_back(SearchResult{scored[i].second, scored[i].first});
-  }
-  return results;
-}
-
-float HNSWVectorIndex::ExactScore(const std::vector<float>& query,
-                                  const std::vector<float>& stored) const {
-  double acc = 0;
-  switch (metric_) {
-    case MetricType::EUCLIDEAN: {
-      double sq = 0;
-      for (size_t i = 0; i < stored.size() && i < query.size(); ++i) {
-        double d = static_cast<double>(query[i]) - stored[i];
-        sq += d * d;
-      }
-      return static_cast<float>(-std::sqrt(sq));  // negate: higher = more similar
-    }
-    case MetricType::COSINE: {
-      // Cosine of the raw vectors; equivalent to inner product over
-      // L2-normalized vectors (matches how the index was built).
-      double dot = 0, norm_q = 0, norm_s = 0;
-      for (size_t i = 0; i < stored.size() && i < query.size(); ++i) {
-        dot += static_cast<double>(query[i]) * stored[i];
-        norm_q += static_cast<double>(query[i]) * query[i];
-        norm_s += static_cast<double>(stored[i]) * stored[i];
-      }
-      if (norm_q == 0 || norm_s == 0) {
-        return 0.0f;
-      }
-      return static_cast<float>(dot / (std::sqrt(norm_q) * std::sqrt(norm_s)));
-    }
-    case MetricType::INNER_PRODUCT: {
-      for (size_t i = 0; i < stored.size() && i < query.size(); ++i) {
-        acc += static_cast<double>(query[i]) * stored[i];
-      }
-      return static_cast<float>(acc);
-    }
-  }
-  return 0.0f;
 }
 
 absl::Status HNSWVectorIndex::TrainIVF(int hint) {
@@ -1162,16 +977,6 @@ absl::Status HNSWVectorIndex::LoadLocked(const std::string& path, const char* op
   dim_ = dim;
   metric_ = static_cast<MetricType>(metric_int);
   SetChunkIDTable(ids, final_state == LifecycleState::kBuilding);
-  // The on-disk file is self-describing: restore the runtime retrieval
-  // mode from the actual stored type rather than from config_, so legacy
-  // Flat files keep working and quantized files behave as coarse
-  // retrievers regardless of the in-memory config.
-  quantized_ = (dynamic_cast<faiss::IndexIVFScalarQuantizer*>(raw) != nullptr ||
-                dynamic_cast<faiss::IndexIVFPQ*>(raw) != nullptr ||
-                dynamic_cast<faiss::IndexHNSWSQ*>(raw) != nullptr ||
-                dynamic_cast<faiss::IndexHNSWPQ*>(raw) != nullptr ||
-                dynamic_cast<faiss::IndexScalarQuantizer*>(raw) != nullptr ||
-                dynamic_cast<faiss::IndexPQ*>(raw) != nullptr);
   // 码本基线随文件继承：读到什么就是什么；没有这一行（早于本机制的产物）就保持
   // 0 = 未知，Go 侧读到未知会 fail-safe 全量重建一次，重建后基线自然补上。
   trained_ntotal_ = has_trained ? sidecar_trained_ntotal : 0;
@@ -1195,7 +1000,6 @@ void HNSWVectorIndex::ResetLocked() {
   index_.reset();
   ResetChunkIDTable();
   dim_ = 0;
-  quantized_ = false;
   trained_ntotal_ = 0;
   appends_since_train_ = 0;
   baseline_pending_ = false;

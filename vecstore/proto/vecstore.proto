@@ -10,6 +10,8 @@ package vecstore;
 option go_package = "stratum/api/proto/vecstore";
 
 service ChunkStorageService {
+  rpc ReadEncoded(ReadChunkRequest) returns (EncodedVector);
+  rpc WriteEncoded(WriteEncodedRequest) returns (WriteChunkResponse);
   rpc Write(WriteChunkRequest) returns (WriteChunkResponse);
   rpc Read(ReadChunkRequest) returns (ReadChunkResponse);
   rpc Exists(ExistsChunkRequest) returns (ExistsChunkResponse);
@@ -81,6 +83,10 @@ service VectorIndexService {
   rpc Drop(DropIndexRequest) returns (DropIndexResponse);
 }
 
+// SF16 records are copied byte-for-byte between replicas.
+message EncodedVector { bytes value = 1; }
+message WriteEncodedRequest { bytes key = 1; bytes value = 2; }
+
 message WriteChunkRequest {
   string key = 1;            // knowledge_base_id + chunk_id
   repeated float vector = 2;
@@ -116,12 +122,7 @@ enum MetricTypeProto {
   INNER_PRODUCT = 2;
 }
 
-// QuantizerTypeProto selects how the in-memory index stores vector
-// payloads (docs/参考/历史/Stratum_设计文档v12.md 2.4). QUANTIZER_OFF keeps the
-// full-precision IndexHNSWFlat behavior (single-stage exact search); the
-// other types build quantized HNSW indexes (IndexHNSWSQ / IndexHNSWPQ)
-// whose search results are coarse candidates re-ranked against
-// full-precision vectors read from the chunk store.
+// QuantizerTypeProto selects the in-memory payload. Quantized indexes return approximate scores.
 enum QuantizerTypeProto {
   QUANTIZER_OFF = 0;
   QUANTIZER_SQ8 = 1;      // 8-bit scalar quantization
@@ -181,10 +182,8 @@ message SearchIndexRequest {
   int64 version_id = 2;
   repeated float vector = 3;
   int32 top_k = 4;
-  // Coarse-pass candidate count for the two-stage search; 0 = server
-  // default (clamp(top_k * multiplier)). Ignored for full-precision
-  // (unquantized) indexes, which resolve exactly in memory.
-  int32 candidate_n = 5;
+  reserved 5;
+  reserved "candidate_n";
 }
 message SearchResultProto {
   string chunk_id = 1;

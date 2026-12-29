@@ -68,9 +68,6 @@ TEST_F(LifecycleStateTest, EmptyIndexSearchReturnsEmptyAndStateReportsEmpty) {
   auto r1 = index.Search(Query(), 5);
   ASSERT_TRUE(r1.ok()) << r1.status();
   EXPECT_TRUE(r1.value().empty());
-  auto r2 = index.SearchWithRerank(nullptr, "kb", Query(), 5, 100);
-  ASSERT_TRUE(r2.ok()) << r2.status();
-  EXPECT_TRUE(r2.value().empty());
 
   // Saving an empty (never-built) index is refused, as before.
   EXPECT_EQ(index.Save(save_path_).code(), absl::StatusCode::kFailedPrecondition);
@@ -86,9 +83,6 @@ TEST_F(LifecycleStateTest, SearchIsRejectedWhileBuildingAndAllowedAfterSave) {
   auto before_save = index.Search(chunks[0].vector, 5);
   ASSERT_FALSE(before_save.ok());
   EXPECT_EQ(before_save.status().code(), absl::StatusCode::kFailedPrecondition);
-  auto before_save_rr = index.SearchWithRerank(nullptr, "kb", chunks[0].vector, 5, 100);
-  ASSERT_FALSE(before_save_rr.ok());
-  EXPECT_EQ(before_save_rr.status().code(), absl::StatusCode::kFailedPrecondition);
 
   // Appending keeps BUILDING; Save seals READY.
   ASSERT_TRUE(index.AddChunks(MakeChunks(10)).ok());

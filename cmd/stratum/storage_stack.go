@@ -196,7 +196,6 @@ func buildStorageStack(
 		RetentionProtectWindow:     cfg.IndexRetentionProtectWindow,
 		RetentionProtectMax:        cfg.IndexRetentionProtectMax,
 		MemoryThresholdMB:          cfg.IndexMemoryThresholdMB,
-		CandidateN:                 cfg.IndexCandidateN,
 		ColdThreshold:              cfg.IndexColdThreshold,
 		IVFThresholdChunks:         cfg.IVFThresholdChunks,
 		FlatThresholdChunks:        cfg.FlatThresholdChunks,

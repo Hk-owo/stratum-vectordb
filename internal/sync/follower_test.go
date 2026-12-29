@@ -98,8 +98,8 @@ func TestFollower_applyEntry_AllTypes(t *testing.T) {
 
 	// CHUNK_VECTOR → chunkstore.
 	if err := f.applyEntry(ctx, &pb.SyncEntry{
-		EntryType: pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR,
-		KbId:      "kb1", ChunkId: "c1", Payload: float32sToBytes([]float32{0.5, 1.5}),
+		EntryType: pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR_FP16,
+		KbId:      "kb1", ChunkId: "c1", Payload: testSF16(0x3800, 0x3e00),
 	}); err != nil {
 		t.Fatalf("CHUNK_VECTOR: %v", err)
 	}
@@ -284,7 +284,7 @@ func TestFollower_PullVersionData_EndToEnd(t *testing.T) {
 	if err := leader.versionDoc.Write(ctx, kbID, versionID, "doc-1"); err != nil {
 		t.Fatal(err)
 	}
-	leader.vecstore.vectors[encodeVecstoreKey(kbID, "c-1")] = []float32{1, 2, 3, 4}
+	leader.vecstore.vectors[chunkstore.EncodeKey(kbID, "c-1")] = testSF16(0x3c00, 0x4000, 0x4200, 0x4400)
 
 	// Follower side: real Pebble stores + recording trigger.
 	ds, cdm, vd := newSyncStores(t)
@@ -349,7 +349,7 @@ func TestFollower_PullVersionData_Idempotent(t *testing.T) {
 	if err := leader.versionDoc.Write(ctx, kbID, 5, "doc-1"); err != nil {
 		t.Fatal(err)
 	}
-	leader.vecstore.vectors[encodeVecstoreKey(kbID, "c-1")] = []float32{1}
+	leader.vecstore.vectors[chunkstore.EncodeKey(kbID, "c-1")] = testSF16(0x3c00)
 
 	ds, cdm, vd := newSyncStores(t)
 	trig := &recordingTrigger{}
@@ -633,12 +633,15 @@ func (s *stagedPullServer) PullVersionData(req *pb.PullVersionDataRequest, strea
 	}); err != nil {
 		return err
 	}
-	return stream.Send(&pb.SyncEntry{
+	if err := stream.Send(&pb.SyncEntry{
 		EntryType: pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_DOC_FORWARD,
 		KbId:      req.GetKnowledgeBaseId(),
 		ChunkId:   "chunk-1",
 		DocId:     "doc-1",
-	})
+	}); err != nil {
+		return err
+	}
+	return stream.Send(&pb.SyncEntry{EntryType: pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR_FP16, KbId: req.GetKnowledgeBaseId(), ChunkId: "chunk-1", Payload: testSF16(0x3c00)})
 }
 
 func TestFollower_PullVersion_DefersVersionDocListUntilStreamCompletes(t *testing.T) {

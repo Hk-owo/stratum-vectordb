@@ -8,6 +8,8 @@ import (
 	"os"
 	"testing"
 
+	"stratum/internal/chunkstore"
+
 	"github.com/cockroachdb/pebble"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -15,6 +17,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
+
 	pb "stratum/api/proto/stratum"
 	serrors "stratum/internal/errors"
 	"stratum/internal/fsutil"
@@ -71,7 +74,7 @@ func fillMigrationSource(t *testing.T, f *leaderFixture, ids []int64) {
 		if err := f.chunkDoc.Write(ctx, "kb", chunk, "doc"); err != nil {
 			t.Fatal(err)
 		}
-		f.vecstore.vectors[encodeVecstoreKey("kb", chunk)] = []float32{1, 2, 3}
+		f.vecstore.vectors[chunkstore.EncodeKey("kb", chunk)] = testSF16(0x3c00, 0x4000, 0x4200)
 	}
 }
 func newMigrationTransferFixture(t *testing.T, activeIndex ...int) *migrationTransferFixture {
@@ -212,7 +215,7 @@ func TestMigrationTransferRejectsMissingSourceDataAndNeverPublishesPartialArtifa
 			ctx := context.Background()
 			switch missing {
 			case "vector":
-				delete(f.source.vecstore.vectors, encodeVecstoreKey("kb", "old-chunk"))
+				delete(f.source.vecstore.vectors, chunkstore.EncodeKey("kb", "old-chunk"))
 			case "body":
 				if err := f.source.docStore.DeleteByVersion(ctx, "kb", f.versions[0]); err != nil {
 					t.Fatal(err)
@@ -313,7 +316,7 @@ func TestMigrationTransferSchedulerFallsBackToCompleteSourceAndPersistsStage(t *
 	ctx := context.Background()
 	second := newLeaderFixture(t)
 	fillMigrationSource(t, second, f.versions)
-	delete(f.source.vecstore.vectors, encodeVecstoreKey("kb", "old-chunk"))
+	delete(f.source.vecstore.vectors, chunkstore.EncodeKey("kb", "old-chunk"))
 	secondHandler := NewNodeHandler(second.handler, NewPushHandler(nil, 2), WithMigrationStaging(f.metadata, t.TempDir()))
 	firstDial := f.targetHandler.migration.dial
 	secondDial := migrationBufDial(t, secondHandler)

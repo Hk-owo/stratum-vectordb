@@ -2,8 +2,7 @@
 //
 // 问题：码本只在"全量重建"时训练一次（hnsw_index.cpp:340+ 的 !is_trained 分支），
 // 而"只 append、不删除"的库几乎不会走到全量重建 ⇒ 新向量一直用旧码本编码，量化
-// 误差随分布漂移上升，粗筛的候选覆盖变差。排序由全精度 rerank 决定（README:17），
-// 所以查询不报错、不超时、看起来正确，只是"本该进候选的近邻在 stage 1 就漏掉了"。
+// 误差随分布漂移上升，直接影响召回与排序。
 //
 // 本基准直接量它 —— 同一份数据（base + delta），两种构建方式：
 //
@@ -18,11 +17,6 @@
 //   spread = 1.0（delta 与 base 同分布 ⇒ 码本没有可漂移的东西）
 //       ⇒ 这一格的 drift_cost 只剩图结构差异 ⇒ 它**就是基线**
 //   spread > 1.0 的 drift_cost − 基线 = 码本漂移的**净代价**
-//
-// 第一次跑（kBaseN=6000、candidate_n 固定 80）同时踩到两个坑：免训练的 SQ_FP16
-// 也报出 +4.1% 的差（它没有码本可漂移 ⇒ 那只能来自图），而 K=100 的差被
-// candidate_n=80 顶死在 0.8 的天花板上。现在 candidate_n 随 k 缩放，且读数必须
-// 先看 spread=1.0 那一格的基线。
 //
 // ground truth 用**暴力全精度 cosine**，而不是 kOff-HNSW：HNSW 图本身是近似的，
 // 用它当 GT 会把图损失混进"漂移代价"。同时报 kOff-HNSW 的 recall，作为"无量化时
@@ -75,9 +69,7 @@ constexpr int kClusters = 24;  // 语料的"主题"数
 // points" 警告，样本不足的码本会让"漂移代价"糊在量化误差里，分不清归因。
 constexpr int kBaseN = 12000;  // 初始版本 —— 训练码本的那一版
 constexpr int kQueries = 100;  // 一半来自 base，一半来自 delta
-// 检索档位。candidate_n 按 top_k 的固定倍率算（产品默认策略 ceil(top_k × 8)）。
-// **必须随 k 缩放**：若把 candidate_n 固定成 80 而 k=100，rerank 只能从 80 个候选
-// 里挑 100 个，recall@100 会被候选池大小顶死在 0.8 —— 那测到的是池子不是漂移。
+// 检索档位。独立的码本覆盖实验另测扩大到 8 倍的候选集。
 const std::vector<int> kRetrievalKs = {10, 100};
 constexpr int kCandidateMultiple = 8;
 constexpr int kGtK = 100;  // ground truth 的宽度：K=10 取其前 10 即可
@@ -176,14 +168,12 @@ struct Acc {
 
 void Accumulate([[maybe_unused]] HNSWVectorIndex* progressive,
                 [[maybe_unused]] HNSWVectorIndex* retrained, [[maybe_unused]] HNSWVectorIndex* off,
-                ChunkStorage* storage, const std::string& kb_id,
                 const std::vector<std::vector<float>>& queries,
-                const std::vector<std::vector<std::string>>& gts, int k, int candidate_n,
-                Acc* acc) {
+                const std::vector<std::vector<std::string>>& gts, int k, Acc* acc) {
   for (size_t i = 0; i < queries.size(); ++i) {
-    auto a = progressive->SearchWithRerank(storage, kb_id, queries[i], k, candidate_n);
-    auto b = retrained->SearchWithRerank(storage, kb_id, queries[i], k, candidate_n);
-    auto c = off->SearchWithRerank(storage, kb_id, queries[i], k, candidate_n);
+    auto a = progressive->Search(queries[i], k);
+    auto b = retrained->Search(queries[i], k);
+    auto c = off->Search(queries[i], k);
     if (!a.ok() || !b.ok() || !c.ok())
       continue;
     acc->progressive += Recall(a.value(), gts[i], k);
@@ -243,18 +233,6 @@ TEST(RecallDriftBenchmark, DISABLED_QuantizerDriftVsRetrain) {
       // 每个 (spread, ratio) 组合独立采样语料，避免不同格共享随机性。
       auto base = MakeClusterItems("base", kBaseN, 1.0f, &rng);
       auto delta = MakeClusterItems("delta", delta_n, spread, &rng);
-
-      // rerank 要从 chunk store 读全精度向量 ⇒ base + delta 都要写进去。
-      auto storage_or = RocksDBChunkStorage::Open((root / ("db_" + tag)).string());
-      ASSERT_TRUE(storage_or.ok()) << storage_or.status();
-      ChunkStorage* storage = storage_or.value().get();
-      const std::string kb_id = "kb-" + tag;
-      for (const auto& it : base) {
-        ASSERT_TRUE(storage->Write(EncodeKey(kb_id, it.id), it.vec).ok());
-      }
-      for (const auto& it : delta) {
-        ASSERT_TRUE(storage->Write(EncodeKey(kb_id, it.id), it.vec).ok());
-      }
 
       // 暴力 GT 用的语料视图（归一化 + id）。
       std::vector<std::vector<float>> corpus_norm;
@@ -318,14 +296,10 @@ TEST(RecallDriftBenchmark, DISABLED_QuantizerDriftVsRetrain) {
         ASSERT_TRUE(off.Save((root / (tag + "_" + name + "_off.bin")).string()).ok());
 
         for (int k : kRetrievalKs) {
-          // candidate_n 随 k 缩放（默认策略 8×）。固定成 80 会让 k=100 的
-          // recall 被候选池大小截断在 0.8，测到的是池子而不是漂移。
-          const int candidate_n = kCandidateMultiple * k;
           Acc on_base;
           Acc on_delta;
-          Accumulate(&prog, &retr, &off, storage, kb_id, base_q, gt_base, k, candidate_n, &on_base);
-          Accumulate(&prog, &retr, &off, storage, kb_id, delta_q, gt_delta, k, candidate_n,
-                     &on_delta);
+          Accumulate(&prog, &retr, &off, base_q, gt_base, k, &on_base);
+          Accumulate(&prog, &retr, &off, delta_q, gt_delta, k, &on_delta);
 
           // 汇总：两类 query 等权（各 kQueries/2）。
           const double p = 0.5 * Mean(on_base.progressive, on_base.n) +
@@ -335,9 +309,9 @@ TEST(RecallDriftBenchmark, DISABLED_QuantizerDriftVsRetrain) {
           const double o =
               0.5 * Mean(on_base.off, on_base.n) + 0.5 * Mean(on_delta.off, on_delta.n);
           std::printf(
-              "recall,%s,spread=%.1f,ratio=%.2f,K=%d,cand_n=%d,"
+              "recall,%s,spread=%.1f,ratio=%.2f,K=%d,"
               "progressive=%.4f,retrained=%.4f,drift_cost=%+.4f,koff=%.4f\n",
-              name, spread, ratio, k, candidate_n, p, r, r - p, o);
+              name, spread, ratio, k, p, r, r - p, o);
           // 细分：漂移应该只伤 delta-query 那一半。
           std::printf(
               "recall_split,%s,%.1f,%.2f,%d,baseQ_prog,%.4f,baseQ_retr,%.4f,"

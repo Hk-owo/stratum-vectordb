@@ -60,3 +60,9 @@ type ChunkStore interface {
 	// amortised over the write.
 	FlushWAL(ctx context.Context) error
 }
+
+// ReplicaStore can also install a validated SF16 vector from a peer.
+type ReplicaStore interface {
+	ChunkStore
+	WriteEncoded(ctx context.Context, kbID, chunkID string, value []byte) error
+}

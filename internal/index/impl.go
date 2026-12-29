@@ -90,23 +90,11 @@ type IndexManagerConfig struct {
 	// threshold; LRUCapacity still applies.
 	MemoryThresholdMB int64
 
-	// CandidateN is the coarse-pass budget every search asks the vector store
-	// to use (docs/参考/历史/Stratum_设计文档v12.md §2.2). It is the one knob that trades
-	// quantized recall for latency: the candidate set is what gets re-ranked
-	// against full-precision vectors, so a wider set covers more of the true
-	// neighbours and costs more disk reads.
-	//
-	// <= 0 leaves the field unset on the request, and the vector store applies
-	// its own default — clamp(top_k × 8, 16, 4096). Setting it here overrides
-	// that for every query on this node, which is coarser than deciding per
-	// query but is what the config file can express today.
-	CandidateN int
-
 	// ColdThreshold is how long a version may go without a Search before it is
 	// built in the graph-free form (§8.6a). The HNSW graph dominates both build
 	// time and resident memory once vectors are quantized, and a version nobody
 	// queries does not need it; the answers stay equivalent because the
-	// graph-free variants keep the quantizer and its rerank semantics.
+	// graph-free variants keep the same quantizer.
 	// The policy is off when <= 0 (the default), which keeps the historical
 	// "every version carries a full graph" behaviour.
 	//
@@ -172,8 +160,7 @@ type IndexManagerConfig struct {
 	//
 	// 缺口：码本只在全量重建时训练一次，而"只 append、不删除"的库几乎不会全量
 	// 重建，于是新向量一直用旧码本编码 —— 量化误差随分布漂移上升，粗筛的候选覆盖
-	// 变差。排序仍由全精度 rerank 决定，所以查询不报错、不超时，只是"本该进候选的
-	// 近邻在 stage-1 就漏掉了"：功能与集成测试天然测不到这个维度。
+	// 变差，并影响最终排序。用固定查询集监控召回率。
 	//
 	// 收益不只在"防漂移"：基准里即便 delta 与 base 同分布，重训码本仍换来
 	// +8%~+16% 的候选覆盖 —— 因为新码本用上了增长后的语料（训练样本量）。语料越大

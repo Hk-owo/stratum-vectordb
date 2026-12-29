@@ -38,9 +38,7 @@ struct SearchResult {
 // QuantizerType selects how the in-memory index stores vector payloads.
 // kOff keeps the current full-precision IndexHNSWFlat behavior; the other
 // types store quantized codes (ScalarQuantizer / ProductQuantizer) inside
-// the HNSW structure and act as approximate coarse retrievers whose
-// results are re-ranked against full-precision vectors read from the
-// chunk store (see VectorIndex::SearchWithRerank and docs/参考/历史/Stratum_设计文档v12.md).
+// the index. Their approximate scores are returned directly.
 enum class QuantizerType {
   kOff,     // full-precision flat storage (现状)
   kSQ8,     // 8-bit scalar quantization (1 byte/component)
@@ -64,25 +62,6 @@ enum class QuantizerType {
 inline bool isGraphFree(QuantizerType t) {
   switch (t) {
     case QuantizerType::kOffFlat:
-    case QuantizerType::kSQ8Flat:
-    case QuantizerType::kSQBF16Flat:
-    case QuantizerType::kSQFP16Flat:
-    case QuantizerType::kPQFlat:
-      return true;
-    default:
-      return false;
-  }
-}
-
-// isQuantized reports whether t stores approximate codes whose search results
-// need re-ranking against full-precision vectors. The graph-free variants use
-// the same quantizers, so their results are coarse in the same way.
-inline bool isQuantized(QuantizerType t) {
-  switch (t) {
-    case QuantizerType::kSQ8:
-    case QuantizerType::kSQBF16:
-    case QuantizerType::kSQFP16:
-    case QuantizerType::kPQ:
     case QuantizerType::kSQ8Flat:
     case QuantizerType::kSQBF16Flat:
     case QuantizerType::kSQFP16Flat:

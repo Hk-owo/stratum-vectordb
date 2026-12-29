@@ -20,6 +20,7 @@ package integration_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -54,7 +55,7 @@ func quantizerVariants() []quantizerVariant {
 		{name: "sq8", enum: "QUANTIZER_SQ8", wantProto: pb.QuantizerType_QUANTIZER_SQ8},
 		{name: "sq_fp16", enum: "QUANTIZER_SQ_FP16", wantProto: pb.QuantizerType_QUANTIZER_SQ_FP16},
 		// PQ 需要一次 train：m=4 / nbits=4 意味着每个子空间 2^4 = 16 个中心。
-		// 实测：样本数（下面的 40 篇）远少于 faiss 建议的 39×ksub 时，它只打
+		// 实测：样本数（下面的 80 篇）远少于 faiss 建议的 39×ksub 时，它只打
 		// 一条 WARNING 就照常训练完——构建不会落到 FAILED，但码本质量差、召回
 		// 会变弱，所以 PQ 在这里只参与「可用 + 元数据」两条断言（下面第 3 条
 		// 的字节比较不覆盖它）。
@@ -117,11 +118,17 @@ func TestRealStack_QuantizerEnabledEndToEnd(t *testing.T) {
 	leader := waitForLeader(t, node)
 	ctx := context.Background()
 
-	const docs = 40
+	// Keep the original almost-collinear texts as a near-tie cohort. For
+	// identity checks use deterministic, separated vectors (Faiss accuracy tests).
+	const docs = 80
 	contents := make([]string, docs)
 	changes := make([]*pb.DocChange, docs)
 	for i := range contents {
-		contents[i] = fmt.Sprintf("doc-%d content", i)
+		if i < 40 {
+			contents[i] = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("fixture-%d", i))))
+		} else {
+			contents[i] = fmt.Sprintf("doc-%d content", i-40)
+		}
 		changes[i] = &pb.DocChange{
 			Op:      pb.ChangeOp_CHANGE_OP_ADD,
 			DocId:   fmt.Sprintf("doc-%d", i),
@@ -166,6 +173,25 @@ func TestRealStack_QuantizerEnabledEndToEnd(t *testing.T) {
 				res := leader.query(ctx, kbID, v2, vec, 10)
 				if r := findResult(res, wantDoc); r == nil {
 					t.Fatalf("%s: 查询 %s 未命中；topK=%d 结果 %+v", v.enum, wantDoc, 10, res)
+				}
+			}
+
+			// Near ties can swap rank after quantization. Check the actual
+			// FP32 similarity of returned documents rather than their identity.
+			if v.name != "pq" {
+				q := contentVector(contents[57], quantizerTestDim)
+				hits := leader.query(ctx, kbID, v2, q, 10)
+				if len(hits) != 10 {
+					t.Fatalf("near-tie hits: %d", len(hits))
+				}
+				for _, hit := range hits {
+					var similarity float32
+					for j, x := range contentVector(hit.Content, quantizerTestDim) {
+						similarity += q[j] * x
+					}
+					if similarity < 0.999 {
+						t.Fatalf("near-tie hit %s cosine %f", hit.DocId, similarity)
+					}
 				}
 			}
 

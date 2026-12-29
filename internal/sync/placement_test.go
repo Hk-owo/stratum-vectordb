@@ -185,7 +185,7 @@ func TestPlacementEmptyPushStillCarriesTargetIdentity(t *testing.T) {
 	}
 }
 
-type failReceiptFlush struct{ chunkstore.ChunkStore }
+type failReceiptFlush struct{ chunkstore.ReplicaStore }
 
 func (failReceiptFlush) FlushWAL(context.Context) error { return errors.New("fsync failed") }
 

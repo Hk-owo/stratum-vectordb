@@ -35,6 +35,10 @@ class ChunkStorageServiceImpl final : public ::vecstore::ChunkStorageService::Se
                      ::vecstore::WriteChunkResponse* response) override;
   grpc::Status Read(grpc::ServerContext* context, const ::vecstore::ReadChunkRequest* request,
                     ::vecstore::ReadChunkResponse* response) override;
+  grpc::Status ReadEncoded(grpc::ServerContext*, const ::vecstore::ReadChunkRequest*,
+                           ::vecstore::EncodedVector*) override;
+  grpc::Status WriteEncoded(grpc::ServerContext*, const ::vecstore::WriteEncodedRequest*,
+                            ::vecstore::WriteChunkResponse*) override;
   grpc::Status Exists(grpc::ServerContext* context, const ::vecstore::ExistsChunkRequest* request,
                       ::vecstore::ExistsChunkResponse* response) override;
   grpc::Status Delete(grpc::ServerContext* context, const ::vecstore::DeleteChunkRequest* request,
@@ -62,9 +66,7 @@ class ChunkStorageServiceImpl final : public ::vecstore::ChunkStorageService::Se
 //
 // Cancellation is handled in two places on purpose: every RPC checks
 // IsCancelled before starting any work (CancelledOnEntry in the .cpp), and the
-// two-stage search carries the check into its own seams (CancelCheck in
-// include/vector_index.h), because the rerank's read of the candidate vectors is
-// the one part of a search that is both expensive and caller-sized.
+// search checks again when Faiss returns.
 class VectorIndexServiceImpl final : public ::vecstore::VectorIndexService::Service {
  public:
   // index_dirs are the ONLY directories the on-disk index RPCs may touch
@@ -85,11 +87,9 @@ class VectorIndexServiceImpl final : public ::vecstore::VectorIndexService::Serv
   // docs/参考/code-review-2026-10-18.md). Excluded at the RPC rather than by refusing to
   // start, so a wide root stays usable for what it is for (tests, ad-hoc runs) while
   // the store's own files stay unreachable.
-  VectorIndexServiceImpl(ChunkStorage* storage, std::vector<std::string> index_dirs,
-                         std::vector<std::string> excluded_dirs = {})
-      : index_dirs_(std::move(index_dirs)),
-        excluded_dirs_(std::move(excluded_dirs)),
-        storage_(storage) {}
+  explicit VectorIndexServiceImpl(std::vector<std::string> index_dirs,
+                                  std::vector<std::string> excluded_dirs = {})
+      : index_dirs_(std::move(index_dirs)), excluded_dirs_(std::move(excluded_dirs)) {}
 
   grpc::Status Build(grpc::ServerContext* context, const ::vecstore::BuildIndexRequest* request,
                      ::vecstore::BuildIndexResponse* response) override;
@@ -123,7 +123,7 @@ class VectorIndexServiceImpl final : public ::vecstore::VectorIndexService::Serv
   // released before it returns — deliberately, because everything a caller does
   // with the instance afterwards is long: Build trains and inserts a whole
   // version, Save writes the Faiss file and fsyncs it, Load reads it back,
-  // SearchWithRerank reads candidate vectors from the chunk store. mu_ is ONE
+  // and Search traverses the index. mu_ is ONE
   // mutex for the whole process — every knowledge base, every version — so any
   // of those held under it queues every other key's index RPC behind work that
   // has nothing to do with it (see the comment on mu_).
@@ -218,7 +218,6 @@ class VectorIndexServiceImpl final : public ::vecstore::VectorIndexService::Serv
   // with unique_ptr it was a use-after-free (H6 of
   // docs/参考/code-review-2026-09-24.md).
   std::map<IndexKey, std::shared_ptr<VectorIndex>> indexes_;
-  ChunkStorage* storage_;  // not owned; supplied by VecstoreGrpcServer
 };
 
 // ServerKeepalive is the keepalive policy the vecstore server runs, and it exists

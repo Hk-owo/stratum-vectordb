@@ -26,7 +26,7 @@
 #include "gtest/gtest.h"
 #include "vecstore/include/key_codec.h"
 #include "vecstore/src/hnsw_index.h"
-#include "vecstore/src/rocksdb_storage.h"
+#include "vecstore/src/vector_codec.h"
 
 namespace stratum {
 namespace vecstore {
@@ -401,107 +401,53 @@ TEST_F(HNSWVectorIndexTest, BuildOnAlreadyBuiltIndexReplacesContents) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Two-stage search (quantized coarse pass + full-precision rerank) tests.
-// docs/参考/历史/Stratum_设计文档v12.md "两段式检索设计": quantized indexes are coarse
-// retrievers; the final top-k comes from re-scoring the coarse candidates
-// against full-precision vectors read back from the chunk store.
-// ---------------------------------------------------------------------------
-
-// WriteChunksToStore persists each chunk's raw (unnormalized) vector under
-// the Go-side (kb_id, chunk_id) key, mirroring the production write path.
-void WriteChunksToStore(ChunkStorage* storage, const std::string& kb_id,
-                        const std::vector<ChunkVector>& chunks) {
-  for (const auto& c : chunks) {
-    auto st = storage->Write(EncodeKey(kb_id, c.chunk_id), c.vector);
-    ASSERT_TRUE(st.ok()) << st;
-  }
-}
-
-// ExpectRerankIsExactOnCandidates verifies the two-stage search
-// MECHANISM: given the coarse pass's candidates, SearchWithRerank must
-// return exactly the brute-force cosine top-k computed over that
-// candidate set (full-precision re-scoring, ordered by descending exact
-// score). Whether the candidate set itself covers the true nearest
-// neighbors is a recall property of the quantizer — tuned in stage ④, not
-// asserted here (Faiss HNSW search never exhausts the graph, so even
-// candidate_n ≥ corpus size does not guarantee full coverage).
-void ExpectRerankIsExactOnCandidates(HNSWVectorIndex* index, ChunkStorage* storage,
-                                     const std::string& kb_id,
-                                     const std::vector<ChunkVector>& chunks,
-                                     const std::vector<float>& query, int top_k, int candidate_n) {
-  auto cand_or = index->SearchCandidates(query, candidate_n);
-  ASSERT_TRUE(cand_or.ok()) << cand_or.status();
-
-  std::map<std::string, std::vector<float>> by_id;
-  for (const auto& c : chunks) {
-    by_id.emplace(c.chunk_id, c.vector);
-  }
-
-  // Exact brute-force top-k restricted to the coarse candidates.
-  std::vector<std::pair<float, std::string>> exact;
-  for (const auto& cand : cand_or.value()) {
-    auto it = by_id.find(cand.chunk_id);
-    ASSERT_NE(it, by_id.end()) << "candidate not in corpus: " << cand.chunk_id;
-    exact.emplace_back(CosineSimilarity(query, it->second), cand.chunk_id);
-  }
-  std::sort(exact.begin(), exact.end(),
-            [](const auto& a, const auto& b) { return a.first > b.first; });
-  if (exact.size() > static_cast<size_t>(top_k)) {
-    exact.resize(top_k);
-  }
-
-  auto result_or = index->SearchWithRerank(storage, kb_id, query, top_k, candidate_n);
-  ASSERT_TRUE(result_or.ok()) << result_or.status();
-  const auto& results = result_or.value();
-  ASSERT_EQ(results.size(), exact.size())
-      << "rerank returned " << results.size() << " results, want " << exact.size();
-  for (size_t i = 0; i < exact.size(); ++i) {
-    EXPECT_EQ(results[i].chunk_id, exact[i].second) << "rank=" << i;
-    EXPECT_NEAR(results[i].score, exact[i].first, 1e-4) << "score mismatch at rank=" << i;
-  }
-}
-
-// RunQuantizedTwoStageMechanism builds a quantized index with chunks
-// persisted in a real chunk store, then checks the two-stage mechanism
-// across num_queries random queries.
-void RunQuantizedTwoStageMechanism(const QuantizerConfig& cfg, std::mt19937* rng,
-                                   const fs::path& store_dir, const std::string& save_path,
-                                   int num_queries) {
-  constexpr int kNumChunks = 300;
-  constexpr int kTopK = 5;
-  auto chunks = MakeRandomChunks(kNumChunks, *rng);
-
-  auto storage_or = RocksDBChunkStorage::Open(store_dir.string());
-  ASSERT_TRUE(storage_or.ok()) << storage_or.status();
-  WriteChunksToStore(storage_or.value().get(), "kb-quant", chunks);
-
-  HNSWVectorIndex index(cfg);
-  ASSERT_TRUE(index.Build(chunks, MetricType::COSINE).ok());
-  ASSERT_TRUE(index.Save(save_path).ok());  // seal BUILDING→READY (v12 2.6)
-
-  for (int q = 0; q < num_queries; ++q) {
-    auto query = RandomVector(*rng);
-    ExpectRerankIsExactOnCandidates(&index, storage_or.value().get(), "kb-quant", chunks, query,
-                                    kTopK, kNumChunks + 10);
-  }
-}
-
-TEST_F(HNSWVectorIndexTest, QuantizedSQ8SearchWithRerankMechanism) {
+// Adapted from Faiss tests/test_index_accuracy.py: compare against FP32
+// brute-force neighbors, with the stored vectors rounded before training.
+TEST_F(HNSWVectorIndexTest, SingleStageRecallAndSnapshot) {
   std::mt19937 rng(4242);
-  QuantizerConfig cfg;
-  cfg.type = QuantizerType::kSQ8;
-  RunQuantizedTwoStageMechanism(cfg, &rng, test_dir_ / "sq8_rocksdb", save_path_,
-                                /*num_queries=*/10);
-}
-
-TEST_F(HNSWVectorIndexTest, QuantizedPQSearchWithRerankMechanism) {
-  std::mt19937 rng(4243);
-  QuantizerConfig cfg;
-  cfg.type = QuantizerType::kPQ;
-  cfg.pq_m = 8;      // divides kDim=32
-  cfg.pq_nbits = 4;  // 16 centroids per subspace; 300 training samples ≫ 16
-  RunQuantizedTwoStageMechanism(cfg, &rng, test_dir_ / "pq_rocksdb", save_path_, /*num_queries=*/4);
+  auto original = MakeRandomChunks(640, rng);
+  auto chunks = original;
+  for (auto& c : chunks) {
+    auto value = EncodeVector(c.vector);
+    ASSERT_TRUE(value.ok());
+    c.vector = DecodeValidatedVector(*value);
+  }
+  for (auto type :
+       {QuantizerType::kOff, QuantizerType::kSQ8, QuantizerType::kSQFP16, QuantizerType::kPQ}) {
+    QuantizerConfig cfg;
+    cfg.type = type;
+    cfg.pq_m = 8;
+    cfg.pq_nbits = 4;
+    HNSWVectorIndex index(cfg);
+    ASSERT_TRUE(index.Build(chunks, MetricType::COSINE).ok());
+    ASSERT_TRUE(index.Save(save_path_).ok());
+    HNSWVectorIndex loaded;
+    ASSERT_TRUE(loaded.Load(save_path_).ok());
+    int hits = 0;
+    std::mt19937 queries(82);
+    for (int i = 0; i < 20; i++) {
+      auto q = RandomVector(queries);
+      auto truth = BruteForceTopK(original, q, 50);
+      auto a = index.Search(q, 50);
+      auto b = loaded.Search(q, 50);
+      ASSERT_TRUE(a.ok() && b.ok());
+      ASSERT_EQ(a->size(), 50u);
+      ASSERT_EQ(b->size(), 50u);
+      for (size_t j = 0; j < a->size(); ++j) {
+        const auto& hit = (*a)[j];
+        EXPECT_EQ(hit.chunk_id, (*b)[j].chunk_id);
+        EXPECT_FLOAT_EQ(hit.score, (*b)[j].score);
+        if (j)
+          EXPECT_GE((*a)[j - 1].score, hit.score);
+        hits += std::find(truth.begin(), truth.end(), hit.chunk_id) != truth.end();
+      }
+    }
+    // At one bit per dimension, compare compact PQ against random retrieval
+    // (50/640 expected overlap). The scalar indexes should preserve >95%.
+    const double recall = hits / 1000.0;
+    RecordProperty("recall_" + std::to_string(static_cast<int>(type)), std::to_string(recall));
+    EXPECT_GT(recall, type == QuantizerType::kPQ ? 3.0 * 50 / 640 : 0.95);
+  }
 }
 
 // A PQ codebook needs 2^pq_nbits centroids, and faiss refuses to train below
@@ -535,59 +481,6 @@ TEST_F(HNSWVectorIndexTest, PQTrainingShortfallIsReportedNotThrown) {
   auto flat_status = flat_index.Build(chunks, MetricType::COSINE);
   ASSERT_FALSE(flat_status.ok());
   EXPECT_EQ(flat_status.code(), absl::StatusCode::kInvalidArgument) << flat_status;
-}
-
-TEST_F(HNSWVectorIndexTest, QuantizedSaveLoadRestoresRerankBehavior) {
-  std::mt19937 rng(7);
-  constexpr int kNumChunks = 200;
-  constexpr int kTopK = 5;
-  auto chunks = MakeRandomChunks(kNumChunks, rng);
-  auto query = RandomVector(rng);
-
-  auto storage_or = RocksDBChunkStorage::Open((test_dir_ / "rocksdb").string());
-  ASSERT_TRUE(storage_or.ok()) << storage_or.status();
-  WriteChunksToStore(storage_or.value().get(), "kb-q", chunks);
-
-  std::string index_path = (test_dir_ / "quant.bin").string();
-  {
-    QuantizerConfig cfg;
-    cfg.type = QuantizerType::kSQFP16;  // training-free quantizer
-    HNSWVectorIndex index(cfg);
-    ASSERT_TRUE(index.Build(chunks, MetricType::COSINE).ok());
-    ASSERT_TRUE(index.Save(index_path).ok());
-  }
-
-  // Load through the default (kOff) constructor: the file is
-  // self-describing, so the restored index must behave as quantized and
-  // route through the two-stage search.
-  HNSWVectorIndex loaded;
-  ASSERT_TRUE(loaded.Load(index_path).ok());
-  ExpectRerankIsExactOnCandidates(&loaded, storage_or.value().get(), "kb-q", chunks, query, kTopK,
-                                  kNumChunks + 10);
-}
-
-TEST_F(HNSWVectorIndexTest, FlatSearchWithRerankIsSingleStageWithoutStorage) {
-  std::mt19937 rng(99);
-  auto chunks = MakeRandomChunks(150, rng);
-  auto query = RandomVector(rng);
-
-  HNSWVectorIndex index;  // default kOff: full precision
-  ASSERT_TRUE(index.Build(chunks, MetricType::COSINE).ok());
-  SaveReady(&index, save_path_);
-
-  // Unquantized indexes never touch the chunk store: storage may be null
-  // and results must match the plain in-memory search exactly.
-  auto rerank_or = index.SearchWithRerank(nullptr, "kb", query, 5, 1000);
-  ASSERT_TRUE(rerank_or.ok()) << rerank_or.status();
-  auto plain_or = index.Search(query, 5);
-  ASSERT_TRUE(plain_or.ok()) << plain_or.status();
-  const auto& rerank_results = rerank_or.value();
-  const auto& plain_results = plain_or.value();
-  ASSERT_EQ(rerank_results.size(), plain_results.size());
-  for (size_t i = 0; i < plain_results.size(); ++i) {
-    EXPECT_EQ(rerank_results[i].chunk_id, plain_results[i].chunk_id);
-    EXPECT_NEAR(rerank_results[i].score, plain_results[i].score, 1e-4);
-  }
 }
 
 // §8.6a: a graph-free index must build, answer queries, and — the point of the
@@ -1245,142 +1138,6 @@ TEST_F(HNSWVectorIndexTest, AddChunksRejectsZeroDimensionChunks) {
 // Cancellation seams (CancelCheck in include/vector_index.h)
 // ---------------------------------------------------------------------------
 
-// CountingChunkStorage wraps a ChunkStorage and counts ReadMulti calls, so a test
-// can tell "the rerank never read the chunk store" from "it read and threw the
-// result away" — which is the entire difference a cancellation check makes in the
-// seam between the coarse pass and the rerank read.
-class CountingChunkStorage : public ChunkStorage {
- public:
-  explicit CountingChunkStorage(ChunkStorage* inner) : inner_(inner) {}
-
-  int read_multi_calls() const { return read_multi_calls_; }
-
-  absl::Status Write(const std::string& key, const std::vector<float>& vector) override {
-    return inner_->Write(key, vector);
-  }
-  absl::StatusOr<std::vector<float>> Read(const std::string& key) override {
-    return inner_->Read(key);
-  }
-  absl::StatusOr<MultiReadResult> ReadMulti(const std::vector<std::string>& keys) override {
-    ++read_multi_calls_;
-    return inner_->ReadMulti(keys);
-  }
-  absl::StatusOr<bool> Exists(const std::string& key) override { return inner_->Exists(key); }
-  absl::Status Delete(const std::string& key) override { return inner_->Delete(key); }
-  absl::Status DeleteByPrefix(const std::string& prefix) override {
-    return inner_->DeleteByPrefix(prefix);
-  }
-  absl::StatusOr<uint64_t> DiskUsage() override { return inner_->DiskUsage(); }
-  absl::Status FlushWAL() override { return inner_->FlushWAL(); }
-
- private:
-  ChunkStorage* inner_;
-  int read_multi_calls_ = 0;
-};
-
-// CancelledRerankStopsAtTheNextSeam pins the C++ end of "the caller went away"
-// (CancelCheck in include/vector_index.h): the Go query path hands the two-stage
-// search a predicate over the gRPC ServerContext's IsCancelled, and what that
-// predicate buys is measured here — the rerank's read of up to candidate_n
-// full-precision vectors does not happen.
-//
-// The cases are written against seams, not against a call count: the predicate
-// answers true from the (n+1)-th question on, so what each case asserts is the
-// EXPENSIVE thing not done, plus the refusal itself. A check that fires earlier or
-// later than the current implementation does still satisfies them, which keeps the
-// test from breaking every time a seam moves.
-TEST_F(HNSWVectorIndexTest, CancelledRerankStopsAtTheNextSeam) {
-  // More chunks than kCancelCheckStride, so the re-score loop's own check can fire
-  // too — the last case below relies on a seam existing after the read.
-  constexpr int kNumChunks = 600;
-  constexpr int kTopK = 5;
-  const std::string kb_id = "kb-cancel";
-
-  std::mt19937 rng(2024);
-  auto chunks = MakeRandomChunks(kNumChunks, rng);
-
-  auto storage_or = RocksDBChunkStorage::Open((test_dir_ / "rocksdb").string());
-  ASSERT_TRUE(storage_or.ok()) << storage_or.status();
-  WriteChunksToStore(storage_or.value().get(), kb_id, chunks);
-
-  QuantizerConfig cfg;
-  cfg.type = QuantizerType::kSQ8;
-  HNSWVectorIndex index(cfg);
-  ASSERT_TRUE(index.Build(chunks, MetricType::COSINE).ok());
-  ASSERT_TRUE(index.Save(save_path_).ok());  // seal BUILDING→READY (v12 2.6)
-
-  CountingChunkStorage counting(storage_or.value().get());
-  const std::vector<float> query = chunks[0].vector;
-
-  // Answers true from the (n+1)-th question onwards, false before that.
-  const auto cancels_after = [](int n) {
-    auto asked = std::make_shared<int>(0);
-    return [asked, n]() { return ++*asked > n; };
-  };
-
-  auto baseline = index.SearchWithRerank(&counting, kb_id, query, kTopK, kNumChunks);
-  ASSERT_TRUE(baseline.ok()) << baseline.status();
-  ASSERT_GT(baseline->size(), 0u);
-  EXPECT_EQ(counting.read_multi_calls(), 1);
-
-  // Gone before the coarse pass: nothing has been spent yet, and the read must not
-  // start.
-  {
-    const int reads_before = counting.read_multi_calls();
-    auto r = index.SearchWithRerank(&counting, kb_id, query, kTopK, kNumChunks, cancels_after(0));
-    ASSERT_FALSE(r.ok());
-    EXPECT_EQ(r.status().code(), absl::StatusCode::kCancelled) << r.status();
-    EXPECT_EQ(counting.read_multi_calls(), reads_before)
-        << "the rerank read the chunk store after the caller was gone";
-  }
-
-  // Gone between the coarse pass and the rerank read: the read IS the cost being
-  // avoided, so it must not happen.
-  {
-    const int reads_before = counting.read_multi_calls();
-    auto r = index.SearchWithRerank(&counting, kb_id, query, kTopK, kNumChunks, cancels_after(1));
-    ASSERT_FALSE(r.ok());
-    EXPECT_EQ(r.status().code(), absl::StatusCode::kCancelled) << r.status();
-    EXPECT_EQ(counting.read_multi_calls(), reads_before)
-        << "the rerank read the chunk store after the caller was gone";
-  }
-
-  // Gone after the read came back: the vectors are in memory now, but the answer is
-  // still refused — the contract is "stop at the next seam", not "finish what is
-  // cheap".
-  {
-    const int reads_before = counting.read_multi_calls();
-    auto r = index.SearchWithRerank(&counting, kb_id, query, kTopK, kNumChunks, cancels_after(2));
-    ASSERT_FALSE(r.ok());
-    EXPECT_EQ(r.status().code(), absl::StatusCode::kCancelled) << r.status();
-    EXPECT_EQ(counting.read_multi_calls(), reads_before + 1);
-  }
-
-  // A null CancelCheck means "never cancelled" — the default argument existing
-  // callers rely on (the tests and the benchmarks). Same answer as the baseline.
-  {
-    auto r = index.SearchWithRerank(&counting, kb_id, query, kTopK, kNumChunks);
-    ASSERT_TRUE(r.ok()) << r.status();
-    ASSERT_EQ(r->size(), baseline->size());
-    for (size_t i = 0; i < r->size(); ++i) {
-      EXPECT_EQ((*r)[i].chunk_id, (*baseline)[i].chunk_id) << "rank=" << i;
-      EXPECT_NEAR((*r)[i].score, (*baseline)[i].score, 1e-4) << "rank=" << i;
-    }
-  }
-
-  // A predicate that never fires is not a different code path: the default argument
-  // and an explicit always-false check must agree.
-  {
-    auto r =
-        index.SearchWithRerank(&counting, kb_id, query, kTopK, kNumChunks, []() { return false; });
-    ASSERT_TRUE(r.ok()) << r.status();
-    ASSERT_EQ(r->size(), baseline->size());
-    for (size_t i = 0; i < r->size(); ++i) {
-      EXPECT_EQ((*r)[i].chunk_id, (*baseline)[i].chunk_id) << "rank=" << i;
-    }
-  }
-}
-
 TEST_F(HNSWVectorIndexTest, ChunkIDTableHexPackingAndArenaFallback) {
   HNSWVectorIndex::ChunkIDTable table;
   std::string h1(64, 'a');
@@ -1454,12 +1211,9 @@ TEST_F(HNSWVectorIndexTest, KnownChunkIDsReleasedOnSaveAndOmittedOnLoad) {
   EXPECT_EQ(reopened.TotalVectors(), 12);
 }
 
-TEST_F(HNSWVectorIndexTest, IVFBatchedRoundTripRemoveAndRerank) {
+TEST_F(HNSWVectorIndexTest, IVFBatchedRoundTripRemoveAndSearch) {
   std::mt19937 rng(17);
   auto chunks = MakeRandomChunks(400, rng);
-  auto db = RocksDBChunkStorage::Open((test_dir_ / "db").string());
-  ASSERT_TRUE(db.ok());
-  WriteChunksToStore(db->get(), "kb", chunks);
   const auto& q = chunks.back().vector;
   for (auto type :
        {QuantizerType::kOff, QuantizerType::kSQ8, QuantizerType::kSQFP16, QuantizerType::kPQ}) {
@@ -1493,22 +1247,22 @@ TEST_F(HNSWVectorIndexTest, IVFBatchedRoundTripRemoveAndRerank) {
       ASSERT_TRUE(loaded.Load(save_path_).ok());
       EXPECT_GT(loaded.EstimatedMemoryBytes(),
                 loaded.SideTableMemoryBytes() + 399 * 8 + 8 * kDim * 4);
-      auto result = loaded.SearchWithRerank(db->get(), "kb", q, 399, 400);
+      auto result = loaded.Search(q, 399);
       ASSERT_TRUE(result.ok()) << result.status();
       ASSERT_EQ(result->size(), 399u);
-      EXPECT_EQ(result->front().chunk_id, chunks.back().chunk_id);
+      if (type != QuantizerType::kPQ)
+        EXPECT_EQ(result->front().chunk_id, chunks.back().chunk_id);
       float target = metric == MetricType::COSINE ? 1.f : 0.f;
       if (metric == MetricType::INNER_PRODUCT)
         for (float x : q) target += x * x;
-      EXPECT_NEAR(result->front().score, target, 1e-4);
+      if (type == QuantizerType::kOff)
+        EXPECT_NEAR(result->front().score, target, 1e-4);
+      for (size_t i = 1; i < result->size(); ++i)
+        EXPECT_GE((*result)[i - 1].score, (*result)[i].score);
       std::set<std::string> ids;
       for (const auto& r : *result) ids.insert(r.chunk_id);
       EXPECT_EQ(ids.size(), 399u);
       EXPECT_EQ(ids.count(chunks[7].chunk_id), 0u);
-      if (type != QuantizerType::kOff) {
-        auto cancelled = loaded.SearchWithRerank(db->get(), "kb", q, 10, 80, [] { return true; });
-        EXPECT_EQ(cancelled.status().code(), absl::StatusCode::kCancelled);
-      }
     }
   }
 }
@@ -1549,10 +1303,7 @@ TEST_F(HNSWVectorIndexTest, FailedIVFTrainingReleasesPrefix) {
 }
 
 TEST_F(HNSWVectorIndexTest, NegativeEuclideanDistanceAfterReload) {
-  auto db = RocksDBChunkStorage::Open((test_dir_ / "l2").string());
-  ASSERT_TRUE(db.ok());
   std::vector<ChunkVector> chunks = {{"a", {1, 0}}, {"b", {5, 0}}};
-  WriteChunksToStore(db->get(), "kb", chunks);
   for (auto type : {QuantizerType::kOffFlat, QuantizerType::kSQ8Flat}) {
     QuantizerConfig cfg;
     cfg.type = type;
@@ -1560,10 +1311,10 @@ TEST_F(HNSWVectorIndexTest, NegativeEuclideanDistanceAfterReload) {
     ASSERT_TRUE(idx.Build(chunks, MetricType::EUCLIDEAN).ok());
     ASSERT_TRUE(idx.Save(save_path_).ok());
     ASSERT_TRUE(idx.Load(save_path_, MetricType::EUCLIDEAN).ok());
-    auto result = idx.SearchWithRerank(db->get(), "kb", {1, 2}, 1, 2);
+    auto result = idx.Search({1, 2}, 1);
     ASSERT_TRUE(result.ok()) << result.status();
     ASSERT_EQ(result->size(), 1u);
-    EXPECT_FLOAT_EQ(result->front().score, -2.f);
+    EXPECT_NEAR(result->front().score, -2.f, 1e-4f);
   }
 }
 

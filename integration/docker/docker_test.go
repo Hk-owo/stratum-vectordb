@@ -254,7 +254,7 @@ func newKBRequest(label string) *pb.CreateKnowledgeBaseRequest {
 // Default OFF: full precision, single-stage search. STRATUM_T4_QUANTIZER names
 // one of the §2.4 variants so the same case can be run against a quantized
 // knowledge base and the two runs compared — that comparison is the point
-// (quantization trades memory for a rerank against disk), and it has to use one
+// (quantization changes both memory and score accuracy), and it has to use one
 // harness, one cluster and one query generator to mean anything.
 func stressQuantizer() pb.QuantizerType {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("STRATUM_T4_QUANTIZER"))) {

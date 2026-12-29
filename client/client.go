@@ -316,6 +316,8 @@ func (c *Client) MarkSettled(id string) error {
 
 // Query asks one vector question. The vector is the caller's: Stratum never
 // embeds a query for anyone (docs/参考/client-integration-guide.md §6).
+// Quantized scores are approximate. To rerank in the application, request
+// more candidate documents than the final result count.
 func (c *Client) Query(ctx context.Context, kbID string, versionID int64, vector []float32, topK int) (*pb.QueryResponse, error) {
 	req := &pb.QueryRequest{KnowledgeBaseId: kbID, Vector: vector, TopK: int32(topK)}
 	if versionID != 0 {

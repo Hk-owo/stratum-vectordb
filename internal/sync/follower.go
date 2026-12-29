@@ -29,7 +29,7 @@ type Follower struct {
 	docStore      docstore.DocStore
 	chunkDoc      chunkdoc.ChunkDocMapper
 	versionDoc    versiondoc.VersionDocList
-	chunkStore    chunkstore.ChunkStore
+	chunkStore    chunkstore.ReplicaStore
 	indexManager  IndexBuildTrigger
 
 	// advanceVersion records that this node now holds a version contiguously,
@@ -221,7 +221,7 @@ func NewFollower(
 	docStore docstore.DocStore,
 	chunkDoc chunkdoc.ChunkDocMapper,
 	versionDoc versiondoc.VersionDocList,
-	chunkStore chunkstore.ChunkStore,
+	chunkStore chunkstore.ReplicaStore,
 	indexManager IndexBuildTrigger,
 	opts ...FollowerOption,
 ) *Follower {
@@ -326,6 +326,7 @@ func (f *Follower) PullVersionData(ctx context.Context, leaderAddr string, kbID 
 		return fmt.Errorf("sync: PullVersionData(%s, %d): %w", kbID, versionID, err)
 	}
 
+	var coverage vectorCoverage
 	received := 0
 	var versionDocIDs []string
 	for {
@@ -338,6 +339,12 @@ func (f *Follower) PullVersionData(ctx context.Context, leaderAddr string, kbID 
 		}
 
 		received++
+		if entry.GetKbId() != kbID {
+			return fmt.Errorf("sync: unexpected KB in pull")
+		}
+		if err := coverage.observe(entry); err != nil {
+			return err
+		}
 		// ExportVersion streams VERSION_DOC_LIST first. Buffer it until all
 		// DocStore, ChunkDocMapper, and ChunkVector entries have been applied
 		// and flushed so concurrent readers never see a complete DocIDSetHash
@@ -362,6 +369,9 @@ func (f *Follower) PullVersionData(ctx context.Context, leaderAddr string, kbID 
 		}
 	}
 
+	if err := coverage.finish(); err != nil {
+		return err
+	}
 	// Every record is in the local stores, so this node holds the version —
 	if err := f.flushAndCommitVersionDocList(ctx, kbID, versionID, versionDocIDs); err != nil {
 		return err
@@ -419,9 +429,8 @@ func (f *Follower) applyEntry(ctx context.Context, entry *pb.SyncEntry) error {
 		// anyway (idempotent).
 		return f.chunkDoc.Write(ctx, entry.GetKbId(), entry.GetChunkId(), entry.GetDocId())
 
-	case pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR:
-		vector := bytesToFloat32s(entry.GetPayload())
-		return f.chunkStore.Write(ctx, entry.GetKbId(), entry.GetChunkId(), vector)
+	case pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR_FP16:
+		return f.chunkStore.WriteEncoded(ctx, entry.GetKbId(), entry.GetChunkId(), entry.GetPayload())
 
 	default:
 		return fmt.Errorf("sync: unknown SyncEntryType %v", entry.GetEntryType())

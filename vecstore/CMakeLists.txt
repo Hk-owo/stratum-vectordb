@@ -157,6 +157,7 @@ add_custom_target(vecstore_proto_gen DEPENDS ${VECSTORE_PROTO_SRCS} ${VECSTORE_P
 set(VECSTORE_SOURCES
   ${VECSTORE_PROTO_SRCS}
   src/rocksdb_storage.cpp
+  src/vector_codec.cpp
   src/hnsw_index.cpp
   src/key_codec.cpp
   src/grpc_service.cpp

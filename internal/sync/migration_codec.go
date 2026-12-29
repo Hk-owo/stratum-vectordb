@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"fmt"
 	"hash"
-	"math"
+
+	"stratum/internal/chunkstore"
 
 	"google.golang.org/protobuf/proto"
+
 	pb "stratum/api/proto/stratum"
 	serrors "stratum/internal/errors"
 	"stratum/internal/pebbleutil"
@@ -41,6 +43,7 @@ func hashMigrationFrame(h hash.Hash, b []byte) {
 
 type migrationPair struct{ doc, chunk string }
 type migrationVersionCheck struct {
+	dim     uint32
 	ref     storage.MigrationVersion
 	docs    map[string]bool
 	bodies  map[string]bool
@@ -83,16 +86,15 @@ func (v *migrationVersionCheck) entry(e *pb.SyncEntry) error {
 			}
 			v.forward[pair] = true
 		}
-	case pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR:
-		if e.GetChunkId() == "" || !v.chunks[e.ChunkId] || v.vectors[e.ChunkId] || e.GetDocId() != "" || e.GetVersionId() != 0 || len(e.Payload) == 0 || len(e.Payload)%4 != 0 {
+	case pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR_FP16:
+		if e.GetChunkId() == "" || !v.chunks[e.ChunkId] || v.vectors[e.ChunkId] || e.GetDocId() != "" || e.GetVersionId() != 0 {
 			return bad()
 		}
-		for i := 0; i < len(e.Payload); i += 4 {
-			f := math.Float32frombits(binary.LittleEndian.Uint32(e.Payload[i:]))
-			if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
-				return bad()
-			}
+		dim, err := chunkstore.ValidateSF16(e.Payload)
+		if err != nil || (v.dim != 0 && dim != v.dim) {
+			return bad()
 		}
+		v.dim = dim
 		v.vectors[e.ChunkId] = true
 	default:
 		return bad()

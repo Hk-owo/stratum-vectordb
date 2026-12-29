@@ -1,10 +1,14 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"hash/crc32"
 	"strings"
 	"testing"
+
+	"stratum/internal/chunkstore"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -18,20 +22,20 @@ import (
 )
 
 // fakeVecstore is an in-memory ChunkStorageServiceClient stand-in that
-// records the keys Read is called with and can be configured to fail.
+// records the keys ReadEncoded is called with and can be configured to fail.
 type fakeVecstore struct {
-	vectors  map[string][]float32
+	vectors  map[string][]byte
 	err      error // if set, Read returns this error for every key
 	readKeys []string
 }
 
-var _ vecstorepb.ChunkStorageServiceClient = (*fakeVecstore)(nil)
+var _ encodedVectorReader = (*fakeVecstore)(nil)
 
 func newFakeVecstore() *fakeVecstore {
-	return &fakeVecstore{vectors: make(map[string][]float32)}
+	return &fakeVecstore{vectors: make(map[string][]byte)}
 }
 
-func (f *fakeVecstore) Read(_ context.Context, in *vecstorepb.ReadChunkRequest, _ ...grpc.CallOption) (*vecstorepb.ReadChunkResponse, error) {
+func (f *fakeVecstore) ReadEncoded(_ context.Context, in *vecstorepb.ReadChunkRequest, _ ...grpc.CallOption) (*vecstorepb.EncodedVector, error) {
 	f.readKeys = append(f.readKeys, in.GetKey())
 	if f.err != nil {
 		return nil, f.err
@@ -40,26 +44,7 @@ func (f *fakeVecstore) Read(_ context.Context, in *vecstorepb.ReadChunkRequest, 
 	if !ok {
 		return nil, status.Error(codes.NotFound, "not found")
 	}
-	return &vecstorepb.ReadChunkResponse{Vector: v}, nil
-}
-
-func (f *fakeVecstore) Write(context.Context, *vecstorepb.WriteChunkRequest, ...grpc.CallOption) (*vecstorepb.WriteChunkResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "not used in leader tests")
-}
-func (f *fakeVecstore) Delete(context.Context, *vecstorepb.DeleteChunkRequest, ...grpc.CallOption) (*vecstorepb.DeleteChunkResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "not used in leader tests")
-}
-func (f *fakeVecstore) DeleteByPrefix(context.Context, *vecstorepb.DeleteByPrefixRequest, ...grpc.CallOption) (*vecstorepb.DeleteByPrefixResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "not used in leader tests")
-}
-func (f *fakeVecstore) Exists(context.Context, *vecstorepb.ExistsChunkRequest, ...grpc.CallOption) (*vecstorepb.ExistsChunkResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "not used in leader tests")
-}
-func (f *fakeVecstore) DiskUsage(context.Context, *vecstorepb.DiskUsageRequest, ...grpc.CallOption) (*vecstorepb.DiskUsageResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "not used in leader tests")
-}
-func (f *fakeVecstore) FlushWAL(context.Context, *vecstorepb.FlushWALRequest, ...grpc.CallOption) (*vecstorepb.FlushWALResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "not used in leader tests")
+	return &vecstorepb.EncodedVector{Value: v}, nil
 }
 
 // captureStream is a DataSyncService_PullVersionDataServer that records
@@ -214,7 +199,7 @@ func TestLeaderHandler_StreamsFullDataset(t *testing.T) {
 
 	// Vecstore holds vectors for all chunks.
 	for _, c := range []string{"c1-1", "c1-2", "c2-1"} {
-		f.vecstore.vectors[encodeVecstoreKey(kbID, c)] = []float32{1, 2, 3}
+		f.vecstore.vectors[chunkstore.EncodeKey(kbID, c)] = testSF16(0x3c00, 0x4000, 0x4200)
 	}
 
 	entries := f.pull(t, kbID, versionID)
@@ -259,15 +244,13 @@ func TestLeaderHandler_StreamsFullDataset(t *testing.T) {
 	}
 
 	// 5. Vectors: 3 entries with round-tripped payloads.
-	vecEntries := byType[pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR]
+	vecEntries := byType[pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR_FP16]
 	if len(vecEntries) != 3 {
 		t.Fatalf("expected 3 CHUNK_VECTOR entries, got %d", len(vecEntries))
 	}
 	for _, e := range vecEntries {
-		got := bytesToFloat32s(e.Payload)
-		want := []float32{1, 2, 3}
-		if len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
-			t.Errorf("vector for %s = %v, want %v", e.ChunkId, got, want)
+		if !bytes.Equal(e.Payload, testSF16(0x3c00, 0x4000, 0x4200)) {
+			t.Fatalf("wrong SF16 payload %x", e.Payload)
 		}
 	}
 
@@ -288,9 +271,9 @@ func TestLeaderHandler_StreamsFullDataset(t *testing.T) {
 		pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_DOC_FORWARD,
 		pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_DOC_FORWARD,
 		pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_DOC_FORWARD,
-		pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR,
-		pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR,
-		pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR,
+		pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR_FP16,
+		pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR_FP16,
+		pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR_FP16,
 	}
 	for i, want := range wantOrder {
 		if order[i] != want {
@@ -409,10 +392,7 @@ func TestLeaderHandler_KBPrefixIsolation(t *testing.T) {
 	}
 }
 
-// TestLeaderHandler_VecstoreNotFoundSkipped verifies that a chunk whose
-// vector was GC'd on the leader (vecstore returns NotFound) is skipped
-// rather than failing the whole stream.
-func TestLeaderHandler_VecstoreNotFoundSkipped(t *testing.T) {
+func TestLeaderHandler_MissingVectorFailsExport(t *testing.T) {
 	f := newLeaderFixture(t)
 	ctx := f.ctx
 	kbID := "kb-gc"
@@ -426,13 +406,9 @@ func TestLeaderHandler_VecstoreNotFoundSkipped(t *testing.T) {
 	if err := f.versionDoc.Write(ctx, kbID, 1, "doc-1"); err != nil {
 		t.Fatal(err)
 	}
-	// No vector in vecstore → NotFound → chunk skipped.
-
-	entries := f.pull(t, kbID, 1)
-	for _, e := range entries {
-		if e.EntryType == pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR {
-			t.Fatalf("expected no CHUNK_VECTOR entries for a GC'd chunk, got %+v", e)
-		}
+	err := f.handler.PullVersionData(&pb.PullVersionDataRequest{KnowledgeBaseId: kbID, VersionId: 1}, &captureStream{ctx: ctx})
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("missing vector: %v", err)
 	}
 }
 
@@ -488,50 +464,12 @@ func TestLeaderHandler_SendErrorAborts(t *testing.T) {
 // TestEncodeVecstoreKey verifies the vecstore key encoding matches the
 // chunkstore convention: 4-byte big-endian kbID length + kbID + chunkID.
 func TestEncodeVecstoreKey(t *testing.T) {
-	got := encodeVecstoreKey("kb", "chunk")
+	got := chunkstore.EncodeKey("kb", "chunk")
 	n := len("kb")
 	wantPrefix := []byte{byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}
 	want := append(wantPrefix, []byte("kbchunk")...)
 	if got != string(want) {
-		t.Errorf("encodeVecstoreKey = %x, want %x", got, want)
-	}
-}
-
-// TestFloat32RoundTrip verifies float32 slice → bytes → float32 slice is
-// lossless, including negative and fractional values.
-func TestFloat32RoundTrip(t *testing.T) {
-	in := []float32{0.5, -1.25, 3.0, 0.0, -0.0001, 12345.678}
-	out := bytesToFloat32s(float32sToBytes(in))
-	if len(out) != len(in) {
-		t.Fatalf("length = %d, want %d", len(out), len(in))
-	}
-	for i := range in {
-		if out[i] != in[i] {
-			t.Errorf("index %d: %v != %v", i, out[i], in[i])
-		}
-	}
-}
-
-// TestFloat32sToBytesEncoding sanity-checks the little-endian wire format.
-func TestFloat32sToBytesEncoding(t *testing.T) {
-	b := float32sToBytes([]float32{1.0})
-	if len(b) != 4 {
-		t.Fatalf("expected 4 bytes for one float32, got %d", len(b))
-	}
-	if got := binary.LittleEndian.Uint32(b); got != 0x3f800000 {
-		t.Errorf("bits = %08x, want 0x3f800000 (1.0f)", got)
-	}
-}
-
-// TestLeaderHandler_MetadataEmptyVectors verifies an empty vector payload
-// round-trips without panic (defensive: never expected in practice).
-func TestLeaderHandler_MetadataEmptyVectors(t *testing.T) {
-	b := float32sToBytes(nil)
-	if len(b) != 0 {
-		t.Errorf("empty float32 slice should serialize to 0 bytes, got %d", len(b))
-	}
-	if got := bytesToFloat32s(b); len(got) != 0 {
-		t.Errorf("expected empty deserialization, got %v", got)
+		t.Errorf("chunkstore.EncodeKey = %x, want %x", got, want)
 	}
 }
 
@@ -615,4 +553,12 @@ func TestLeaderHandler_ListedDocMissingFromDocStore(t *testing.T) {
 	if !strings.Contains(err.Error(), "no entry at or before version 3") {
 		t.Errorf("error should name the missing entry, got: %v", err)
 	}
+}
+
+func testSF16(bits ...uint16) []byte {
+	b := binary.LittleEndian.AppendUint32([]byte("SF16"), uint32(len(bits)))
+	for _, x := range bits {
+		b = binary.LittleEndian.AppendUint16(b, x)
+	}
+	return binary.LittleEndian.AppendUint32(b, crc32.Checksum(b, crc32.MakeTable(crc32.Castagnoli)))
 }

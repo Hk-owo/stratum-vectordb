@@ -1,6 +1,4 @@
-// Two-stage retrieval (§5.1): the quantized coarse pass in vecstore, then this
-// node's own answers — the serviceable check, the readiness translations, and the
-// "empty result may mean the data is still landing" disambiguation.
+// Single-stage index search and local readiness checks.
 package index
 
 import (
@@ -17,24 +15,13 @@ import (
 	"time"
 )
 
-// searchRequest builds the vector-store search request, applying the node's
-// coarse-pass budget when one is configured (docs/参考/历史/Stratum_设计文档v12.md §2.2).
-//
-// CandidateN stays unset at zero on purpose: the vector store already reads 0
-// as "use my own default" (clamp(top_k × 8, 16, 4096)), and leaving the field
-// out keeps a node that does not configure it identical on the wire to one
-// built before this knob existed.
-func (im *IndexManagerImpl) searchRequest(kbID string, versionID int64, vector []float32, topK int) *vecstorepb.SearchIndexRequest {
-	req := &vecstorepb.SearchIndexRequest{
+func searchRequest(kbID string, versionID int64, vector []float32, topK int) *vecstorepb.SearchIndexRequest {
+	return &vecstorepb.SearchIndexRequest{
 		KbId:      kbID,
 		VersionId: versionID,
 		Vector:    vector,
 		TopK:      int32(topK),
 	}
-	if im.cfg.CandidateN > 0 {
-		req.CandidateN = int32(im.cfg.CandidateN)
-	}
-	return req
 }
 
 // Search implements IndexManager.
@@ -191,7 +178,7 @@ func (im *IndexManagerImpl) searchLoaded(ctx context.Context, key indexKey, vect
 
 	var out indexedSearch
 	vecstoreStart := time.Now()
-	resp, err := im.vectorIndexClient.Search(ctx, im.searchRequest(kbID, versionID, vector, topK))
+	resp, err := im.vectorIndexClient.Search(ctx, searchRequest(kbID, versionID, vector, topK))
 	out.vecstoreDur = time.Since(vecstoreStart)
 	if err != nil {
 		// Translate the vector store's own classification rather than re-inventing it.
