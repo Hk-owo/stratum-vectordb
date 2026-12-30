@@ -175,6 +175,8 @@ func awaitDataDurable(t *testing.T, ctx context.Context, addr, kbID string, vers
 		switch resp.GetStage() {
 		case service.StageDataDurable, service.StageIndexReady:
 			return
+		case service.StageDataFailedPermanent, service.StageDeleting:
+			t.Fatalf("version %d entered terminal stage %s before reaching DATA_DURABLE", versionID, resp.GetStage())
 		}
 		if !time.Now().Before(deadline) {
 			t.Fatalf("version %d never settled its data within %s (last stage %s) before its index was requested",

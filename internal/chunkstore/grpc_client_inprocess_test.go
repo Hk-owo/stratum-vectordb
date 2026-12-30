@@ -36,6 +36,7 @@ type fakeChunkStorageService struct {
 
 	mu      sync.Mutex
 	vectors map[string][]float32
+	encoded map[string][]byte
 	writes  int
 	flushes int
 
@@ -49,7 +50,23 @@ type fakeChunkStorageService struct {
 }
 
 func newFakeChunkStorageService() *fakeChunkStorageService {
-	return &fakeChunkStorageService{vectors: make(map[string][]float32)}
+	return &fakeChunkStorageService{
+		vectors: make(map[string][]float32),
+		encoded: make(map[string][]byte),
+	}
+}
+
+func (s *fakeChunkStorageService) WriteEncoded(_ context.Context, req *vecstorepb.WriteEncodedRequest) (*vecstorepb.WriteChunkResponse, error) {
+	if s.writeErr != nil {
+		return nil, s.writeErr
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	val := make([]byte, len(req.GetValue()))
+	copy(val, req.GetValue())
+	s.encoded[string(req.GetKey())] = val
+	s.writes++
+	return &vecstorepb.WriteChunkResponse{}, nil
 }
 
 func (s *fakeChunkStorageService) Write(_ context.Context, req *vecstorepb.WriteChunkRequest) (*vecstorepb.WriteChunkResponse, error) {

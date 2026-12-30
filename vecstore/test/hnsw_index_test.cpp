@@ -1316,6 +1316,32 @@ TEST_F(HNSWVectorIndexTest, IVFAutoTrainingSize) {
   EXPECT_NE(dynamic_cast<faiss::IndexHNSWFlat*>(ivf->quantizer), nullptr);
 }
 
+TEST_F(HNSWVectorIndexTest, IVFFP16ExtremeNonCosineVectorsRemainSearchable) {
+  QuantizerConfig cfg;
+  cfg.type = QuantizerType::kFP16;
+  cfg.ivf_hnsw = true;
+  cfg.nlist = 1;
+  cfg.nprobe = 1;
+
+  std::vector<ChunkVector> chunks;
+  chunks.reserve(41);
+  for (int i = 0; i < 40; ++i) {
+    chunks.push_back({"pos_" + std::to_string(i), {65504.0f, 0.0f}});
+  }
+  chunks.push_back({"neg_extreme", {-65504.0f, 0.0f}});
+
+  for (auto metric : {MetricType::EUCLIDEAN, MetricType::INNER_PRODUCT}) {
+    HNSWVectorIndex idx(cfg);
+    ASSERT_TRUE(idx.Build(chunks, metric).ok());
+    ASSERT_TRUE(idx.Save(save_path_).ok());
+
+    auto res = idx.Search({-65504.0f, 0.0f}, 1);
+    ASSERT_TRUE(res.ok()) << res.status();
+    ASSERT_EQ(res->size(), 1u);
+    EXPECT_EQ((*res)[0].chunk_id, "neg_extreme");
+  }
+}
+
 }  // namespace
 }  // namespace vecstore
 }  // namespace stratum

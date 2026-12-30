@@ -86,7 +86,7 @@ const defaultCandidateTimeout = 15 * time.Second
 // write that was about to land.
 //
 // The default for CoordinatorDispatcherConfig.CandidateTimeoutPerDoc.
-const candidateTimeoutPerDoc = 50 * time.Millisecond
+const candidateTimeoutPerDoc = 150 * time.Millisecond
 
 // maxCandidateTimeout caps a scaled budget so a very large batch cannot hold one
 // candidate indefinitely. Batches are bounded by the 4 MiB gRPC message limit

@@ -531,8 +531,11 @@ absl::Status HNSWVectorIndex::TrainIVFLocked(int hint) {
   coarse->hnsw.efSearch = kEfSearch;
   using SQ = faiss::ScalarQuantizer;
   const auto qt = config_.type == QuantizerType::kSQ8 ? SQ::QT_8bit : SQ::QT_fp16;
-  auto ivf =
-      std::make_unique<faiss::IndexIVFScalarQuantizer>(coarse.get(), dim_, lists, qt, metric);
+  // Non-COSINE vectors near +/-65504 can produce residuals outside FP16 range
+  // (up to +/-131008), which Faiss encodes as +/-inf and drops from results.
+  const bool by_residual = qt != SQ::QT_fp16;
+  auto ivf = std::make_unique<faiss::IndexIVFScalarQuantizer>(coarse.get(), dim_, lists, qt, metric,
+                                                              by_residual);
   ivf->own_fields = true;
   ivf->quantizer = coarse.release();
   ivf->nprobe =
