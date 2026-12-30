@@ -124,22 +124,9 @@ enum MetricTypeProto {
 
 // QuantizerTypeProto selects the in-memory payload. Quantized indexes return approximate scores.
 enum QuantizerTypeProto {
-  QUANTIZER_OFF = 0;
-  QUANTIZER_SQ8 = 1;      // 8-bit scalar quantization
-  QUANTIZER_SQ_BF16 = 2;  // bfloat16 scalar quantization
-  QUANTIZER_SQ_FP16 = 3;  // fp16 scalar quantization
-  QUANTIZER_PQ = 4;       // product quantization
-
-  // Graph-free variants (docs/参考/历史/Stratum_设计文档v13.md §8.6a). Same quantization, no
-  // HNSW graph: search degrades to a full scan of the quantized codes, which
-  // for a cold version is a good trade — the graph is what dominates both the
-  // memory footprint and the build time, and a cold version's index may never
-  // be queried at all. Hot versions keep the graph.
-  QUANTIZER_OFF_FLAT = 5;      // full precision, no graph
-  QUANTIZER_SQ8_FLAT = 6;      // 8-bit scalar quantization, no graph
-  QUANTIZER_SQ_BF16_FLAT = 7;  // bfloat16 scalar quantization, no graph
-  QUANTIZER_SQ_FP16_FLAT = 8;  // fp16 scalar quantization, no graph
-  QUANTIZER_PQ_FLAT = 9;       // product quantization, no graph
+  QUANTIZER_FP16 = 0;
+  QUANTIZER_SQ8 = 1;
+  reserved 2 to 9;
 }
 
 message BuildIndexRequest {
@@ -149,9 +136,9 @@ message BuildIndexRequest {
   MetricTypeProto metric = 4;
   // Quantizer selection. KB-level and immutable after knowledge-base
   // creation; per-version indexes each carry their own trained quantizer.
-  QuantizerTypeProto quantizer = 5;  // default QUANTIZER_OFF
-  int32 pq_m = 6;                    // PQ sub-vectors; must divide dim; PQ only
-  int32 pq_nbits = 7;                // PQ bits per sub-quantizer; 0 = default 8
+  QuantizerTypeProto quantizer = 5;
+  reserved 6, 7;
+  bool graph_free = 12;
   bool ivf_hnsw = 8;
   int64 expected_total = 9; // unique vectors, hint only
   int32 nlist = 10; // zero selects auto

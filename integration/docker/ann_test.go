@@ -58,17 +58,13 @@ func TestANN(t *testing.T) {
 		id := strconv.Itoa(i)
 		docs[i] = docUnit{id: id, content: id}
 	}
-	for _, name := range splitEnv("STRATUM_ANN_TYPES", "OFF,SQ8,SQ_FP16,SQ_BF16,PQ") {
+	for _, name := range splitEnv("STRATUM_ANN_TYPES", "FP16,SQ8") {
 		code, ok := pb.QuantizerType_value["QUANTIZER_"+name]
 		if !ok {
 			t.Fatalf("unknown quantizer %s", name)
 		}
 		req := newKBRequest("ann")
 		req.Quantizer = pb.QuantizerType(code)
-		if name == "PQ" {
-			req.PqM = 5
-			req.PqNbits = 8
-		}
 		created, err := kb.CreateKnowledgeBase(ctx, req)
 		if err != nil {
 			t.Fatal(err)

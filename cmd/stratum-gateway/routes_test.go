@@ -320,3 +320,27 @@ func TestGatewayRoutesValidationAndUpstreamErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateKBQuantizerJSON(t *testing.T) {
+	for _, tc := range []struct {
+		body    string
+		want    pb.QuantizerType
+		invalid bool
+	}{
+		{`{}`, pb.QuantizerType_QUANTIZER_FP16, false},
+		{`{"quantizer":"QUANTIZER_FP16"}`, pb.QuantizerType_QUANTIZER_FP16, false},
+		{`{"quantizer":"QUANTIZER_SQ8"}`, pb.QuantizerType_QUANTIZER_SQ8, false},
+		{`{"quantizer":"QUANTIZER_INVALID"}`, 0, true},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/api/knowledge-bases", strings.NewReader(tc.body))
+		var req pb.CreateKnowledgeBaseRequest
+		err := readBody(r, &req)
+		if tc.invalid {
+			if status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("expected invalid enum, got %v", err)
+			}
+		} else if err != nil || req.Quantizer != tc.want {
+			t.Fatalf("%s: %v, %v", tc.body, req.Quantizer, err)
+		}
+	}
+}

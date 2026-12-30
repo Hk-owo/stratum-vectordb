@@ -297,7 +297,7 @@ func TestRemoteRaftNode_ProposalOutcomeCarriesVersionIDs(t *testing.T) {
 // TestRemoteRaftNode_ReadsKnowledgeBaseMetadata is the mapping that matters most
 // for correctness: the index build forwards this quantizer configuration to the
 // vecstore, so a field dropped on the way back would silently produce a
-// full-precision index where a quantized one was asked for.
+// wrong encoding.
 func TestRemoteRaftNode_ReadsKnowledgeBaseMetadata(t *testing.T) {
 	control := &fakeControlNode{kbInfo: &pb.KnowledgeBaseInfo{
 		KnowledgeBaseId:  "kb-1",
@@ -306,9 +306,7 @@ func TestRemoteRaftNode_ReadsKnowledgeBaseMetadata(t *testing.T) {
 		ChunkOverlapSize: 64,
 		IndexType:        pb.IndexType_INDEX_TYPE_HNSW,
 		Similarity:       pb.Similarity_SIMILARITY_EUCLIDEAN,
-		Quantizer:        pb.QuantizerType_QUANTIZER_PQ,
-		PqM:              96,
-		PqNbits:          8,
+		Quantizer:        pb.QuantizerType_QUANTIZER_SQ8,
 		EmbedConfig:      &pb.EmbedConfig{ServiceAddr: "http://embed:8080", ModelId: "m-1"},
 		ActiveVersionId:  12,
 		Status:           pb.KBStatus_KB_STATUS_ACTIVE,
@@ -329,9 +327,8 @@ func TestRemoteRaftNode_ReadsKnowledgeBaseMetadata(t *testing.T) {
 	if kb.IndexType != "HNSW" || kb.Similarity != "EUCLIDEAN" {
 		t.Errorf("index = (%q, %q), want (HNSW, EUCLIDEAN)", kb.IndexType, kb.Similarity)
 	}
-	if kb.QuantizerType != "PQ" || kb.QuantizerPQM != 96 || kb.QuantizerPQNBits != 8 {
-		t.Errorf("quantizer = (%q, %d, %d), want (PQ, 96, 8)",
-			kb.QuantizerType, kb.QuantizerPQM, kb.QuantizerPQNBits)
+	if kb.QuantizerType != "SQ8" {
+		t.Errorf("quantizer = %q, want SQ8", kb.QuantizerType)
 	}
 	if kb.EmbedConfig.ServiceAddr != "http://embed:8080" || kb.EmbedConfig.ModelID != "m-1" {
 		t.Errorf("embed config = %+v", kb.EmbedConfig)

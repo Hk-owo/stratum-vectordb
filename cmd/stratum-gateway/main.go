@@ -540,7 +540,12 @@ func readBody(r *http.Request, m proto.Message) error {
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil
 	}
-	if err := unmarshalOpts.Unmarshal(body, m); err != nil {
+	opts := unmarshalOpts
+	if _, create := m.(*pb.CreateKnowledgeBaseRequest); create {
+		// A discarded enum name would silently create an immutable FP16 index.
+		opts.DiscardUnknown = false
+	}
+	if err := opts.Unmarshal(body, m); err != nil {
 		return status.Error(codes.InvalidArgument, "invalid JSON body: "+err.Error())
 	}
 	return nil

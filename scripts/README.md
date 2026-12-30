@@ -275,7 +275,7 @@ scripts/ops/query.sh kb-xxx --text "…" --top-k 5
 
 ### 枚举与字段：为什么要发 proto 全名
 
-控制台用 **protojson（且 `DiscardUnknown`）** 解析请求体，枚举字段只认 proto 全名
+建库接口严格校验字段和枚举名，量化器可选 `FP16`（默认）或 `SQ8`。其余使用 `DiscardUnknown` 的 protojson 接口中，枚举字段只认 proto 全名
 （`CHANGE_OP_UPDATE`、`AGGREGATION_METHOD_MAX`）或数字。写简名（`UPDATE`、`MAX`）**不会
 报错，而是被静默丢弃、退回零值**——于是 `UPDATE` 变成 `ADD`、`MAX` 变成 `MEDIAN`，接口
 还返回成功。所以：

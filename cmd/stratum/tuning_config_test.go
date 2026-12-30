@@ -261,7 +261,6 @@ storage:
   pebble_cache_mb: 128
 index_manager:
   version_view_memory_mb: 256
-  default_quantizer: "SQ8"
 `))
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
@@ -271,9 +270,6 @@ index_manager:
 	}
 	if cfg.IndexVersionViewMemoryMB != 256 {
 		t.Errorf("IndexVersionViewMemoryMB = %d, want 256", cfg.IndexVersionViewMemoryMB)
-	}
-	if cfg.IndexDefaultQuantizer != "SQ8" {
-		t.Errorf("IndexDefaultQuantizer = %q, want SQ8", cfg.IndexDefaultQuantizer)
 	}
 }
 

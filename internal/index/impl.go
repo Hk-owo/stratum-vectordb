@@ -166,9 +166,7 @@ type IndexManagerConfig struct {
 	// +8%~+16% 的候选覆盖 —— 因为新码本用上了增长后的语料（训练样本量）。语料越大
 	// 这份收益越大。
 	//
-	// 只对需要训练的量化类型生效（SQ8 学 per-dim range、PQ 学 k-means centroids）；
-	// SQ_FP16 / SQ_BF16 是纯位截断（免训练），OFF 根本没有码本 —— 见
-	// quantizerNeedsTraining，那三类实测的漂移代价恰为 0，对它们重建是纯开销。
+	// SQ8 trains per-dimension ranges. IVF trains centroids for either encoding.
 	//
 	// MaxCodebookDriftRatio <= 0 取 DefaultMaxCodebookDriftRatio；>= 1.0 实际上
 	// 不会触发（等价于关闭该判据）。MaxCodebookAppends <= 0 取
@@ -364,7 +362,7 @@ type IndexManagerImpl struct {
 	// kbMetaGetter, when set, supplies the KB metadata (from the Raft
 	// state machine via cmd/stratum/main.go wiring) so async builds can
 	// forward the KB-level quantizer config to the vecstore. Nil means the
-	// default (full precision / OFF) is used for every build.
+	// default FP16 encoding is used for every build.
 	kbMetaGetter func(ctx context.Context, kbID string) (types.KnowledgeBaseMeta, error)
 
 	// versionParent, when set, returns versionID's parent version (0 when it

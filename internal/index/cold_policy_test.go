@@ -143,8 +143,9 @@ func TestIndexManager_ColdShapeIsChosenAtBuildTime(t *testing.T) {
 
 	vc.mu.Lock()
 	quantizer := vc.lastBuildQuantizer
+	graphFree := vc.lastBuildRequest.GetGraphFree()
 	vc.mu.Unlock()
-	if quantizer != vecstorepb.QuantizerTypeProto_QUANTIZER_OFF_FLAT {
+	if quantizer != vecstorepb.QuantizerTypeProto_QUANTIZER_FP16 || !graphFree {
 		t.Fatalf("a build of a cold version must ask for the graph-free variant, got %v", quantizer)
 	}
 

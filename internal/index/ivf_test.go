@@ -39,9 +39,9 @@ func TestIVFPolicyAndSidecar(t *testing.T) {
 		}
 	}
 	gcArtifact(t, dir, "kb", 1, append(gcHeader(), "shape ivf_hnsw", "trained 10000 1"), nil)
-	needed, _, _ := im.codebookRefreshNeeded(ctx, "kb", 2, vecstorepb.QuantizerTypeProto_QUANTIZER_OFF, 0, 13000)
+	needed, _, _ := im.codebookRefreshNeeded(ctx, "kb", 2, vecstorepb.QuantizerTypeProto_QUANTIZER_FP16, 13000)
 	if !needed {
-		t.Fatal("IVF-Flat centroids must retrain even with quantization off")
+		t.Fatal("IVF centroids must retrain with FP16")
 	}
 	im.cfg.IVFThresholdChunks = 0
 	if im.chooseShape(ctx, "kb", 2, "AUTO", 20000, false) != shapeHNSW {
@@ -129,24 +129,14 @@ func TestIVFDeletionOnlyAndShapeBoundary(t *testing.T) {
 func TestRefreshRequiresTrainingSamples(t *testing.T) {
 	im := newGCCollectManager(t, IndexManagerConfig{IndexDataDir: t.TempDir(), IVFLists: 1}, WithVersionParentGetter(func(context.Context, string, int64) (int64, error) { return 1, nil }))
 	defer im.Close()
-	for _, tc := range []struct {
-		shape string
-		q     vecstorepb.QuantizerTypeProto
-		bits  int32
-		floor int
-	}{
-		{"shape ivf_hnsw", vecstorepb.QuantizerTypeProto_QUANTIZER_OFF, 6, 39},
-		{"shape ivf_hnsw", vecstorepb.QuantizerTypeProto_QUANTIZER_PQ, 6, 64},
-		{"graph_free 1", vecstorepb.QuantizerTypeProto_QUANTIZER_PQ_FLAT, 6, 64},
-		{"graph_free 1", vecstorepb.QuantizerTypeProto_QUANTIZER_PQ_FLAT, 0, 256},
-	} {
+	for _, q := range []vecstorepb.QuantizerTypeProto{vecstorepb.QuantizerTypeProto_QUANTIZER_FP16, vecstorepb.QuantizerTypeProto_QUANTIZER_SQ8} {
 		for _, baseline := range []string{"trained 0 0", "trained 5000 999", "trained 5000 0"} {
-			gcArtifact(t, im.cfg.IndexDataDir, "kb", 1, append(gcHeader(), tc.shape, baseline), nil)
-			for _, n := range []int{tc.floor - 1, tc.floor} {
-				needed, _, _ := im.codebookRefreshNeeded(context.Background(), "kb", 2, tc.q, tc.bits, n)
-				want := n == tc.floor && (baseline != "trained 5000 0" || tc.shape == "shape ivf_hnsw")
+			gcArtifact(t, im.cfg.IndexDataDir, "kb", 1, append(gcHeader(), "shape ivf_hnsw", baseline), nil)
+			for _, n := range []int{38, 39} {
+				needed, _, _ := im.codebookRefreshNeeded(context.Background(), "kb", 2, q, n)
+				want := n == 39
 				if needed != want {
-					t.Errorf("%v %s n=%d refresh=%v", tc, baseline, n, needed)
+					t.Errorf("%v %s n=%d refresh=%v", q, baseline, n, needed)
 				}
 			}
 		}
@@ -155,32 +145,14 @@ func TestRefreshRequiresTrainingSamples(t *testing.T) {
 
 func TestIVFIndependentSmallRebuild(t *testing.T) {
 	im := newIndexManagerWithData(t, WithKBMetaGetter(func(context.Context, string) (types.KnowledgeBaseMeta, error) {
-		return types.KnowledgeBaseMeta{IndexType: "IVF", QuantizerType: "PQ", QuantizerPQNBits: 8, QuantizerPQM: 1}, nil
+		return types.KnowledgeBaseMeta{IndexType: "IVF", QuantizerType: "SQ8"}, nil
 	}))
 	defer im.Close()
 	if _, err := im.buildWithRetry("kb", 2, false); err != nil {
 		t.Fatal(err)
 	}
 	r := im.vectorIndexClient.(*mockVectorIndexClient).lastBuildRequest
-	if r.GetIvfHnsw() || r.GetQuantizer() != vecstorepb.QuantizerTypeProto_QUANTIZER_OFF_FLAT {
-		t.Fatalf("expected exact FLAT fallback: %v", r)
-	}
-}
-
-func TestAutoPQFlatFallbackReshape(t *testing.T) {
-	dir := t.TempDir()
-	im := newGCCollectManager(t, IndexManagerConfig{IndexDataDir: dir, IVFThresholdChunks: 10000, IVFLists: 64}, WithKBMetaGetter(func(context.Context, string) (types.KnowledgeBaseMeta, error) {
-		return types.KnowledgeBaseMeta{IndexType: "AUTO", QuantizerType: "PQ", QuantizerPQNBits: 14}, nil
-	}))
-	defer im.Close()
-	ids := make([]string, 1<<14)
-	for i := range ids {
-		ids[i] = gcChunkID(i)
-	}
-	for _, n := range []int{10000, 16383, 16384} {
-		gcArtifact(t, dir, "kb", 1, append(gcHeader(), "graph_free 1"), ids[:n])
-		if got := im.canReshape(context.Background(), indexKey{"kb", 1}); got != (n >= 1<<14) {
-			t.Fatalf("n=%d canReshape=%v", n, got)
-		}
+	if r.GetIvfHnsw() || !r.GetGraphFree() || r.GetQuantizer() != vecstorepb.QuantizerTypeProto_QUANTIZER_SQ8 {
+		t.Fatalf("expected SQ8 FLAT fallback: %v", r)
 	}
 }

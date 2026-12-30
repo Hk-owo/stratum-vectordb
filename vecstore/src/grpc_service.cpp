@@ -106,51 +106,6 @@ MetricType FromProtoMetric(::vecstore::MetricTypeProto proto_metric) {
   }
 }
 
-QuantizerConfig FromProtoQuantizer(::vecstore::QuantizerTypeProto proto_quantizer, int pq_m,
-                                   int pq_nbits) {
-  QuantizerConfig cfg;
-  switch (proto_quantizer) {
-    case ::vecstore::QUANTIZER_SQ8:
-      cfg.type = QuantizerType::kSQ8;
-      break;
-    case ::vecstore::QUANTIZER_SQ_BF16:
-      cfg.type = QuantizerType::kSQBF16;
-      break;
-    case ::vecstore::QUANTIZER_SQ_FP16:
-      cfg.type = QuantizerType::kSQFP16;
-      break;
-    case ::vecstore::QUANTIZER_PQ:
-      cfg.type = QuantizerType::kPQ;
-      break;
-    case ::vecstore::QUANTIZER_OFF_FLAT:
-      cfg.type = QuantizerType::kOffFlat;
-      break;
-    case ::vecstore::QUANTIZER_SQ8_FLAT:
-      cfg.type = QuantizerType::kSQ8Flat;
-      break;
-    case ::vecstore::QUANTIZER_SQ_BF16_FLAT:
-      cfg.type = QuantizerType::kSQBF16Flat;
-      break;
-    case ::vecstore::QUANTIZER_SQ_FP16_FLAT:
-      cfg.type = QuantizerType::kSQFP16Flat;
-      break;
-    case ::vecstore::QUANTIZER_PQ_FLAT:
-      cfg.type = QuantizerType::kPQFlat;
-      break;
-    case ::vecstore::QUANTIZER_OFF:
-    default:
-      cfg.type = QuantizerType::kOff;
-      break;
-  }
-  if (pq_m > 0) {
-    cfg.pq_m = pq_m;
-  }
-  if (pq_nbits > 0) {
-    cfg.pq_nbits = pq_nbits;
-  }
-  return cfg;
-}
-
 constexpr int kMaxCandidates = 4096;
 // ClampTopK bounds the result count, keeping 0 as "no results" rather than
 // promoting it to 1.
@@ -432,8 +387,20 @@ grpc::Status VectorIndexServiceImpl::Build(grpc::ServerContext* context,
     }
 
     IndexKey key{request->kb_id(), request->version_id()};
-    QuantizerConfig config =
-        FromProtoQuantizer(request->quantizer(), request->pq_m(), request->pq_nbits());
+    QuantizerConfig config;
+    switch (request->quantizer()) {
+      case ::vecstore::QUANTIZER_FP16:
+        config.type = QuantizerType::kFP16;
+        break;
+      case ::vecstore::QUANTIZER_SQ8:
+        config.type = QuantizerType::kSQ8;
+        break;
+      default:
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "unsupported quantizer");
+    }
+    config.graph_free = request->graph_free();
+    if (config.graph_free && request->ivf_hnsw())
+      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "IVF requires a centroid graph");
     config.ivf_hnsw = request->ivf_hnsw();
     config.expected_total = request->expected_total();
     config.nlist = request->nlist();

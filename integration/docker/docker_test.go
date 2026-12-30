@@ -251,23 +251,18 @@ func newKBRequest(label string) *pb.CreateKnowledgeBaseRequest {
 // stressQuantizer is the quantizer the measurement cases (stress_test.go,
 // datavolume_test.go) build their knowledge base with.
 //
-// Default OFF: full precision, single-stage search. STRATUM_T4_QUANTIZER names
-// one of the §2.4 variants so the same case can be run against a quantized
-// knowledge base and the two runs compared — that comparison is the point
-// (quantization changes both memory and score accuracy), and it has to use one
-// harness, one cluster and one query generator to mean anything.
-func stressQuantizer() pb.QuantizerType {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("STRATUM_T4_QUANTIZER"))) {
-	case "sq8":
+// FP16 is the default. SQ8 uses the same workload.
+func stressQuantizer(t *testing.T) pb.QuantizerType {
+	t.Helper()
+	v := strings.TrimSpace(os.Getenv("STRATUM_T4_QUANTIZER"))
+	switch strings.ToUpper(v) {
+	case "SQ8":
 		return pb.QuantizerType_QUANTIZER_SQ8
-	case "sq_fp16":
-		return pb.QuantizerType_QUANTIZER_SQ_FP16
-	case "sq_bf16":
-		return pb.QuantizerType_QUANTIZER_SQ_BF16
-	case "pq":
-		return pb.QuantizerType_QUANTIZER_PQ
+	case "", "FP16":
+		return pb.QuantizerType_QUANTIZER_FP16
 	default:
-		return pb.QuantizerType_QUANTIZER_OFF
+		t.Fatalf("unsupported STRATUM_T4_QUANTIZER %q", v)
+		return 0
 	}
 }
 
@@ -322,10 +317,6 @@ func createStressKB(t *testing.T, ctx context.Context, addr, label string, q pb.
 	replicas := stressReplicaIDs(t, ctx)
 	req := newKBRequest(label)
 	req.Quantizer = q
-	if q == pb.QuantizerType_QUANTIZER_PQ {
-		req.PqM = 96 // d=768 → 96 sub-vectors of 8 dims
-		req.PqNbits = 8
-	}
 	if len(replicas) > 0 {
 		req.StorageReplicaIds = replicas
 	}
@@ -343,7 +334,7 @@ func createStressKB(t *testing.T, ctx context.Context, addr, label string, q pb.
 	kbID := resp.GetKnowledgeBaseId()
 	if len(replicas) > 0 {
 		t.Logf("created measurement KB %s (quantizer=%v, replicas=%v)", kbID, q, replicas)
-	} else if q != pb.QuantizerType_QUANTIZER_OFF {
+	} else if q != pb.QuantizerType_QUANTIZER_FP16 {
 		t.Logf("measuring with quantizer %v, KB %s", q, kbID)
 	}
 	return kbID, replicas
@@ -356,8 +347,8 @@ func createStressKB(t *testing.T, ctx context.Context, addr, label string, q pb.
 // requested quantizer and replica placement (3 replicas on a 3+5 cluster).
 func measurementKB(t *testing.T, ctx context.Context, addr, label, probeKB string) string {
 	t.Helper()
-	q := stressQuantizer()
-	if q == pb.QuantizerType_QUANTIZER_OFF && len(stressReplicaIDs(t, ctx)) == 0 {
+	q := stressQuantizer(t)
+	if q == pb.QuantizerType_QUANTIZER_FP16 && len(stressReplicaIDs(t, ctx)) == 0 {
 		return probeKB
 	}
 	kbID, _ := createStressKB(t, ctx, addr, label, q)

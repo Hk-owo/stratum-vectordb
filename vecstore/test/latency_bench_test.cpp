@@ -85,7 +85,7 @@ void Measure(const char* name, const QuantizerConfig& cfg, const std::string& sa
   std::fflush(stdout);
 }
 
-TEST(LatencyBenchmark, DISABLED_CompareQueryLatencyQuantizedVsOff) {
+TEST(LatencyBenchmark, DISABLED_CompareQueryLatencyFP16AndSQ8) {
   std::mt19937 rng(20260905);
   auto chunks = MakeCorpus(&rng);
   std::vector<std::vector<float>> queries;
@@ -100,26 +100,13 @@ TEST(LatencyBenchmark, DISABLED_CompareQueryLatencyQuantizedVsOff) {
   fs::create_directories(root);
   std::printf("latency,type,avg_ms_per_query,n_queries,empty_results\n");
 
-  QuantizerConfig off;
-  off.type = QuantizerType::kOff;
-  Measure("OFF-Flat", off, (root / "off.bin").string(), chunks, queries);
-
   QuantizerConfig sq8;
   sq8.type = QuantizerType::kSQ8;
   Measure("SQ8", sq8, (root / "sq8.bin").string(), chunks, queries);
 
-  QuantizerConfig bf16;
-  bf16.type = QuantizerType::kSQBF16;
-  Measure("SQ_BF16", bf16, (root / "bf16.bin").string(), chunks, queries);
-
   QuantizerConfig fp16;
-  fp16.type = QuantizerType::kSQFP16;
-  Measure("SQ_FP16", fp16, (root / "fp16.bin").string(), chunks, queries);
-
-  QuantizerConfig pq;
-  pq.type = QuantizerType::kPQ;
-  pq.pq_m = 16;  // divides kDim=64
-  Measure("PQ(m16,b8)", pq, (root / "pq.bin").string(), chunks, queries);
+  fp16.type = QuantizerType::kFP16;
+  Measure("FP16", fp16, (root / "fp16.bin").string(), chunks, queries);
 
   fs::remove_all(root);
 }

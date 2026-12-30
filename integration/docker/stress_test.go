@@ -662,7 +662,7 @@ func TestT4_GCPressure(t *testing.T) {
 	kbID := probeKB
 	replicaIDs := stressReplicaIDs(t, ctx)
 	if len(replicaIDs) > 0 {
-		kbID, _ = createStressKB(t, ctx, leaderAddr, "stress-gc", pb.QuantizerType_QUANTIZER_OFF)
+		kbID, _ = createStressKB(t, ctx, leaderAddr, "stress-gc", pb.QuantizerType_QUANTIZER_FP16)
 	}
 	docCount := stressDocs()
 	deletePct := stressDeletePercent()
@@ -789,7 +789,7 @@ func TestT4_MultiVersionEviction(t *testing.T) {
 	leaderAddr := nodeAddrs[leaderIdx]
 	kbID := probeKB
 	if len(stressReplicaIDs(t, ctx)) > 0 {
-		kbID, _ = createStressKB(t, ctx, leaderAddr, "stress-evict", pb.QuantizerType_QUANTIZER_OFF)
+		kbID, _ = createStressKB(t, ctx, leaderAddr, "stress-evict", pb.QuantizerType_QUANTIZER_FP16)
 	}
 	versions := stressVersions()
 	perVersion := stressDocs() / versions

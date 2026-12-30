@@ -90,11 +90,8 @@ api_post_raw() {
   fi
 }
 
-# ---------- 枚举名 ----------# gateway 用 protojson（且 DiscardUnknown）解析请求体：枚举字段只认 proto 全名
-# （如 CHANGE_OP_UPDATE）或数字。写简名（UPDATE）不会报错，而是**被静默丢弃、
-# 退回零值**——UPDATE 变 ADD、MAX 变 MEDIAN 就是这么发生的，而且结果看起来
-# 完全正常。所以凡是要发枚举的脚本都从这里取全名：写错的值直接报错退出，
-# 而不是发出去变成另一个语义。
+# 枚举字段统一转换为 proto 全名。部分接口会丢弃未知枚举名。
+# 比如 UPDATE 可能退回 ADD。所有脚本发送前先校验并转换，防止选择错误。
 proto_enum() {
   local kind="$1" value="$2" upper
   upper="$(printf '%s' "$value" | tr '[:lower:]-' '[:upper:]_')"
@@ -105,11 +102,8 @@ proto_enum() {
     similarity:COSINE|similarity:SIMILARITY_COSINE)           echo "SIMILARITY_COSINE" ;;
     similarity:EUCLIDEAN|similarity:SIMILARITY_EUCLIDEAN)     echo "SIMILARITY_EUCLIDEAN" ;;
     similarity:INNER_PRODUCT|similarity:SIMILARITY_INNER_PRODUCT) echo "SIMILARITY_INNER_PRODUCT" ;;
-    quantizer:OFF|quantizer:QUANTIZER_OFF)                    echo "QUANTIZER_OFF" ;;
+    quantizer:FP16|quantizer:QUANTIZER_FP16)                    echo "QUANTIZER_FP16" ;;
     quantizer:SQ8|quantizer:QUANTIZER_SQ8)                    echo "QUANTIZER_SQ8" ;;
-    quantizer:SQ_BF16|quantizer:QUANTIZER_SQ_BF16)            echo "QUANTIZER_SQ_BF16" ;;
-    quantizer:SQ_FP16|quantizer:QUANTIZER_SQ_FP16)            echo "QUANTIZER_SQ_FP16" ;;
-    quantizer:PQ|quantizer:QUANTIZER_PQ)                      echo "QUANTIZER_PQ" ;;
     aggregation:MEDIAN|aggregation:MEAN|aggregation:MAX)      echo "AGGREGATION_METHOD_$upper" ;;
     aggregation:AGGREGATION_METHOD_MEDIAN|aggregation:AGGREGATION_METHOD_MEAN|aggregation:AGGREGATION_METHOD_MAX) echo "$upper" ;;
     change_op:ADD|change_op:UPDATE|change_op:DELETE)          echo "CHANGE_OP_$upper" ;;
@@ -128,7 +122,7 @@ proto_enum_values() {
   case "$1" in
     index_type)  echo "HNSW / IVF / FLAT" ;;
     similarity)  echo "COSINE / EUCLIDEAN / INNER_PRODUCT" ;;
-    quantizer)   echo "OFF / SQ8 / SQ_BF16 / SQ_FP16 / PQ" ;;
+    quantizer)   echo "FP16 / SQ8" ;;
     aggregation) echo "MEDIAN / MEAN / MAX" ;;
     change_op)   echo "ADD / UPDATE / DELETE" ;;
     delete_mode) echo "subtree / single / ancestors" ;;

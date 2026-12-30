@@ -124,7 +124,6 @@ DEFAULT_TEMPLATE = {
         # 内存字节阈值；0 = 不换出（建议按节点 RAM 40%–50% 核算）。
         "memory_threshold_mb": 2048,
         "version_view_memory_mb": 256,
-        "default_quantizer": "SQ8",
         "standby_failover_grace_ms": 60000,
         "standby_recovery_gc_grace_ms": 120000,
         "load_wait_timeout_ms": 5000,

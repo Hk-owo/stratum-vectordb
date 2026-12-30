@@ -1,9 +1,4 @@
-// HNSWVectorIndex is the real VectorIndex implementation, backed by a
-// Faiss HNSW index whose vector storage is selected by QuantizerConfig:
-//   - kOff:  faiss::IndexHNSWFlat (float32 payloads) — the historical
-//            behavior, exact single-stage search;
-//   - SQ/PQ: faiss::IndexHNSWSQ / IndexHNSWPQ (quantized codes inside the
-//            HNSW structure). Search returns approximate scores directly.
+// HNSW, graph-free and IVF indexes use FP16 or SQ8 scalar codes.
 //
 // Concurrency model (docs/参考/历史/Stratum_设计文档v12.md 2.6): every instance carries an
 // explicit LifecycleState and a per-instance std::shared_mutex. Read
@@ -72,9 +67,6 @@ enum class LifecycleState {
 //     convention holds across all three metrics.
 class HNSWVectorIndex : public VectorIndex {
  public:
-  // Default constructor keeps the historical full-precision (kOff)
-  // behavior. Pass an explicit QuantizerConfig to build quantized
-  // coarse-retriever indexes.
   HNSWVectorIndex();
   explicit HNSWVectorIndex(QuantizerConfig config);
   ~HNSWVectorIndex() override = default;
@@ -95,9 +87,7 @@ class HNSWVectorIndex : public VectorIndex {
 
   // EstimatedMemoryBytes reports the index's in-memory footprint estimate
   // (bytes) to the Go IndexManager's LRU byte accounting via the
-  // Build/AddChunks RPC responses (docs/参考/历史/Stratum_设计文档v12.md 3.3, coarse-
-  // retriever basis: graph edges + quantized codes for SQ/PQ, float32
-  // payload otherwise). Approximate is fine; monotone in ntotal required.
+  // Build/AddChunks RPC responses.
   int64_t EstimatedMemoryBytes() const override;
 
   // MatchesConfig reports whether this index was built with config; a

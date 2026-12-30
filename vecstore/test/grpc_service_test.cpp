@@ -462,6 +462,16 @@ TEST_F(GrpcServiceTest, VectorIndexDropReleasesTheResidentIndex) {
   ASSERT_GT(restored_resp.results_size(), 0);
 }
 
+TEST_F(GrpcServiceTest, RejectsUnsupportedQuantizer) {
+  ::vecstore::BuildIndexRequest req;
+  req.set_kb_id("kb");
+  req.set_version_id(1);
+  req.set_quantizer(static_cast<::vecstore::QuantizerTypeProto>(42));
+  ::vecstore::BuildIndexResponse resp;
+  grpc::ClientContext ctx;
+  EXPECT_EQ(index_stub_->Build(&ctx, req, &resp).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+}
+
 TEST_F(GrpcServiceTest, SQ8SearchWithEmptyChunkStore) {
   const std::string kb_id = "kb-quant-e2e";
   constexpr int kDim = 16;
@@ -774,7 +784,7 @@ TEST_F(GrpcServiceTest, ConcurrentReshapeDoesNotFreeTheIndexBeingSearched) {
 
   // Reshape under the searcher: every iteration replaces the resident object.
   for (int i = 0; i < 60; ++i) {
-    if (!build(i % 2 == 0 ? ::vecstore::QUANTIZER_OFF : ::vecstore::QUANTIZER_SQ8)) {
+    if (!build(i % 2 == 0 ? ::vecstore::QUANTIZER_FP16 : ::vecstore::QUANTIZER_SQ8)) {
       break;
     }
   }

@@ -18,13 +18,11 @@
 //       ⇒ 这一格的 drift_cost 只剩图结构差异 ⇒ 它**就是基线**
 //   spread > 1.0 的 drift_cost − 基线 = 码本漂移的**净代价**
 //
-// ground truth 用**暴力全精度 cosine**，而不是 kOff-HNSW：HNSW 图本身是近似的，
-// 用它当 GT 会把图损失混进"漂移代价"。同时报 kOff-HNSW 的 recall，作为"无量化时
-// 能到哪"的参照上限。
+// Ground truth uses exhaustive FP32 cosine search.
 //
 // 对照假设（每题都要能被本基准证伪）：
-//   1. SQ8 / PQ：净代价随 spread（漂移幅度）与 ratio（累积新增比例）上升。
-//   2. SQ_FP16：免训练（§5），净代价 ≈ 0 ⇒ 逃生舱口成立。
+//   1. SQ8：净代价随 spread（漂移幅度）与 ratio（累积新增比例）上升。
+//   2. FP16：免训练（§5），净代价 ≈ 0 ⇒ 逃生舱口成立。
 //   3. spread=1.0 的基线明显小于 spread=2.0 的 drift_cost，否则说明整个信号都来自
 //      图结构，与码本无关（那就该先去修 append 的图质量，而不是刷码本）。
 //
@@ -64,9 +62,6 @@ namespace fs = std::filesystem;
 // ---------------------------------------------------------------------------
 constexpr int kDim = 64;
 constexpr int kClusters = 24;  // 语料的"主题"数
-// kBaseN 取 12000 而不是 latency_bench 的 6000：PQ(pq_m=16) 的 k-means 需要
-// 39 × 2^8 = 9984 个训练样本才不发 "please provide at least ... training
-// points" 警告，样本不足的码本会让"漂移代价"糊在量化误差里，分不清归因。
 constexpr int kBaseN = 12000;  // 初始版本 —— 训练码本的那一版
 constexpr int kQueries = 100;  // 一半来自 base，一半来自 delta
 // 检索档位。独立的码本覆盖实验另测扩大到 8 倍的候选集。
@@ -83,7 +78,7 @@ struct Item {
 //
 // center_scale 放大中心的取值范围，它就是"分布漂移"的旋钮：base 用 1.0，
 // delta 用更大的值表示新data落在训练分布之外 —— 对 SQ8 是超出训练时估出的
-// per-dim range（⇒ 截断），对 PQ 是落在 k-means centroid 的空档（⇒ 码字失配）。
+// per-dimension range.
 std::vector<Item> MakeClusterItems(const std::string& prefix, int n, float center_scale,
                                    std::mt19937* rng) {
   std::normal_distribution<float> noise(0.f, 1.f);
@@ -162,23 +157,19 @@ double Recall(const std::vector<SearchResult>& got, const std::vector<std::strin
 struct Acc {
   double progressive = 0;  // 码本只训一次（现状）
   double retrained = 0;    // 全量重建后的码本
-  double off = 0;          // kOff-HNSW 参照：无量化时的上限
   int n = 0;
 };
 
-void Accumulate([[maybe_unused]] HNSWVectorIndex* progressive,
-                [[maybe_unused]] HNSWVectorIndex* retrained, [[maybe_unused]] HNSWVectorIndex* off,
+void Accumulate([[maybe_unused]] HNSWVectorIndex* progressive, HNSWVectorIndex* retrained,
                 const std::vector<std::vector<float>>& queries,
                 const std::vector<std::vector<std::string>>& gts, int k, Acc* acc) {
   for (size_t i = 0; i < queries.size(); ++i) {
     auto a = progressive->Search(queries[i], k);
     auto b = retrained->Search(queries[i], k);
-    auto c = off->Search(queries[i], k);
-    if (!a.ok() || !b.ok() || !c.ok())
+    if (!a.ok() || !b.ok())
       continue;
     acc->progressive += Recall(a.value(), gts[i], k);
     acc->retrained += Recall(b.value(), gts[i], k);
-    acc->off += Recall(c.value(), gts[i], k);
     ++acc->n;
   }
 }
@@ -187,7 +178,7 @@ double Mean(double sum, int n) {
   return n == 0 ? 0.0 : sum / static_cast<double>(n);
 }
 
-// 量化类型矩阵。SQ_FP16 是免训练对照（§5）。
+// 量化类型矩阵。FP16 是免训练对照（§5）。
 std::vector<std::pair<const char*, QuantizerConfig>> TypeMatrix() {
   std::vector<std::pair<const char*, QuantizerConfig>> types;
 
@@ -195,14 +186,9 @@ std::vector<std::pair<const char*, QuantizerConfig>> TypeMatrix() {
   sq8.type = QuantizerType::kSQ8;
   types.emplace_back("SQ8", sq8);
 
-  QuantizerConfig pq;
-  pq.type = QuantizerType::kPQ;
-  pq.pq_m = 16;  // 必须整除 kDim=64
-  types.emplace_back("PQ(m16,b8)", pq);
-
   QuantizerConfig fp16;
-  fp16.type = QuantizerType::kSQFP16;
-  types.emplace_back("SQ_FP16", fp16);
+  fp16.type = QuantizerType::kFP16;
+  types.emplace_back("FP16", fp16);
 
   return types;
 }
@@ -290,28 +276,21 @@ TEST(RecallDriftBenchmark, DISABLED_QuantizerDriftVsRetrain) {
         ASSERT_TRUE(retr.Build(all, MetricType::COSINE).ok());
         ASSERT_TRUE(retr.Save((root / (tag + "_" + name + "_retr.bin")).string()).ok());
 
-        // 参照：kOff（无量化、单阶段）。它的损失全部来自 HNSW 图近似。
-        HNSWVectorIndex off;
-        ASSERT_TRUE(off.Build(all, MetricType::COSINE).ok());
-        ASSERT_TRUE(off.Save((root / (tag + "_" + name + "_off.bin")).string()).ok());
-
         for (int k : kRetrievalKs) {
           Acc on_base;
           Acc on_delta;
-          Accumulate(&prog, &retr, &off, base_q, gt_base, k, &on_base);
-          Accumulate(&prog, &retr, &off, delta_q, gt_delta, k, &on_delta);
+          Accumulate(&prog, &retr, base_q, gt_base, k, &on_base);
+          Accumulate(&prog, &retr, delta_q, gt_delta, k, &on_delta);
 
           // 汇总：两类 query 等权（各 kQueries/2）。
           const double p = 0.5 * Mean(on_base.progressive, on_base.n) +
                            0.5 * Mean(on_delta.progressive, on_delta.n);
           const double r =
               0.5 * Mean(on_base.retrained, on_base.n) + 0.5 * Mean(on_delta.retrained, on_delta.n);
-          const double o =
-              0.5 * Mean(on_base.off, on_base.n) + 0.5 * Mean(on_delta.off, on_delta.n);
           std::printf(
               "recall,%s,spread=%.1f,ratio=%.2f,K=%d,"
-              "progressive=%.4f,retrained=%.4f,drift_cost=%+.4f,koff=%.4f\n",
-              name, spread, ratio, k, p, r, r - p, o);
+              "progressive=%.4f,retrained=%.4f,drift_cost=%+.4f\n",
+              name, spread, ratio, k, p, r, r - p);
           // 细分：漂移应该只伤 delta-query 那一半。
           std::printf(
               "recall_split,%s,%.1f,%.2f,%d,baseQ_prog,%.4f,baseQ_retr,%.4f,"
@@ -357,8 +336,6 @@ TEST(RecallDriftBenchmark, DISABLED_QuantizerDriftVsRetrain) {
 constexpr int kBenchM = 32;
 constexpr int kBenchEfConstruction = 200;
 constexpr int kBenchEfSearch = 128;
-constexpr int kBenchPqM = 16;  // 必须整除 kDim
-constexpr int kBenchPqNBits = 8;
 
 std::unique_ptr<faiss::Index> MakeBenchIndex(QuantizerType type) {
   std::unique_ptr<faiss::Index> idx;
@@ -367,17 +344,9 @@ std::unique_ptr<faiss::Index> MakeBenchIndex(QuantizerType type) {
       idx = std::make_unique<faiss::IndexHNSWSQ>(kDim, faiss::ScalarQuantizer::QT_8bit, kBenchM,
                                                  faiss::METRIC_INNER_PRODUCT);
       break;
-    case QuantizerType::kSQFP16:
+    case QuantizerType::kFP16:
       idx = std::make_unique<faiss::IndexHNSWSQ>(kDim, faiss::ScalarQuantizer::QT_fp16, kBenchM,
                                                  faiss::METRIC_INNER_PRODUCT);
-      break;
-    case QuantizerType::kPQ:
-      idx = std::make_unique<faiss::IndexHNSWPQ>(kDim, kBenchPqM, kBenchM, kBenchPqNBits,
-                                                 faiss::METRIC_INNER_PRODUCT);
-      break;
-    case QuantizerType::kOffFlat:
-      // harness 自检用：全精度、无码本（train 是 no-op）⇒ 候选覆盖应 ≈ 1.0。
-      idx = std::make_unique<faiss::IndexFlat>(kDim, faiss::METRIC_INNER_PRODUCT);
       break;
     default:
       return nullptr;
@@ -458,12 +427,9 @@ TEST(RecallDriftBenchmark, DISABLED_PureCodebookDriftCandidateCoverage) {
   const std::vector<unsigned> seeds = {20260917u, 777u, 4242u};
   const std::vector<float> spreads = {1.0f, 2.0f};
   const std::vector<float> ratios = {0.25f, 1.0f};
-  // OFF-Flat 是 harness 自检：无码本 ⇒ drift_cost 必须为 0、覆盖必须 ≈ 1.0。
   const std::vector<std::pair<const char*, QuantizerType>> types = {
       {"SQ8", QuantizerType::kSQ8},
-      {"PQ(m16,b8)", QuantizerType::kPQ},
-      {"SQ_FP16", QuantizerType::kSQFP16},
-      {"OFF-Flat(selftest)", QuantizerType::kOffFlat},
+      {"FP16", QuantizerType::kFP16},
   };
 
   std::printf(

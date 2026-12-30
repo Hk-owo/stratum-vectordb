@@ -145,8 +145,6 @@ index_manager:
   memory_threshold_mb: 2048
   # versionview L0 读视图缓存字节上限（MiB）。0 = 默认 256 MiB；负数 = 仅按条目驱逐。
   version_view_memory_mb: 256
-  # CreateKnowledgeBase 未指定非 OFF 量化（proto3 零值）时的默认量化方式。
-  default_quantizer: "SQ8"
   # Top-2 失联超过该宽限期后 rank-2 自动补拉热备盘（ms，0 = 默认 60s，负数 = 关闭）。
   standby_failover_grace_ms: 60000
   # Top-2 均恢复并追平后 rank-2 自动清理临时热备盘（ms，0 = 默认 120s，负数 = 关闭）。

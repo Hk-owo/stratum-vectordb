@@ -26,6 +26,7 @@ import (
 	stratumerrors "stratum/internal/errors"
 	"stratum/internal/raft"
 	"stratum/internal/types"
+	"stratum/internal/wire"
 )
 
 // KnowledgeBaseRaft is the Raft subset KnowledgeBaseServiceImpl uses:
@@ -74,8 +75,6 @@ type KnowledgeBaseServiceImpl struct {
 	// (docs/已实施/await-version-plan.md §12 item 1). Optional: without it await polls
 	// the state machine, which is correct but pays up to one interval of latency.
 	versionWatcher VersionWatcher
-
-	defaultQuantizer string
 }
 
 // StorageDegradationSource answers whether the storage layer can still meet a
@@ -215,17 +214,6 @@ func WithKBLogger(l *zap.Logger) KnowledgeBaseOption {
 	}
 }
 
-// WithDefaultQuantizer overrides QUANTIZER_OFF on CreateKnowledgeBase when q is
-// a supported quantized mode (e.g. "SQ8", "SQ_FP16", "SQ_BF16").
-func WithDefaultQuantizer(q string) KnowledgeBaseOption {
-	return func(s *KnowledgeBaseServiceImpl) {
-		switch q {
-		case "OFF", "SQ8", "SQ_FP16", "SQ_BF16":
-			s.defaultQuantizer = q
-		}
-	}
-}
-
 // CreateKnowledgeBase implements KnowledgeBaseServiceServer.
 func (s *KnowledgeBaseServiceImpl) CreateKnowledgeBase(ctx context.Context, req *pb.CreateKnowledgeBaseRequest) (*pb.CreateKnowledgeBaseResponse, error) {
 	// The id is minted here, never derived from req.Name — see generateKBID.
@@ -244,18 +232,10 @@ func (s *KnowledgeBaseServiceImpl) CreateKnowledgeBase(ctx context.Context, req 
 		indexType = strings.TrimPrefix(req.GetIndexType().String(), "INDEX_TYPE_")
 	}
 	similarity := types.CanonicalSimilarity(req.Similarity.String())
-	quantizer := quantizerFromProto(req.Quantizer)
-	if req.Quantizer == pb.QuantizerType_QUANTIZER_OFF && s.defaultQuantizer != "" && s.defaultQuantizer != "OFF" {
-		quantizer = s.defaultQuantizer
+	if _, ok := pb.QuantizerType_name[int32(req.Quantizer)]; !ok {
+		return nil, status.Error(codes.InvalidArgument, "unknown quantizer")
 	}
-	pqM := int(req.PqM)
-	if quantizer == "PQ" && pqM <= 0 {
-		pqM = 96 // default
-	}
-	pqNBits := int(req.PqNbits)
-	if quantizer == "PQ" && pqNBits <= 0 {
-		pqNBits = 8 // default
-	}
+	quantizer := wire.QuantizerFromProto(req.Quantizer)
 
 	windowSize := int(req.ChunkWindowSize)
 	if windowSize <= 0 {
@@ -274,8 +254,6 @@ func (s *KnowledgeBaseServiceImpl) CreateKnowledgeBase(ctx context.Context, req 
 		IndexType:        indexType,
 		Similarity:       similarity,
 		QuantizerType:    quantizer,
-		QuantizerPQM:     pqM,
-		QuantizerPQNBits: pqNBits,
 		EmbedConfig: types.EmbedConfig{
 			ServiceAddr: req.EmbedConfig.GetServiceAddr(),
 			ModelID:     req.EmbedConfig.GetModelId(),
@@ -641,8 +619,6 @@ func kbToProto(kb types.KnowledgeBaseMeta) *pb.KnowledgeBaseInfo {
 		IndexType:        indexTypeToProto(kb.IndexType),
 		Similarity:       similarityToProto(kb.Similarity),
 		Quantizer:        quantizerToProto(kb.QuantizerType),
-		PqM:              int32(kb.QuantizerPQM),
-		PqNbits:          int32(kb.QuantizerPQNBits),
 		EmbedConfig: &pb.EmbedConfig{
 			ServiceAddr: kb.EmbedConfig.ServiceAddr,
 			ModelId:     kb.EmbedConfig.ModelID,
@@ -676,36 +652,11 @@ func similarityToProto(s string) pb.Similarity {
 	}
 }
 
-// quantizerFromProto maps the console-facing proto enum to the short
-// internal name stored in KnowledgeBaseMeta ("" / "QUANTIZER_OFF" ⇒ OFF).
-func quantizerFromProto(q pb.QuantizerType) string {
-	switch q {
-	case pb.QuantizerType_QUANTIZER_SQ8:
-		return "SQ8"
-	case pb.QuantizerType_QUANTIZER_SQ_BF16:
-		return "SQ_BF16"
-	case pb.QuantizerType_QUANTIZER_SQ_FP16:
-		return "SQ_FP16"
-	case pb.QuantizerType_QUANTIZER_PQ:
-		return "PQ"
-	default:
-		return "OFF"
-	}
-}
-
 func quantizerToProto(s string) pb.QuantizerType {
-	switch s {
-	case "SQ8":
+	if s == "SQ8" {
 		return pb.QuantizerType_QUANTIZER_SQ8
-	case "SQ_BF16":
-		return pb.QuantizerType_QUANTIZER_SQ_BF16
-	case "SQ_FP16":
-		return pb.QuantizerType_QUANTIZER_SQ_FP16
-	case "PQ":
-		return pb.QuantizerType_QUANTIZER_PQ
-	default:
-		return pb.QuantizerType_QUANTIZER_OFF
 	}
+	return pb.QuantizerType_QUANTIZER_FP16
 }
 
 func kbStatusToProto(s types.KBStatus) pb.KBStatus {

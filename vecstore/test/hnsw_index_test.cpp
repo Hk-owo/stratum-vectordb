@@ -21,6 +21,7 @@
 #include "faiss/IndexFlat.h"
 #include "faiss/IndexHNSW.h"
 #include "faiss/IndexIVF.h"
+#include "faiss/IndexScalarQuantizer.h"
 #include "faiss/impl/IDSelector.h"
 #include "faiss/index_io.h"
 #include "gtest/gtest.h"
@@ -412,12 +413,9 @@ TEST_F(HNSWVectorIndexTest, SingleStageRecallAndSnapshot) {
     ASSERT_TRUE(value.ok());
     c.vector = DecodeValidatedVector(*value);
   }
-  for (auto type :
-       {QuantizerType::kOff, QuantizerType::kSQ8, QuantizerType::kSQFP16, QuantizerType::kPQ}) {
+  for (auto type : {QuantizerType::kFP16, QuantizerType::kSQ8}) {
     QuantizerConfig cfg;
     cfg.type = type;
-    cfg.pq_m = 8;
-    cfg.pq_nbits = 4;
     HNSWVectorIndex index(cfg);
     ASSERT_TRUE(index.Build(chunks, MetricType::COSINE).ok());
     ASSERT_TRUE(index.Save(save_path_).ok());
@@ -442,45 +440,10 @@ TEST_F(HNSWVectorIndexTest, SingleStageRecallAndSnapshot) {
         hits += std::find(truth.begin(), truth.end(), hit.chunk_id) != truth.end();
       }
     }
-    // At one bit per dimension, compare compact PQ against random retrieval
-    // (50/640 expected overlap). The scalar indexes should preserve >95%.
     const double recall = hits / 1000.0;
     RecordProperty("recall_" + std::to_string(static_cast<int>(type)), std::to_string(recall));
-    EXPECT_GT(recall, type == QuantizerType::kPQ ? 3.0 * 50 / 640 : 0.95);
+    EXPECT_GT(recall, 0.95);
   }
-}
-
-// A PQ codebook needs 2^pq_nbits centroids, and faiss refuses to train below
-// that by throwing. The throw has to reach the caller as a status that *names*
-// the floor: across gRPC an exception decays into "Unknown: Unexpected error in
-// RPC handling", and a version failing with that tells an operator nothing about
-// what to change (see FaissRejected in src/hnsw_index.cpp).
-TEST_F(HNSWVectorIndexTest, PQTrainingShortfallIsReportedNotThrown) {
-  std::mt19937 rng(4244);
-  QuantizerConfig cfg;
-  cfg.type = QuantizerType::kPQ;
-  cfg.pq_m = 8;      // divides kDim=32
-  cfg.pq_nbits = 8;  // 256 centroids — far more than the batch below can seed
-
-  HNSWVectorIndex index(cfg);
-  auto chunks = MakeRandomChunks(40, rng);  // 40 < 2^8
-
-  auto status = index.Build(chunks, MetricType::COSINE);
-  ASSERT_FALSE(status.ok());
-  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument)
-      << "a rejected batch must not surface as an opaque gRPC Unknown: " << status;
-  const std::string msg = std::string(status.message());
-  EXPECT_NE(msg.find("2^pq_nbits = 256"), std::string::npos) << msg;
-  EXPECT_NE(msg.find("this version has 40"), std::string::npos) << msg;
-
-  // The graph-free twin must answer identically (§8.6a): the floor comes from
-  // the quantizer, not from the graph.
-  QuantizerConfig flat_cfg = cfg;
-  flat_cfg.type = QuantizerType::kPQFlat;
-  HNSWVectorIndex flat_index(flat_cfg);
-  auto flat_status = flat_index.Build(chunks, MetricType::COSINE);
-  ASSERT_FALSE(flat_status.ok());
-  EXPECT_EQ(flat_status.code(), absl::StatusCode::kInvalidArgument) << flat_status;
 }
 
 // §8.6a: a graph-free index must build, answer queries, and — the point of the
@@ -497,7 +460,8 @@ TEST_F(HNSWVectorIndexTest, GraphFreeIndexBuildsSearchesAndRoundTripsThroughDisk
   std::string index_path = (test_dir_ / "graphfree.bin").string();
   {
     QuantizerConfig cfg;
-    cfg.type = QuantizerType::kSQ8Flat;  // graph-free, training-free
+    cfg.type = QuantizerType::kSQ8;
+    cfg.graph_free = true;
     HNSWVectorIndex index(cfg);
     ASSERT_TRUE(index.Build(chunks, MetricType::COSINE).ok());
     // Save seals the build (BUILDING -> READY), so it comes before any query —
@@ -546,7 +510,8 @@ TEST_F(HNSWVectorIndexTest, SidecarRecordsShapeAndLoadRejectsAMismatchedOne) {
 
   {
     QuantizerConfig cfg;
-    cfg.type = QuantizerType::kSQ8Flat;  // graph-free, training-free
+    cfg.type = QuantizerType::kSQ8;
+    cfg.graph_free = true;
     HNSWVectorIndex index(cfg);
     ASSERT_TRUE(index.Build(chunks, MetricType::COSINE).ok());
     ASSERT_TRUE(index.Save(save_path_).ok());
@@ -558,16 +523,14 @@ TEST_F(HNSWVectorIndexTest, SidecarRecordsShapeAndLoadRejectsAMismatchedOne) {
   EXPECT_TRUE(loaded.Load(save_path_).ok());
 }
 
-// The full-precision graph-free variant stores raw vectors and scans them: no
-// graph, no quantization. Its answers must therefore be the exact ones.
-TEST_F(HNSWVectorIndexTest, GraphFreeFullPrecisionReturnsExactNearestNeighbour) {
+TEST_F(HNSWVectorIndexTest, GraphFreeFP16ReturnsNearestNeighbour) {
   std::mt19937 rng(32);
   constexpr int kNumChunks = 120;
   auto chunks = MakeRandomChunks(kNumChunks, rng);
   auto query = RandomVector(rng);
 
   QuantizerConfig cfg;
-  cfg.type = QuantizerType::kOffFlat;
+  cfg.graph_free = true;
   HNSWVectorIndex index(cfg);
   ASSERT_TRUE(index.Build(chunks, MetricType::COSINE).ok());
   ASSERT_TRUE(index.Save((test_dir_ / "graphfree-exact.bin").string()).ok());
@@ -576,8 +539,6 @@ TEST_F(HNSWVectorIndexTest, GraphFreeFullPrecisionReturnsExactNearestNeighbour) 
   ASSERT_TRUE(results_or.ok()) << results_or.status();
   ASSERT_EQ(results_or.value().size(), 1u);
 
-  // Brute-force the same answer: with no graph and no quantization, Search is
-  // a full scan, so the two must agree exactly.
   float best = -2.0f;
   std::string best_chunk;
   for (const auto& chunk : chunks) {
@@ -588,7 +549,7 @@ TEST_F(HNSWVectorIndexTest, GraphFreeFullPrecisionReturnsExactNearestNeighbour) 
     }
   }
   EXPECT_EQ(results_or.value()[0].chunk_id, best_chunk);
-  EXPECT_NEAR(results_or.value()[0].score, best, 1e-4);
+  EXPECT_NEAR(results_or.value()[0].score, best, 5e-4);
 }
 
 // §8.6a: the memory estimate the Go IndexManager budgets on must describe the
@@ -601,16 +562,16 @@ TEST_F(HNSWVectorIndexTest, GraphFreeEstimateOmitsTheGraph) {
   constexpr int kChunks = 200;
   auto chunks = MakeRandomChunks(kChunks, rng);
 
-  // Full precision: both shapes hold n * dim * 4 bytes of vectors, so the
+  // FP16 stores two bytes per component.
   // graph-free figure must be exactly that payload — no graph term.
   QuantizerConfig graphed;
-  graphed.type = QuantizerType::kOff;
+  graphed.type = QuantizerType::kFP16;
   HNSWVectorIndex with_graph(graphed);
   ASSERT_TRUE(with_graph.Build(chunks, MetricType::COSINE).ok());
   ASSERT_TRUE(with_graph.Save((test_dir_ / "estimate-graphed.bin").string()).ok());
 
   QuantizerConfig graph_free;
-  graph_free.type = QuantizerType::kOffFlat;
+  graph_free.graph_free = true;
   HNSWVectorIndex without_graph(graph_free);
   ASSERT_TRUE(without_graph.Build(chunks, MetricType::COSINE).ok());
   ASSERT_TRUE(without_graph.Save((test_dir_ / "estimate-graphfree.bin").string()).ok());
@@ -619,7 +580,7 @@ TEST_F(HNSWVectorIndexTest, GraphFreeEstimateOmitsTheGraph) {
   const int64_t graphfree_bytes = without_graph.EstimatedMemoryBytes();
   EXPECT_GT(without_graph.SideTableMemoryBytes(), 0);
   EXPECT_EQ(with_graph.SideTableMemoryBytes(), without_graph.SideTableMemoryBytes());
-  EXPECT_EQ(graphfree_bytes, static_cast<int64_t>(kChunks) * kDim * sizeof(float) +
+  EXPECT_EQ(graphfree_bytes, static_cast<int64_t>(kChunks) * kDim * sizeof(uint16_t) +
                                  without_graph.SideTableMemoryBytes());
   EXPECT_GT(graphed_bytes, graphfree_bytes);
 
@@ -632,7 +593,8 @@ TEST_F(HNSWVectorIndexTest, GraphFreeEstimateOmitsTheGraph) {
   ASSERT_TRUE(sq_with_graph.Save((test_dir_ / "estimate-sq8.bin").string()).ok());
 
   QuantizerConfig sq_free;
-  sq_free.type = QuantizerType::kSQ8Flat;
+  sq_free.type = QuantizerType::kSQ8;
+  sq_free.graph_free = true;
   HNSWVectorIndex sq_without_graph(sq_free);
   ASSERT_TRUE(sq_without_graph.Build(chunks, MetricType::COSINE).ok());
   ASSERT_TRUE(sq_without_graph.Save((test_dir_ / "estimate-sq8flat.bin").string()).ok());
@@ -940,7 +902,7 @@ TEST_F(HNSWVectorIndexTest, RemoveChunksCompactsGraphFreeIndexAndKeepsTheMapping
   std::mt19937 rng(46);
   auto chunks = MakeRandomChunks(30, rng);
   QuantizerConfig cfg;
-  cfg.type = QuantizerType::kOffFlat;  // graph-free, so removal is supported
+  cfg.graph_free = true;  // graph-free, so removal is supported
   HNSWVectorIndex index(cfg);
   ASSERT_TRUE(index.Build(chunks, MetricType::COSINE).ok());
   ASSERT_EQ(index.TotalVectors(), static_cast<int64_t>(chunks.size()));
@@ -997,7 +959,7 @@ TEST_F(HNSWVectorIndexTest, RemoveChunksRejectsSealedAndGraphedIndexes) {
   auto chunks = MakeRandomChunks(10, rng);
 
   QuantizerConfig graph_free;
-  graph_free.type = QuantizerType::kOffFlat;
+  graph_free.graph_free = true;
   HNSWVectorIndex sealed(graph_free);
   ASSERT_TRUE(sealed.Build(chunks, MetricType::COSINE).ok());
   ASSERT_TRUE(sealed.Save((test_dir_ / "remove-sealed.bin").string()).ok());
@@ -1007,7 +969,7 @@ TEST_F(HNSWVectorIndexTest, RemoveChunksRejectsSealedAndGraphedIndexes) {
       << sealed_or.status().message();
 
   QuantizerConfig graphed;
-  graphed.type = QuantizerType::kOff;  // HNSWFlat
+  graphed.type = QuantizerType::kFP16;
   HNSWVectorIndex hnsw(graphed);
   ASSERT_TRUE(hnsw.Build(chunks, MetricType::COSINE).ok());
   auto graphed_or = hnsw.RemoveChunks({chunks[0].chunk_id});
@@ -1025,7 +987,7 @@ TEST_F(HNSWVectorIndexTest, RemoveChunksRejectsSealedAndGraphedIndexes) {
 TEST_F(HNSWVectorIndexTest, AddChunksSkipsChunksAlreadyInTheIndex) {
   std::mt19937 rng(48);
   QuantizerConfig cfg;
-  cfg.type = QuantizerType::kOffFlat;
+  cfg.graph_free = true;
   HNSWVectorIndex index(cfg);
   auto first = MakeRandomChunks(20, rng);
   ASSERT_TRUE(index.Build(first, MetricType::COSINE).ok());
@@ -1059,7 +1021,7 @@ TEST_F(HNSWVectorIndexTest, AddChunksSkipsChunksAlreadyInTheIndex) {
 TEST_F(HNSWVectorIndexTest, RemovedChunksBecomeAddableAgain) {
   std::mt19937 rng(49);
   QuantizerConfig cfg;
-  cfg.type = QuantizerType::kOffFlat;
+  cfg.graph_free = true;
   HNSWVectorIndex index(cfg);
   auto chunks = MakeRandomChunks(3, rng);
   ASSERT_TRUE(index.Build(chunks, MetricType::COSINE).ok());
@@ -1092,7 +1054,7 @@ TEST_F(HNSWVectorIndexTest, RemoveChunksDropsEveryCopyOfAChunk) {
   const int d = kDim;
   const std::string path = (test_dir_ / "duplicate-copies.bin").string();
   {
-    faiss::IndexFlat flat(d, faiss::METRIC_L2);
+    faiss::IndexScalarQuantizer flat(d, faiss::ScalarQuantizer::QT_fp16, faiss::METRIC_L2);
     std::vector<float> vectors(static_cast<size_t>(2) * d, 0.25f);
     flat.add(2, vectors.data());
     faiss::write_index(&flat, path.c_str());
@@ -1193,7 +1155,7 @@ TEST_F(HNSWVectorIndexTest, KnownChunkIDsReleasedOnSaveAndOmittedOnLoad) {
   EXPECT_EQ(loaded.KnownChunkIDCount(), 0u);
   EXPECT_EQ(loaded.SideTableMemoryBytes(), 12 * 32);
   EXPECT_EQ(loaded.EstimatedMemoryBytes(),
-            loaded.TotalVectors() * kDim * static_cast<int64_t>(sizeof(float)) +
+            loaded.TotalVectors() * kDim * static_cast<int64_t>(sizeof(uint16_t)) +
                 loaded.TotalVectors() * (2 * 32 * static_cast<int64_t>(sizeof(int32_t)) + 16) +
                 loaded.SideTableMemoryBytes());
 
@@ -1215,17 +1177,14 @@ TEST_F(HNSWVectorIndexTest, IVFBatchedRoundTripRemoveAndSearch) {
   std::mt19937 rng(17);
   auto chunks = MakeRandomChunks(400, rng);
   const auto& q = chunks.back().vector;
-  for (auto type :
-       {QuantizerType::kOff, QuantizerType::kSQ8, QuantizerType::kSQFP16, QuantizerType::kPQ}) {
+  for (auto type : {QuantizerType::kFP16, QuantizerType::kSQ8}) {
     for (auto metric : {MetricType::COSINE, MetricType::EUCLIDEAN, MetricType::INNER_PRODUCT}) {
       QuantizerConfig cfg;
       cfg.ivf_hnsw = true;
       cfg.nlist = 8;
       cfg.nprobe = 8;
       cfg.type = type;
-      cfg.pq_m = 4;
-      cfg.pq_nbits = 3;
-      cfg.expected_total = type == QuantizerType::kOff ? 0 : 400;
+      cfg.expected_total = type == QuantizerType::kFP16 ? 0 : 400;
       HNSWVectorIndex idx(cfg);
       ASSERT_TRUE(idx.Build({chunks.front()}, metric).ok());
       ASSERT_TRUE(idx.AddChunks({chunks.begin(), chunks.begin() + 150}).ok());
@@ -1250,13 +1209,12 @@ TEST_F(HNSWVectorIndexTest, IVFBatchedRoundTripRemoveAndSearch) {
       auto result = loaded.Search(q, 399);
       ASSERT_TRUE(result.ok()) << result.status();
       ASSERT_EQ(result->size(), 399u);
-      if (type != QuantizerType::kPQ)
-        EXPECT_EQ(result->front().chunk_id, chunks.back().chunk_id);
+      EXPECT_EQ(result->front().chunk_id, chunks.back().chunk_id);
       float target = metric == MetricType::COSINE ? 1.f : 0.f;
       if (metric == MetricType::INNER_PRODUCT)
         for (float x : q) target += x * x;
-      if (type == QuantizerType::kOff)
-        EXPECT_NEAR(result->front().score, target, 1e-4);
+      if (type == QuantizerType::kFP16)
+        EXPECT_NEAR(result->front().score, target, 0.005);
       for (size_t i = 1; i < result->size(); ++i)
         EXPECT_GE((*result)[i - 1].score, (*result)[i].score);
       std::set<std::string> ids;
@@ -1304,9 +1262,10 @@ TEST_F(HNSWVectorIndexTest, FailedIVFTrainingReleasesPrefix) {
 
 TEST_F(HNSWVectorIndexTest, NegativeEuclideanDistanceAfterReload) {
   std::vector<ChunkVector> chunks = {{"a", {1, 0}}, {"b", {5, 0}}};
-  for (auto type : {QuantizerType::kOffFlat, QuantizerType::kSQ8Flat}) {
+  for (auto type : {QuantizerType::kFP16, QuantizerType::kSQ8}) {
     QuantizerConfig cfg;
     cfg.type = type;
+    cfg.graph_free = true;
     HNSWVectorIndex idx(cfg);
     ASSERT_TRUE(idx.Build(chunks, MetricType::EUCLIDEAN).ok());
     ASSERT_TRUE(idx.Save(save_path_).ok());

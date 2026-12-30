@@ -44,9 +44,7 @@ export function KbManagerDialog({
   const [overlapSize, setOverlapSize] = useState('64')
   const [indexType, setIndexType] = useState<IndexType>(IndexType.INDEX_TYPE_AUTO)
   const [similarity, setSimilarity] = useState<Similarity>(Similarity.SIMILARITY_COSINE)
-  const [quantizer, setQuantizer] = useState<QuantizerType>(QuantizerType.QUANTIZER_SQ8)
-  const [pqM, setPqM] = useState('96')
-  const [pqNbits, setPqNbits] = useState('8')
+  const [quantizer, setQuantizer] = useState<QuantizerType>(QuantizerType.QUANTIZER_FP16)
   const [embedAddr, setEmbedAddr] = useState('http://localhost:8080')
   const [embedModel, setEmbedModel] = useState('mock-embed-v1')
   const [replicaIdsRaw, setReplicaIdsRaw] = useState('')
@@ -94,8 +92,6 @@ export function KbManagerDialog({
         index_type: indexType,
         similarity,
         quantizer,
-        pq_m: quantizer === QuantizerType.QUANTIZER_PQ ? Number(pqM) || 96 : 0,
-        pq_nbits: quantizer === QuantizerType.QUANTIZER_PQ ? Number(pqNbits) || 8 : 0,
         embed_config: {
           service_addr: embedAddr.trim(),
           model_id: embedModel.trim(),
@@ -309,30 +305,10 @@ export function KbManagerDialog({
                   value={quantizer}
                   onChange={(e) => setQuantizer(e.target.value as QuantizerType)}
                 >
-                  <option value={QuantizerType.QUANTIZER_OFF}>OFF（全精度）</option>
+                  <option value={QuantizerType.QUANTIZER_FP16}>FP16（默认）</option>
                   <option value={QuantizerType.QUANTIZER_SQ8}>SQ8</option>
-                  <option value={QuantizerType.QUANTIZER_SQ_BF16}>SQ_BF16</option>
-                  <option value={QuantizerType.QUANTIZER_SQ_FP16}>SQ_FP16</option>
-                  <option value={QuantizerType.QUANTIZER_PQ}>PQ</option>
                 </select>
               </label>
-              {quantizer === QuantizerType.QUANTIZER_PQ && (
-                <>
-                  <label>
-                    <span>PQ 子空间数（pq_m）</span>
-                    <input type="number" min={1} value={pqM} onChange={(e) => setPqM(e.target.value)} />
-                  </label>
-                  <label>
-                    <span>PQ 位数（pq_nbits）</span>
-                    <input
-                      type="number"
-                      min={1}
-                      value={pqNbits}
-                      onChange={(e) => setPqNbits(e.target.value)}
-                    />
-                  </label>
-                </>
-              )}
               <label>
                 <span>Embed 服务地址</span>
                 <input

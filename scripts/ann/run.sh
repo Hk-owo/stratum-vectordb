@@ -59,7 +59,6 @@ write_coordinator:
   retry_base_interval_ms: 100
   max_concurrent_document_writes: 12
 index_manager:
-  default_quantizer: "OFF"
   flat_threshold_chunks: 1024
   ivf_threshold_chunks: 200000
 logging:

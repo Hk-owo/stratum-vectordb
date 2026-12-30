@@ -23,11 +23,10 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "faiss/Index.h"
+#include "faiss/IndexFlat.h"
 #include "faiss/IndexFlatCodes.h"
 #include "faiss/IndexHNSW.h"
-#include "faiss/IndexIVFFlat.h"
-#include "faiss/IndexIVFPQ.h"
-#include "faiss/IndexPQ.h"
+#include "faiss/IndexIVF.h"
 #include "faiss/IndexScalarQuantizer.h"
 #include "faiss/impl/IDSelector.h"
 #include "faiss/impl/ScalarQuantizer.h"
@@ -361,67 +360,19 @@ absl::Status HNSWVectorIndex::AddChunksLocked(const std::vector<ChunkVector>& ch
   }
 
   if (index_ == nullptr) {
-    // First call (no prior Build/Load): create the index of the type
-    // selected by config_ (full-precision HNSWFlat by default, quantized
-    // SQ/PQ variants when configured), then fall through to append this
-    // batch.
-    if (config_.type == QuantizerType::kPQ &&
-        (config_.pq_m <= 0 || config_.pq_nbits <= 0 || dim % config_.pq_m != 0)) {
-      return absl::InvalidArgumentError(
-          "hnsw_index: AddChunks: PQ requires pq_m > 0, pq_nbits > 0, and "
-          "dim % pq_m == 0");
-    }
     if (config_.ivf_hnsw) {
-      if (isGraphFree(config_.type) || config_.nlist < 0 || config_.nprobe < 0 ||
+      if (config_.graph_free || config_.nlist < 0 || config_.nprobe < 0 ||
           (dim_ != 0 && dim_ != dim)) {
         return absl::InvalidArgumentError("invalid IVF configuration or dimension");
       }
     } else {
-      switch (config_.type) {
-        case QuantizerType::kOff:
-          index_ = std::make_unique<faiss::IndexHNSWFlat>(dim, kM, ToFaissMetric(metric_));
-          break;
-        case QuantizerType::kSQ8:
-          index_ = std::make_unique<faiss::IndexHNSWSQ>(dim, faiss::ScalarQuantizer::QT_8bit, kM,
-                                                        ToFaissMetric(metric_));
-          break;
-        case QuantizerType::kSQBF16:
-          index_ = std::make_unique<faiss::IndexHNSWSQ>(dim, faiss::ScalarQuantizer::QT_bf16, kM,
-                                                        ToFaissMetric(metric_));
-          break;
-        case QuantizerType::kSQFP16:
-          index_ = std::make_unique<faiss::IndexHNSWSQ>(dim, faiss::ScalarQuantizer::QT_fp16, kM,
-                                                        ToFaissMetric(metric_));
-          break;
-        case QuantizerType::kPQ:
-          index_ = std::make_unique<faiss::IndexHNSWPQ>(dim, config_.pq_m, kM, config_.pq_nbits,
-                                                        ToFaissMetric(metric_));
-          break;
-        // Graph-free variants (§8.6a): same quantizers, no HNSW. They scan every
-        // stored code per query, which is the point — the graph is what makes a
-        // cold version expensive to build and to keep resident.
-        case QuantizerType::kOffFlat:
-          index_ = std::make_unique<faiss::IndexFlat>(dim, ToFaissMetric(metric_));
-          break;
-        case QuantizerType::kSQ8Flat:
-          index_ = std::make_unique<faiss::IndexScalarQuantizer>(
-              dim, faiss::ScalarQuantizer::QT_8bit, ToFaissMetric(metric_));
-          break;
-        case QuantizerType::kSQBF16Flat:
-          index_ = std::make_unique<faiss::IndexScalarQuantizer>(
-              dim, faiss::ScalarQuantizer::QT_bf16, ToFaissMetric(metric_));
-          break;
-        case QuantizerType::kSQFP16Flat:
-          index_ = std::make_unique<faiss::IndexScalarQuantizer>(
-              dim, faiss::ScalarQuantizer::QT_fp16, ToFaissMetric(metric_));
-          break;
-        case QuantizerType::kPQFlat:
-          index_ = std::make_unique<faiss::IndexPQ>(dim, config_.pq_m, config_.pq_nbits,
-                                                    ToFaissMetric(metric_));
-          break;
+      const auto qt = config_.type == QuantizerType::kSQ8 ? faiss::ScalarQuantizer::QT_8bit
+                                                          : faiss::ScalarQuantizer::QT_fp16;
+      if (config_.graph_free) {
+        index_ = std::make_unique<faiss::IndexScalarQuantizer>(dim, qt, ToFaissMetric(metric_));
+      } else {
+        index_ = std::make_unique<faiss::IndexHNSWSQ>(dim, qt, kM, ToFaissMetric(metric_));
       }
-      // The tuning knobs exist only on HNSW indexes; a graph-free index has none
-      // to tune.
     }
     if (auto* hnsw = dynamic_cast<faiss::IndexHNSW*>(index_.get()); hnsw != nullptr) {
       hnsw->hnsw.efConstruction = kEfConstruction;
@@ -473,40 +424,14 @@ absl::Status HNSWVectorIndex::AddChunksLocked(const std::vector<ChunkVector>& ch
     // computes the list count from the final deduplicated population.
     if (config_.expected_total > 0) {
       int lists = config_.nlist ? config_.nlist : AutoLists(config_.expected_total);
-      int ksub =
-          config_.type == QuantizerType::kPQ && config_.pq_nbits <= 16 ? 1 << config_.pq_nbits : 1;
-      const auto target = std::min<int64_t>(config_.expected_total, 64LL * std::max(lists, ksub));
+      const auto target = std::min<int64_t>(config_.expected_total, 64LL * lists);
       if (static_cast<int64_t>(chunk_id_table_.Size()) >= target)
         return TrainIVF(lists);
     }
     return absl::OkStatus();
   }
   if (!index_->is_trained) {
-    // Codebook / range training must happen before the first add. Train
-    // once on this batch (Faiss samples internally when appropriate);
-    // every later AddChunks batch only encodes against the trained
-    // quantizer. Full-precision (Flat) indexes are always is_trained.
-    //
-    // PQ is the one quantizer whose codebook (2^pq_nbits centroids) puts a hard
-    // floor under the training batch: faiss throws below it, so without this
-    // pre-check every small PQ version would fail through the generic
-    // exception path with nothing said about the floor. Checking it here names
-    // the numbers the caller has to change, and leaves the tolerant
-    // catch-all in FaissRejected for whatever faiss objects to next.
-    if (config_.type == QuantizerType::kPQ || config_.type == QuantizerType::kPQFlat) {
-      const int nbits = config_.pq_nbits;
-      if (nbits > 0 && nbits < 31) {  // out-of-range nbits: faiss gets to speak
-        const int64_t ksub = int64_t{1} << nbits;
-        if (static_cast<int64_t>(n) < ksub) {
-          return absl::InvalidArgumentError(
-              "hnsw_index: AddChunks: PQ training needs at least 2^pq_nbits = " +
-              std::to_string(ksub) + " vectors, but this version has " +
-              std::to_string(static_cast<int64_t>(n)) +
-              "; lower pq_nbits or pq_m, or use an untrained quantizer "
-              "(SQ_BF16/SQ_FP16)");
-        }
-      }
-    }
+    // SQ8 learns per-dimension ranges from the initial batch.
     index_->train(n, flat.data());
     // Subsequent AddChunks batches only encode against this first batch.
     trained_ntotal_ = n;
@@ -604,25 +529,10 @@ absl::Status HNSWVectorIndex::TrainIVFLocked(int hint) {
   auto coarse = std::make_unique<faiss::IndexHNSWFlat>(dim_, kM, metric);
   coarse->hnsw.efConstruction = kEfConstruction;
   coarse->hnsw.efSearch = kEfSearch;
-  std::unique_ptr<faiss::IndexIVF> ivf;
   using SQ = faiss::ScalarQuantizer;
-  switch (config_.type) {
-    case QuantizerType::kOff:
-      ivf = std::make_unique<faiss::IndexIVFFlat>(coarse.get(), dim_, lists, metric);
-      break;
-    case QuantizerType::kPQ:
-      if (config_.pq_nbits > 16 || n < (1LL << config_.pq_nbits))
-        return absl::InvalidArgumentError("invalid IVF-PQ bits or insufficient samples");
-      ivf = std::make_unique<faiss::IndexIVFPQ>(coarse.get(), dim_, lists, config_.pq_m,
-                                                config_.pq_nbits, metric);
-      break;
-    default: {
-      const auto qt = config_.type == QuantizerType::kSQ8
-                          ? SQ::QT_8bit
-                          : (config_.type == QuantizerType::kSQFP16 ? SQ::QT_fp16 : SQ::QT_bf16);
-      ivf = std::make_unique<faiss::IndexIVFScalarQuantizer>(coarse.get(), dim_, lists, qt, metric);
-    }
-  }
+  const auto qt = config_.type == QuantizerType::kSQ8 ? SQ::QT_8bit : SQ::QT_fp16;
+  auto ivf =
+      std::make_unique<faiss::IndexIVFScalarQuantizer>(coarse.get(), dim_, lists, qt, metric);
   ivf->own_fields = true;
   ivf->quantizer = coarse.release();
   ivf->nprobe =
@@ -948,10 +858,18 @@ absl::Status HNSWVectorIndex::LoadLocked(const std::string& path, const char* op
                                path);
   }
 
-  // The sidecar and the index must agree on the shape as well as on the vector
-  // count: a pair that disagrees does not belong together — the same class of
-  // failure the checksum catches — and silently serving the other shape is
-  // worse than refusing to load. Sidecars that predate the line are skipped.
+  // Reject artifacts using any other vector encoding, including a graph
+  // whose storage is not a scalar quantizer.
+  const auto* graph = dynamic_cast<const faiss::IndexHNSWSQ*>(raw);
+  const auto* sq = dynamic_cast<const faiss::IndexScalarQuantizer*>(graph ? graph->storage : raw);
+  const auto* ivfsq = dynamic_cast<const faiss::IndexIVFScalarQuantizer*>(raw);
+  const auto* codec = sq ? &sq->sq : (ivfsq ? &ivfsq->sq : nullptr);
+  if (!codec || (codec->qtype != faiss::ScalarQuantizer::QT_fp16 &&
+                 codec->qtype != faiss::ScalarQuantizer::QT_8bit)) {
+    delete raw;
+    return absl::InvalidArgumentError(pre + "unsupported vector encoding");
+  }
+  // Validate the sidecar shape against the index.
   if (const auto* ivf = dynamic_cast<faiss::IndexIVF*>(raw);
       ivf && (!dynamic_cast<faiss::IndexHNSWFlat*>(ivf->quantizer) ||
               !dynamic_cast<faiss::ArrayInvertedLists*>(ivf->invlists))) {
@@ -1060,8 +978,6 @@ int64_t HNSWVectorIndex::EstimatedMemoryBytes() const {
     } else {
       bytes += n * (ivf->code_size + sizeof(faiss::idx_t));
     }
-    if (const auto* pq = dynamic_cast<const faiss::IndexIVFPQ*>(ivf))
-      bytes += (pq->pq.centroids.size() + pq->precomputed_table.size()) * sizeof(float);
     if (const auto* sq = dynamic_cast<const faiss::IndexIVFScalarQuantizer*>(ivf))
       bytes += sq->sq.trained.size() * sizeof(float);
     return static_cast<int64_t>(bytes);
@@ -1070,29 +986,10 @@ int64_t HNSWVectorIndex::EstimatedMemoryBytes() const {
     return 0;
   }
 
-  // Payload: quantized indexes report their code size, full-precision ones
-  // the float32 vectors. The two graph-free variants (§8.6a) hold the codes
-  // directly (IndexScalarQuantizer / IndexPQ), while their graphed twins
-  // keep them behind a storage member — hence the four cases.
-  int64_t payload = 0;
-  if (const auto* sq = dynamic_cast<const faiss::IndexHNSWSQ*>(index_.get())) {
-    const auto* storage = dynamic_cast<const faiss::IndexScalarQuantizer*>(sq->storage);
-    if (storage != nullptr) {
-      payload = static_cast<int64_t>(n) * storage->code_size;
-    }
-  } else if (const auto* pq = dynamic_cast<const faiss::IndexHNSWPQ*>(index_.get())) {
-    const auto* storage = dynamic_cast<const faiss::IndexPQ*>(pq->storage);
-    if (storage != nullptr) {
-      payload = static_cast<int64_t>(n) * storage->code_size;
-    }
-  } else if (const auto* flat_sq = dynamic_cast<const faiss::IndexScalarQuantizer*>(index_.get())) {
-    payload = static_cast<int64_t>(n) * flat_sq->code_size;
-  } else if (const auto* flat_pq = dynamic_cast<const faiss::IndexPQ*>(index_.get())) {
-    payload = static_cast<int64_t>(n) * flat_pq->code_size;
-  } else {
-    // IndexHNSWFlat / IndexFlat (unquantized): float32 payload.
-    payload = static_cast<int64_t>(n) * dim_ * sizeof(float);
-  }
+  const auto* graph_index = dynamic_cast<const faiss::IndexHNSWSQ*>(index_.get());
+  const auto* codes = dynamic_cast<const faiss::IndexScalarQuantizer*>(
+      graph_index ? graph_index->storage : index_.get());
+  const int64_t payload = codes ? static_cast<int64_t>(n) * codes->code_size : 0;
 
   const int64_t side_table = chunk_id_table_.MemoryBytes();
 
@@ -1116,10 +1013,9 @@ int64_t HNSWVectorIndex::EstimatedMemoryBytes() const {
 
 bool HNSWVectorIndex::MatchesConfig(const QuantizerConfig& config) const {
   // config_ is set at construction and never mutated, so no lock is needed.
-  return config_.type == config.type && config_.pq_m == config.pq_m &&
-         config_.pq_nbits == config.pq_nbits && config_.ivf_hnsw == config.ivf_hnsw &&
-         config_.nlist == config.nlist && config_.nprobe == config.nprobe &&
-         config_.expected_total == config.expected_total;
+  return config_.type == config.type && config_.graph_free == config.graph_free &&
+         config_.ivf_hnsw == config.ivf_hnsw && config_.nlist == config.nlist &&
+         config_.nprobe == config.nprobe && config_.expected_total == config.expected_total;
 }
 
 int64_t HNSWVectorIndex::TotalVectors() const {
