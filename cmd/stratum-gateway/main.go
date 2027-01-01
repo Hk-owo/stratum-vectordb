@@ -159,30 +159,12 @@ func main() {
 	}
 
 	// Build metrics hub from CLI flags + console.yaml endpoints.
-	targets := parseNodeMetricsFlag(*nodeMetricsAddrs)
 	opsMgr.mu.Lock()
-	cfgRouterMetrics := opsMgr.cfg.RouterMetricsAddr
-	if len(targets) == 0 {
-		for _, cn := range opsMgr.cfg.Cluster {
-			if strings.TrimSpace(cn.MetricsAddr) != "" {
-				targets = append(targets, MetricTarget{
-					ID:   "node-" + strconv.Itoa(cn.ID),
-					Addr: cn.MetricsAddr,
-				})
-			}
-		}
-	}
-	opsMgr.mu.Unlock()
-	rMetricsAddr := strings.TrimSpace(*routerMetricsAddr)
-	if rMetricsAddr == "" {
-		rMetricsAddr = strings.TrimSpace(cfgRouterMetrics)
-	}
-	metricsCtx, cancelMetrics := context.WithCancel(context.Background())
-	defer cancelMetrics()
-	hub := newMetricsHub(targets, rMetricsAddr)
-	opsMgr.mu.Lock()
+	hub := buildMetricsHubFromConfig(*nodeMetricsAddrs, *routerMetricsAddr, opsMgr.cfg)
 	opsMgr.metrics = hub
 	opsMgr.mu.Unlock()
+	metricsCtx, cancelMetrics := context.WithCancel(context.Background())
+	defer cancelMetrics()
 	hub.Start(metricsCtx, 5*time.Second)
 
 	mux := http.NewServeMux()

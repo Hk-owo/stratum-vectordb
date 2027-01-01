@@ -30,19 +30,26 @@ function formatFieldVal(v: unknown): string {
 }
 
 export function LogView({
-  text,
+  text = '',
+  entries,
   filter = '',
   source = 'local',
+  showSource = false,
 }: {
-  text: string[] | string
+  text?: string[] | string
+  entries?: readonly ParsedLogEntry[]
   filter?: string
   source?: string
+  showSource?: boolean
 }) {
   const [mode, setMode] = useState<'structured' | 'raw'>('structured')
   const [levelFilter, setLevelFilter] = useState<'all' | 'warn_err' | LogLevel>('all')
 
   const rawLines = useMemo(() => (Array.isArray(text) ? text : text.split('\n')), [text])
-  const parsed = useMemo(() => parseLogLines(rawLines, source), [rawLines, source])
+  const parsed = useMemo(
+    () => (entries !== undefined ? entries : parseLogLines(rawLines, source)),
+    [entries, rawLines, source],
+  )
   const hasStructured = useMemo(() => parsed.some((p) => p.isJson), [parsed])
 
   const q = filter.trim().toLowerCase()
@@ -52,7 +59,13 @@ export function LogView({
       if (levelFilter !== 'all' && levelFilter !== 'warn_err' && e.level !== levelFilter) {
         return false
       }
-      if (q !== '' && !e.raw.toLowerCase().includes(q)) return false
+      if (
+        q !== '' &&
+        !e.raw.toLowerCase().includes(q) &&
+        !e.source.toLowerCase().includes(q)
+      ) {
+        return false
+      }
       return true
     })
   }, [parsed, levelFilter, q])
@@ -110,11 +123,13 @@ export function LogView({
           {q === '' ? '当前级别下没有日志行' : `没有包含 "${filter.trim()}" 的日志行`}
         </p>
       ) : mode === 'raw' || !hasStructured ? (
-        <pre className="log-view">{filteredEntries.map((e) => e.raw).join('\n')}</pre>
+        <pre className="log-view">
+          {filteredEntries.map((e) => (showSource ? `[${e.source}] ${e.raw}` : e.raw)).join('\n')}
+        </pre>
       ) : (
         <div className="log-structured">
           {filteredEntries.map((entry) => (
-            <StructuredLogRow key={entry.id} entry={entry} />
+            <StructuredLogRow key={entry.id} entry={entry} showSource={showSource} />
           ))}
         </div>
       )}
@@ -122,11 +137,18 @@ export function LogView({
   )
 }
 
-function StructuredLogRow({ entry }: { entry: ParsedLogEntry }) {
+function StructuredLogRow({
+  entry,
+  showSource,
+}: {
+  entry: ParsedLogEntry
+  showSource: boolean
+}) {
   const fieldEntries = Object.entries(entry.fields)
   return (
     <div className={`log-row log-row-${entry.level}`}>
       <span className="log-ts mono">{formatTimeMs(entry.tsMs)}</span>
+      {showSource && <span className="chip log-lvl">{entry.source}</span>}
       <span className={`chip log-lvl ${LEVEL_TONE[entry.level]}`}>{entry.level.toUpperCase()}</span>
       <span className="log-msg">{entry.msg}</span>
       {fieldEntries.length > 0 && (

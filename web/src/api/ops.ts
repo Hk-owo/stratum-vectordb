@@ -230,7 +230,7 @@ export interface NodeMetricsSnapshot {
 export interface RouterUpstreamNode {
   addr: string
   layer: string
-  breaker_state: 'closed' | 'open' | 'half_open' | string
+  breaker_state: 'closed' | 'open' | 'half-open' | string
   window_failures: number
   window_total: number
   inflight: number

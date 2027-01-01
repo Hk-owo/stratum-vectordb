@@ -152,17 +152,36 @@ function LogInsightsPanel() {
   })
 
   const activeQueries = sourceMode === 'process' ? processLogQueries : dockerLogQueries
+  const activeSourceLabels = useMemo(
+    () =>
+      sourceMode === 'process'
+        ? onlineNodes.map((n) => `node ${n.id} · ${service}`)
+        : dockerNodes.map(
+            (n) => `docker node ${n.id}${n.tier !== undefined ? ` (${n.tier})` : ''}`,
+          ),
+    [sourceMode, onlineNodes, service, dockerNodes],
+  )
   const isFetching = activeQueries.some((q) => q.isFetching)
 
-  const logSources = useMemo(() => {
+  const { logSources, failedSources } = useMemo(() => {
     const out: Array<{ source: string; lines: readonly string[] }> = []
-    for (const q of activeQueries) {
+    const failed: Array<{ source: string; message: string; stale: boolean }> = []
+    for (let i = 0; i < activeQueries.length; i++) {
+      const q = activeQueries[i]
+      const label = activeSourceLabels[i] ?? `source #${i + 1}`
       if (q.data !== undefined) {
         out.push(q.data)
       }
+      if (q.error !== null) {
+        failed.push({
+          source: label,
+          message: q.error instanceof Error ? q.error.message : String(q.error),
+          stale: q.data !== undefined,
+        })
+      }
     }
-    return out
-  }, [activeQueries])
+    return { logSources: out, failedSources: failed }
+  }, [activeQueries, activeSourceLabels])
 
   const insights = useMemo(() => analyzeLogs(logSources), [logSources])
 
@@ -185,18 +204,16 @@ function LogInsightsPanel() {
     })
   }, [insights.events, eventFilter, selectedBucketMs, bucketStepMs])
 
-  const filteredRawLines = useMemo(() => {
-    return insights.entries
-      .filter((e) => {
-        if (selectedBucketMs !== null) {
-          if (e.tsMs === null) return false
-          if (e.tsMs < selectedBucketMs || e.tsMs >= selectedBucketMs + bucketStepMs) {
-            return false
-          }
+  const filteredEntries = useMemo(() => {
+    return insights.entries.filter((e) => {
+      if (selectedBucketMs !== null) {
+        if (e.tsMs === null) return false
+        if (e.tsMs < selectedBucketMs || e.tsMs >= selectedBucketMs + bucketStepMs) {
+          return false
         }
-        return true
-      })
-      .map((e) => e.raw)
+      }
+      return true
+    })
   }, [insights.entries, selectedBucketMs, bucketStepMs])
 
   const recentQueryTimings = useMemo(
@@ -250,7 +267,13 @@ function LogInsightsPanel() {
           {sourceMode === 'process' && (
             <label className="kb-picker small">
               <span className="muted">服务</span>
-              <select value={service} onChange={(e) => setService(e.target.value as ServiceId)}>
+              <select
+                value={service}
+                onChange={(e) => {
+                  setService(e.target.value as ServiceId)
+                  setSelectedBucketMs(null)
+                }}
+              >
                 <option value="stratum">stratum</option>
                 <option value="vecstore">vecstore</option>
                 <option value="embed">embed</option>
@@ -282,6 +305,38 @@ function LogInsightsPanel() {
           </button>
         </div>
       </div>
+
+      {sourceMode === 'process' && nodesQuery.error !== null && (
+        <p className="error-box">
+          读取集群节点列表失败：
+          {nodesQuery.error instanceof Error ? nodesQuery.error.message : String(nodesQuery.error)}
+          {nodesQuery.data !== undefined && '（当前显示为上次缓存的节点列表）'}
+        </p>
+      )}
+
+      {sourceMode === 'docker' && dockerQuery.error !== null && (
+        <p className="error-box">
+          读取 Docker 集群状态失败：
+          {dockerQuery.error instanceof Error
+            ? dockerQuery.error.message
+            : String(dockerQuery.error)}
+          {dockerQuery.data !== undefined && '（当前显示为上次缓存的容器列表）'}
+        </p>
+      )}
+
+      {failedSources.length > 0 && (
+        <div className="error-box">
+          <strong>部分日志来源采集失败（{failedSources.length}）：</strong>
+          <ul className="status-list small" style={{ marginTop: 4 }}>
+            {failedSources.map((f) => (
+              <li key={f.source}>
+                <code>{f.source}</code>：{f.message}
+                {f.stale && '（刷新失败，当前保留上次缓存数据）'}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {/* KPI 总览 */}
       <div className="kpi-grid">
@@ -543,17 +598,17 @@ function LogInsightsPanel() {
         <div className="toolbar">
           <div className="status-head">
             <strong>多节点聚合日志流</strong>
-            <span className="chip">{filteredRawLines.length}</span>
+            <span className="chip">{filteredEntries.length}</span>
           </div>
           <input
             type="search"
             value={logKeyword}
-            placeholder="过滤关键字 / kb_id / version_id…"
+            placeholder="过滤关键字 / 节点 / kb_id…"
             style={{ padding: '4px 8px', fontSize: 12, width: 220 }}
             onChange={(e) => setLogKeyword(e.target.value)}
           />
         </div>
-        <LogView text={filteredRawLines} filter={logKeyword} source="cluster" />
+        <LogView entries={filteredEntries} filter={logKeyword} showSource />
       </div>
     </div>
   )

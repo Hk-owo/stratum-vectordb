@@ -136,4 +136,22 @@ describe('logParser', () => {
 
     expect(insights.buckets.length).toBeGreaterThan(0)
   })
+
+  it('caps bucket count even across extreme timestamp skew without dropping logs', () => {
+    const t2002 = Date.parse('2002-01-01T00:00:00Z') / 1000
+    const t2027 = Date.parse('2027-01-01T00:00:00Z') / 1000
+    const insights = analyzeLogs([
+      {
+        source: 'node 1 · stratum',
+        lines: [
+          JSON.stringify({ level: 'info', ts: t2002, msg: 'old clock log' }),
+          JSON.stringify({ level: 'error', ts: t2027, msg: 'current clock log' }),
+        ],
+      },
+    ])
+
+    expect(insights.buckets.length).toBeLessThanOrEqual(24)
+    const totalInBuckets = insights.buckets.reduce((acc, b) => acc + b.total, 0)
+    expect(totalInBuckets).toBe(2)
+  })
 })

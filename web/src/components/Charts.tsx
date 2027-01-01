@@ -18,7 +18,7 @@ export function LevelTimelineChart({
     return <p className="muted small">暂无带时间戳的日志，无法绘制时间分布。</p>
   }
 
-  const maxTotal = Math.max(1, ...buckets.map((b) => b.total))
+  const maxTotal = buckets.reduce((m, b) => (b.total > m ? b.total : m), 1)
   const width = 640
   const height = 140
   const padLeft = 34

@@ -174,6 +174,31 @@ func parseNodeMetricsFlag(raw string) []MetricTarget {
 	return out
 }
 
+// buildMetricsHubFromConfig constructs a metricsHub from CLI flag overrides
+// with fallback to console.yaml's Cluster[].MetricsAddr and RouterMetricsAddr.
+func buildMetricsHubFromConfig(nodeMetricsFlag, routerMetricsFlag string, cfg *OpsConfig) *metricsHub {
+	targets := parseNodeMetricsFlag(nodeMetricsFlag)
+	var cfgRouterMetrics string
+	if cfg != nil {
+		cfgRouterMetrics = cfg.RouterMetricsAddr
+		if len(targets) == 0 {
+			for _, cn := range cfg.Cluster {
+				if strings.TrimSpace(cn.MetricsAddr) != "" {
+					targets = append(targets, MetricTarget{
+						ID:   "node-" + strconv.Itoa(cn.ID),
+						Addr: cn.MetricsAddr,
+					})
+				}
+			}
+		}
+	}
+	rMetricsAddr := strings.TrimSpace(routerMetricsFlag)
+	if rMetricsAddr == "" {
+		rMetricsAddr = strings.TrimSpace(cfgRouterMetrics)
+	}
+	return newMetricsHub(targets, rMetricsAddr)
+}
+
 func (h *metricsHub) configured() bool {
 	return len(h.nodeTargets) > 0 || h.routerAddr != ""
 }
@@ -307,6 +332,16 @@ func computeSample(prev, cur *rawPromState, now time.Time) MetricsSample {
 
 	dCount := cur.durCount - prev.durCount
 	dSum := cur.durSumSec - prev.durSumSec
+	if dCount < 0 || dSum < 0 {
+		// Histogram counter reset after target restart: fall back to current
+		// cumulative totals and buckets so the first post-restart sample does
+		// not report a bogus 0 ms latency alongside positive QPS.
+		if cur.durCount > 0 && cur.durSumSec >= 0 {
+			s.AvgMs = (cur.durSumSec / cur.durCount) * 1000
+			s.P95Ms = estimateQuantileMs(cur.durBuckets, 0.95)
+		}
+		return s
+	}
 	if dCount > 0 && dSum >= 0 {
 		s.AvgMs = (dSum / dCount) * 1000
 		deltaBuckets := make(map[float64]float64, len(cur.durBuckets))

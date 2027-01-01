@@ -259,7 +259,16 @@ function formatBucketLabel(ms: number, spanMs: number): string {
   const hh = String(d.getHours()).padStart(2, '0')
   const mm = String(d.getMinutes()).padStart(2, '0')
   const ss = String(d.getSeconds()).padStart(2, '0')
+  if (spanMs >= 24 * 3_600_000) {
+    const mo = String(d.getMonth() + 1).padStart(2, '0')
+    const day = String(d.getDate()).padStart(2, '0')
+    return `${mo}-${day} ${hh}:${mm}`
+  }
   return spanMs <= 10 * 60_000 ? `${hh}:${mm}:${ss}` : `${hh}:${mm}`
+}
+
+function alignedBucketCount(minMs: number, maxMs: number, stepMs: number): number {
+  return Math.floor(maxMs / stepMs) - Math.floor(minMs / stepMs) + 1
 }
 
 function buildBuckets(entries: readonly ParsedLogEntry[], maxBuckets = 24): LevelBucket[] {
@@ -273,22 +282,43 @@ function buildBuckets(entries: readonly ParsedLogEntry[], maxBuckets = 24): Leve
     if (e.tsMs > maxMs) maxMs = e.tsMs
   }
 
+  const safeMax = Math.max(2, maxBuckets)
   const spanMs = Math.max(maxMs - minMs, 1000)
-  // 选择整齐的时间桶步长（5s / 15s / 30s / 1m / 5m / 15m / 1h）
-  const candidates = [5_000, 15_000, 30_000, 60_000, 300_000, 900_000, 3_600_000]
+  // 选择整齐的时间桶步长；若所有预设步长仍超过 safeMax（例如异常时钟跨度），
+  // 继续增大步长直到对齐后的实际桶数 <= safeMax，既不截断日志也不溢出。
+  const candidates = [
+    5_000,
+    15_000,
+    30_000,
+    60_000,
+    300_000,
+    900_000,
+    3_600_000,
+    6 * 3_600_000,
+    24 * 3_600_000,
+  ]
   let stepMs = candidates[candidates.length - 1]
+  let found = false
   for (const c of candidates) {
-    if (Math.ceil(spanMs / c) <= maxBuckets) {
+    if (alignedBucketCount(minMs, maxMs, c) <= safeMax) {
       stepMs = c
+      found = true
       break
     }
   }
+  if (!found) {
+    stepMs = Math.max(stepMs, Math.ceil((spanMs + 1) / (safeMax - 1)))
+    while (alignedBucketCount(minMs, maxMs, stepMs) > safeMax) {
+      stepMs *= 2
+    }
+  }
 
-  const startBucket = Math.floor(minMs / stepMs) * stepMs
-  const endBucket = Math.floor(maxMs / stepMs) * stepMs
+  const startIdx = Math.floor(minMs / stepMs)
+  const endIdx = Math.floor(maxMs / stepMs)
   const map = new Map<number, LevelBucket>()
 
-  for (let b = startBucket; b <= endBucket; b += stepMs) {
+  for (let idx = startIdx; idx <= endIdx; idx++) {
+    const b = idx * stepMs
     map.set(b, {
       bucketMs: b,
       label: formatBucketLabel(b, spanMs),

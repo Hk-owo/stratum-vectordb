@@ -21,7 +21,7 @@ function breakerChipClass(state: string): string {
   switch (state) {
     case 'closed':
       return 'chip ok'
-    case 'half_open':
+    case 'half-open':
       return 'chip warn'
     case 'open':
       return 'chip bad'

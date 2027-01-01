@@ -30,7 +30,7 @@ func newRouterBreakerCollector(rt *router.Router) *routerBreakerCollector {
 		rt: rt,
 		breakerOpen: prometheus.NewDesc(
 			"stratum_router_breaker_open",
-			"Whether the router circuit breaker for an upstream node is currently open (1=open, 0.5=half_open, 0=closed).",
+			"Whether the router circuit breaker for an upstream node is currently open (1=open, 0.5=half-open, 0=closed).",
 			[]string{"layer", "addr"},
 			nil,
 		),
@@ -59,7 +59,7 @@ func (c *routerBreakerCollector) Collect(ch chan<- prometheus.Metric) {
 			switch n.BreakerState {
 			case "open":
 				openVal = 1
-			case "half_open":
+			case "half-open":
 				openVal = 0.5
 			}
 			ch <- prometheus.MustNewConstMetric(c.breakerOpen, prometheus.GaugeValue, openVal, n.Layer, n.Addr)

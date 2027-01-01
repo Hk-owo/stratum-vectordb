@@ -3,11 +3,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"stratum/internal/router"
 )
@@ -87,5 +91,178 @@ go_goroutines 42
 	}
 	if snap.Router.Status.OpenBreakers != 1 {
 		t.Fatalf("OpenBreakers = %d, want 1", snap.Router.Status.OpenBreakers)
+	}
+}
+
+func TestParseNodeMetricsFlagAndBuildFromConfig(t *testing.T) {
+	if got := parseNodeMetricsFlag("  "); len(got) != 0 {
+		t.Fatalf("empty flag = %+v, want empty", got)
+	}
+
+	got := parseNodeMetricsFlag("nodeA=127.0.0.1:9091, , http://127.0.0.1:9092/")
+	if len(got) != 2 {
+		t.Fatalf("len = %d, want 2: %+v", len(got), got)
+	}
+	if got[0].ID != "nodeA" || got[0].Addr != "127.0.0.1:9091" {
+		t.Fatalf("got[0] = %+v", got[0])
+	}
+	if got[1].ID != "node-3" || got[1].Addr != "http://127.0.0.1:9092/" {
+		t.Fatalf("got[1] = %+v", got[1])
+	}
+
+	cfg := &OpsConfig{
+		RouterMetricsAddr: "127.0.0.1:9099",
+		Cluster: []ClusterNode{
+			{ID: 1, MetricsAddr: "127.0.0.1:9091"},
+			{ID: 2, MetricsAddr: ""},
+		},
+	}
+	hub := buildMetricsHubFromConfig("", "", cfg)
+	snap := hub.Snapshot()
+	if !snap.Configured || len(snap.Nodes) != 1 || snap.Nodes[0].ID != "node-1" {
+		t.Fatalf("fallback from config unexpected: %+v", snap)
+	}
+	if !snap.Router.Configured || snap.Router.Addr != "http://127.0.0.1:9099" {
+		t.Fatalf("router addr from config unexpected: %+v", snap.Router)
+	}
+
+	// CLI flags override config.
+	hubOverride := buildMetricsHubFromConfig("n9=127.0.0.1:9999", "https://router:9100/", cfg)
+	snap2 := hubOverride.Snapshot()
+	if len(snap2.Nodes) != 1 || snap2.Nodes[0].ID != "n9" || snap2.Router.Addr != "https://router:9100" {
+		t.Fatalf("CLI override unexpected: %+v", snap2)
+	}
+
+	// Empty targets are skipped.
+	emptyHub := newMetricsHub([]MetricTarget{{ID: "", Addr: "  "}, {ID: "", Addr: "127.0.0.1:9101"}}, "")
+	if len(emptyHub.nodeTargets) != 1 || emptyHub.nodeTargets[0].ID != "http://127.0.0.1:9101" {
+		t.Fatalf("unexpected emptyHub targets: %+v", emptyHub.nodeTargets)
+	}
+}
+
+func TestComputeSampleCounterResetAndHistoryCap(t *testing.T) {
+	t0 := time.Now()
+	prev := &rawPromState{
+		at:        t0,
+		totalReqs: 100,
+		errorReqs: 10,
+		durCount:  100,
+		durSumSec: 2.0,
+		durBuckets: map[float64]float64{
+			0.01:        50,
+			0.05:        95,
+			math.Inf(1): 100,
+		},
+	}
+	// Simulate target restart: counters dropped to smaller values.
+	cur := &rawPromState{
+		at:        t0.Add(5 * time.Second),
+		totalReqs: 10,
+		errorReqs: 1,
+		durCount:  10,
+		durSumSec: 0.2,
+		durBuckets: map[float64]float64{
+			0.01:        5,
+			0.05:        10,
+			math.Inf(1): 10,
+		},
+	}
+	sample := computeSample(prev, cur, cur.at)
+	if sample.QPS != 2 {
+		t.Fatalf("QPS = %v, want 2", sample.QPS)
+	}
+	if sample.AvgMs < 19.9 || sample.AvgMs > 20.1 {
+		t.Fatalf("AvgMs = %v, want ~20ms after reset", sample.AvgMs)
+	}
+	if sample.P95Ms <= 0 {
+		t.Fatalf("P95Ms = %v, want > 0 after reset", sample.P95Ms)
+	}
+
+	// applyScrape error branch and history ring cap.
+	ts := &targetSeries{id: "n1", addr: "http://example"}
+	applyScrape(ts, nil, errors.New("dial failed"), t0)
+	if ts.online || ts.lastErr != "dial failed" {
+		t.Fatalf("expected offline with error, got online=%v err=%q", ts.online, ts.lastErr)
+	}
+	for i := 0; i < metricsHistoryCap+10; i++ {
+		applyScrape(ts, &rawPromState{at: t0.Add(time.Duration(i) * time.Second)}, nil, t0.Add(time.Duration(i)*time.Second))
+	}
+	if len(ts.history) != metricsHistoryCap {
+		t.Fatalf("history len = %d, want %d", len(ts.history), metricsHistoryCap)
+	}
+}
+
+func TestMetricsHubEdgeCasesAndStartAndOpsHandler(t *testing.T) {
+	// estimateQuantileMs edge cases.
+	if v := estimateQuantileMs(nil, 0.95); v != 0 {
+		t.Fatalf("empty buckets = %v, want 0", v)
+	}
+	if v := estimateQuantileMs(map[float64]float64{0.01: 0, math.Inf(1): 0}, 0.95); v != 0 {
+		t.Fatalf("zero buckets = %v, want 0", v)
+	}
+	if v := estimateQuantileMs(map[float64]float64{0.01: 1, math.Inf(1): 10}, 0.95); v != 10 {
+		t.Fatalf("tail +Inf bucket = %v, want 10ms", v)
+	}
+
+	// parsePromLine & extractLabel malformed inputs.
+	if _, _, _, ok := parsePromLine("broken{no_close 1"); ok {
+		t.Fatal("expected parsePromLine failure on unclosed brace")
+	}
+	if _, _, _, ok := parsePromLine("singlefield"); ok {
+		t.Fatal("expected parsePromLine failure on single field")
+	}
+	if _, _, _, ok := parsePromLine("metric{}"); ok {
+		t.Fatal("expected parsePromLine failure on missing value")
+	}
+	if _, _, _, ok := parsePromLine("metric NaN"); ok {
+		t.Fatal("expected parsePromLine failure on NaN")
+	}
+	if extractLabel(`code="OK`, "code") != "" || extractLabel(`a="b"`, "missing") != "" {
+		t.Fatal("extractLabel should return empty on missing or unterminated label")
+	}
+
+	// Non-200 HTTP errors and malformed JSON from router/status.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/metrics":
+			w.WriteHeader(http.StatusInternalServerError)
+		case "/router/status":
+			_, _ = w.Write([]byte("{bad-json"))
+		}
+	}))
+	defer errSrv.Close()
+
+	hub := newMetricsHub([]MetricTarget{{ID: "bad-node", Addr: errSrv.URL}}, errSrv.URL)
+	ctx, cancel := context.WithCancel(context.Background())
+	hub.Start(ctx, 20*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	snap := hub.Snapshot()
+	if len(snap.Nodes) != 1 || snap.Nodes[0].Online || !strings.Contains(snap.Nodes[0].Error, "500") {
+		t.Fatalf("expected offline node with HTTP 500, got %+v", snap.Nodes)
+	}
+	if snap.Router.Online || snap.Router.Error == "" {
+		t.Fatalf("expected offline router with error, got %+v", snap.Router)
+	}
+
+	// Unconfigured hub Start/ScrapeOnce are no-ops.
+	unconfigured := newMetricsHub(nil, "")
+	unconfigured.Start(context.Background(), 0)
+	unconfigured.ScrapeOnce(context.Background())
+
+	// opsManager.handleMetrics with nil hub and non-nil hub.
+	mgr := &opsManager{}
+	recNil := httptest.NewRecorder()
+	mgr.handleMetrics(recNil, httptest.NewRequest(http.MethodGet, "/ops/metrics", http.NoBody))
+	if recNil.Code != http.StatusOK {
+		t.Fatalf("nil hub /ops/metrics = %d, want 200", recNil.Code)
+	}
+
+	mgr.metrics = hub
+	recSet := httptest.NewRecorder()
+	mgr.handleMetrics(recSet, httptest.NewRequest(http.MethodGet, "/ops/metrics", http.NoBody))
+	if recSet.Code != http.StatusOK {
+		t.Fatalf("set hub /ops/metrics = %d, want 200", recSet.Code)
 	}
 }
