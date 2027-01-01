@@ -131,6 +131,7 @@ message IndexPresenceRequest {
 }
 message IndexPresenceResponse {
   bool present = 1;
+  int64 node_id = 2;
 }
 
 message FenceKBReplicaRequest {

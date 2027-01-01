@@ -277,7 +277,7 @@ export function Versions({
                           title="清除本机索引熔断并重建索引"
                           onClick={() =>
                             rebuild.mutate(
-                              { knowledge_base_id: kbId, version_id: v.version_id },
+                              { knowledge_base_id: kbId, version_id: v.version_id, target_node_id: '0' },
                               {
                                 onSuccess: () =>
                                   setActionMsg(`已触发 v${v.version_id} 重建索引`),

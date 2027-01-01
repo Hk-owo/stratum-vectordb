@@ -279,7 +279,11 @@ export function SystemStatus() {
               className="btn-sm"
               disabled={rebuild.isPending}
               onClick={() =>
-                rebuild.mutate({ knowledge_base_id: f.kb_id, version_id: f.version_id })
+                rebuild.mutate({
+                  knowledge_base_id: f.kb_id,
+                  version_id: f.version_id,
+                  target_node_id: f.node_id,
+                })
               }
             >
               重建索引

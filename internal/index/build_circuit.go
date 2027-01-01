@@ -83,6 +83,17 @@ func (im *IndexManagerImpl) clearBuildFailureLocked(key indexKey) {
 	delete(im.buildFailures, key)
 }
 
+// advanceBuildGenLocked increments key's build generation so any in-flight build
+// started before an InstallIndex or Discard will not publish stale results or
+// reopen the circuit breaker. Caller holds im.mu.
+func (im *IndexManagerImpl) advanceBuildGenLocked(key indexKey) uint64 {
+	if im.buildGen == nil {
+		im.buildGen = make(map[indexKey]uint64)
+	}
+	im.buildGen[key]++
+	return im.buildGen[key]
+}
+
 // clearBuildFailuresByKBLocked drops all circuit breaker entries for kbID.
 // Caller holds im.mu.
 func (im *IndexManagerImpl) clearBuildFailuresByKBLocked(kbID string) {

@@ -11,7 +11,6 @@ import { docIdOf } from '../ingest/docid'
 import { sha256Hex } from '../ingest/hash'
 import { UnsupportedFileError, acceptedExtensions, parseFile } from '../ingest/parsers'
 import { loadDigests, saveDigests, summarize, type QueueItem, type QueueStatus } from '../ingest/queue'
-import { loadPrefs, savePrefs } from '../settings/store'
 
 const STATUS_LABEL: Readonly<Record<QueueStatus, string>> = {
   pending: '待解析',
@@ -39,19 +38,7 @@ export function Documents({
   const [notice, setNotice] = useState<{ tone: '' | 'ok' | 'warn'; text: string } | null>(null)
   const [dragging, setDragging] = useState(false)
   const [pendingActivation, setPendingActivation] = useState<string | null>(null)
-  const [durableOnly, setDurableOnly] = useState(true)
   const [deleteDocId, setDeleteDocId] = useState('')
-
-  useEffect(() => {
-    void (async () => {
-      setDurableOnly((await loadPrefs()).durable_only)
-    })()
-  }, [])
-
-  function toggleDurableOnly(next: boolean) {
-    setDurableOnly(next)
-    void savePrefs({ durable_only: next })
-  }
 
   // 切换知识库时清空上个库的队列，避免把 KB-A 的待提交文档误发到 KB-B
   const [queueKbId, setQueueKbId] = useState<string | null>(kbId)
@@ -203,9 +190,7 @@ export function Documents({
         void appendHistory({
           kind: 'submit',
           knowledge_base_id: kbId,
-          detail:
-            `${summary.succeededDocIds.length + summary.deletedDocIds.length} 项变更 → ${done} 个版本（${summary.versions.map((v) => `v${v}`).join('、')}）` +
-            (durableOnly ? '，按 DATA_DURABLE 收口' : ''),
+          detail: `${summary.succeededDocIds.length + summary.deletedDocIds.length} 项变更 → ${done} 个版本（${summary.versions.map((v) => `v${v}`).join('、')}）`,
         })
       }
 
@@ -216,9 +201,7 @@ export function Documents({
         done > 0
           ? {
               tone: 'ok',
-              text: durableOnly
-                ? `已落盘（多数派已确认）：${summary.versions.map((v) => `v${v}`).join('、')}。`
-                : `已落盘、索引已就绪：版本 ${summary.versions.map((v) => `v${v}`).join('、')}`,
+              text: `已落盘（多数派已确认）：${summary.versions.map((v) => `v${v}`).join('、')}。`,
             }
           : { tone: 'warn', text: '没有任何批次落地，请查看队列中的失败原因' },
       )
@@ -315,20 +298,6 @@ export function Documents({
       </form>
 
       <div className="status-section">
-        <label className="checkbox-row">
-          <input
-            type="checkbox"
-            checked={durableOnly}
-            disabled={disabled}
-            onChange={(e) => toggleDurableOnly(e.target.checked)}
-          />
-          <span>
-            <strong>只等数据落盘（推荐）</strong>{' '}
-            <span className="muted small">
-              每批等到多数派落盘即完成（<code>DATA_DURABLE</code>）；取消勾选则同时预热并等待索引就绪。
-            </span>
-          </span>
-        </label>
         <details className="advanced">
           <summary>了解版本提交与激活说明</summary>
           <p className="muted small" style={{ margin: '6px 0 0', lineHeight: 1.65 }}>

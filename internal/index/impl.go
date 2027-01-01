@@ -518,8 +518,13 @@ type IndexManagerImpl struct {
 	// buildFailures tracks local per-(kbID, versionID) index build circuit
 	// breaker state in memory (never replicated to Raft). Guarded by mu.
 	buildFailures  map[indexKey]*buildFailureEntry
+	buildGen       map[indexKey]uint64
 	buildsOKTotal  uint64
 	buildsErrTotal uint64
+
+	// onBuildDone is an optional test-only hook invoked at the very end of
+	// doBuild's cleanup (after callbacks), providing a deterministic barrier.
+	onBuildDone func(kbID string, versionID int64)
 
 	callbacks        []BuildCompleteCallback
 	contextCallbacks []func(context.Context, string, int64) error

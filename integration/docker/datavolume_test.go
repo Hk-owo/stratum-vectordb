@@ -193,11 +193,16 @@ func awaitDataDurable(t *testing.T, ctx context.Context, addr, kbID string, vers
 // against it succeeds (triggering on-demand index build on the storage tier).
 func waitVersionReady(t *testing.T, ctx context.Context, addr, kbID string, versionID int64, timeout time.Duration) {
 	t.Helper()
+	waitVersionReadyWithVec(t, ctx, addr, kbID, versionID, queryVector(768), timeout)
+}
+
+func waitVersionReadyWithVec(t *testing.T, ctx context.Context, addr, kbID string, versionID int64, vec []float32, timeout time.Duration) {
+	t.Helper()
 	awaitDataDurable(t, ctx, addr, kbID, versionID, timeout)
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for {
-		_, err := serveFrom(ctx, addr, kbID, versionID)
+		_, err := serveVector(ctx, addr, kbID, versionID, vec, 5)
 		if err == nil {
 			return
 		}

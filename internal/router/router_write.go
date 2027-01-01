@@ -60,6 +60,12 @@ func Forward[T any](r *Router, ctx context.Context, fullMethod, kbID string, fn 
 	// what the gate above always claimed.
 	ctx = r.mark.Stamp(ctx)
 	if isStorageMethod(fullMethod) {
+		if fo.targetNodeID > 0 {
+			if r.requireDirectory && r.storagePool != nil {
+				return forwardTargetDirectoryNode(r, ctx, fo.targetNodeID, kbID, fn, stationStart)
+			}
+			return forwardTargetStaticNode(r, ctx, fo.targetNodeID, fn)
+		}
 		if r.requireDirectory && kbID == "" && r.storagePool != nil {
 			return forwardDirectoryNodes(r, ctx, fn, stationStart)
 		}
@@ -124,6 +130,15 @@ type forwardOpts struct {
 	// means the caller did not pin, and the routing table's expected version is
 	// the credential.
 	pinnedVersion int64
+	// targetNodeID pins a storage-layer RPC (such as RebuildIndex for a node's
+	// local build circuit breaker) to the specific storage node ID that reported it.
+	targetNodeID int64
+}
+
+// WithTargetStorageNode pins a storage-layer forwarded call to the specific
+// storage node with the given ID.
+func WithTargetStorageNode(nodeID int64) ForwardOption {
+	return func(o *forwardOpts) { o.targetNodeID = nodeID }
 }
 
 // WithPinnedVersion tells the router the caller asked for one SPECIFIC version,
@@ -397,6 +412,7 @@ var writeTerminalReasons = map[string]bool{
 	// Raft-replicated state, so no other candidate can disagree about whether
 	// the version's data has landed.
 	"version_pending": true,
+	"version_failed":  true,
 }
 
 // retryableReasons names the sentinels that mean "another candidate may
@@ -412,6 +428,9 @@ var retryableReasons = map[string]bool{
 	"placement_unknown":      true,
 	// This replica has not built the version's index (yet); another one may have.
 	"index_not_ready": true,
+	// Local index build circuit breaker is open on THIS replica; another healthy
+	// replica may already serve the version. Terminal for writes (see writeTerminalReasons).
+	"version_failed": true,
 	// This replica IS building the version's index, and the caller waited out
 	// load_wait_timeout_ms for it. The same family as index_not_ready — local and
 	// transient, and another candidate may already be serving the version — with

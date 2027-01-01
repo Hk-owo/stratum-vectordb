@@ -268,7 +268,7 @@ func writeVersion(t *testing.T, ctx context.Context, addr, kbID string, docs []d
 		}
 		parent = writeChanges(t, ctx, addr, kbID, parent, changes)
 		if end < len(docs) {
-			waitVersionReady(t, ctx, addr, kbID, parent, indexBuildTimeout())
+			awaitDataDurable(t, ctx, addr, kbID, parent, indexBuildTimeout())
 		}
 	}
 	return parent

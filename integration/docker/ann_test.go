@@ -75,7 +75,7 @@ func TestANN(t *testing.T) {
 		// reconcile its service lease (5 s cadence) before a long write.
 		time.Sleep(7 * time.Second)
 		v := writeVersion(t, ctx, addr, id, docs)
-		waitVersionReady(t, ctx, addr, id, v, 3*time.Minute)
+		waitVersionReadyWithVec(t, ctx, addr, id, v, ds.Queries[0], 3*time.Minute)
 		info, err := kb.GetKnowledgeBase(ctx, &pb.GetKnowledgeBaseRequest{KnowledgeBaseId: id})
 		if err != nil || info.GetKnowledgeBase().GetQuantizer() != req.Quantizer {
 			t.Fatalf("unexpected quantizer %s: %v %v", name, info, err)

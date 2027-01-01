@@ -425,6 +425,7 @@ func (s *AdminServiceImpl) indexBuildFailuresPayload() []*pb.IndexBuildFailure {
 			LastError:      f.LastError,
 			RetryAfterUnix: f.RetryAfter.Unix(),
 			Deterministic:  f.Deterministic,
+			NodeId:         s.nodeID,
 		})
 	}
 	return out

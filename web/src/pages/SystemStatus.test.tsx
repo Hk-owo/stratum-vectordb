@@ -46,6 +46,7 @@ function status(): GetSystemStatusResponse {
         last_error: 'vecstore rejected vector dimension',
         retry_after_unix: '1900000000',
         deterministic: true,
+        node_id: '11',
       },
     ],
   }

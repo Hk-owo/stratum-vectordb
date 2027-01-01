@@ -227,7 +227,8 @@ func (im *IndexManagerImpl) InstallIndex(ctx context.Context, kbID string, versi
 	// lock, the callback is a Raft proposal, and the sender of the push is waiting
 	// on this call's ack. invokeCallback covers its own retries.
 	im.mu.Lock()
-	im.clearBuildFailureLocked(indexKey{kbID, versionID})
+	im.clearBuildFailureLocked(key)
+	im.advanceBuildGenLocked(key)
 	hasCallbacks := len(im.callbacks)+len(im.contextCallbacks) > 0
 	im.mu.Unlock()
 	if hasCallbacks {

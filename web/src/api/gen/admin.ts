@@ -66,6 +66,7 @@ export interface IndexBuildFailure {
   last_error: string;
   retry_after_unix: string;
   deterministic: boolean;
+  node_id: string;
 }
 
 export interface WALAlert {
@@ -278,6 +279,11 @@ export interface GetClusterStatusResponse {
 export interface RebuildIndexRequest {
   knowledge_base_id: string;
   version_id: string;
+  /**
+   * Optional: when > 0, the router forwards RebuildIndex specifically to the
+   * storage node with this ID (e.g. the node that reported an IndexBuildFailure).
+   */
+  target_node_id: string;
 }
 
 export interface RebuildIndexResponse {

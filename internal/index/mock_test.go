@@ -350,12 +350,14 @@ func TestMockIndexManager_BuildCallback_SuccessAndFailure(t *testing.T) {
 
 	var mu sync.Mutex
 	succeeded := make(map[int64]bool)
-	done := make(chan struct{}, 2)
+	buildDone := make(chan int64, 2)
+	m.onBuildDone = func(_ string, versionID int64) {
+		buildDone <- versionID
+	}
 	m.RegisterBuildCallback(func(kbID string, versionID int64) error {
 		mu.Lock()
 		succeeded[versionID] = true
 		mu.Unlock()
-		done <- struct{}{}
 		return nil
 	})
 
@@ -366,10 +368,12 @@ func TestMockIndexManager_BuildCallback_SuccessAndFailure(t *testing.T) {
 		t.Fatalf("TriggerBuild(2): %v", err)
 	}
 
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for version 1 build callback")
+	for i := 0; i < 2; i++ {
+		select {
+		case <-buildDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for both builds to finish")
+		}
 	}
 
 	mu.Lock()

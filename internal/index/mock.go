@@ -72,7 +72,8 @@ type MockIndexManager struct {
 	// interested records every version RecordInterest was called for, in order,
 	// so a test can assert that an explicit operator request (RebuildIndex /
 	// WarmupVersion) registered the version for retention protection.
-	interested []int64
+	interested  []int64
+	onBuildDone func(kbID string, versionID int64)
 
 	pingErr error // injectable for tests exercising HealthCheck DEGRADED/UNHEALTHY paths
 }
@@ -149,6 +150,9 @@ func (m *MockIndexManager) TriggerBuild(ctx context.Context, kbID string, versio
 			for _, cb := range callbacks {
 				_ = cb(kbID, versionID)
 			}
+		}
+		if hook := m.onBuildDone; hook != nil {
+			hook(kbID, versionID)
 		}
 	}()
 

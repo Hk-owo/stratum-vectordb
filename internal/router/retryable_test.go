@@ -56,12 +56,6 @@ func TestIsRetryableErr_DecidesOnTheSentinelNotTheCode(t *testing.T) {
 			want: false,
 		},
 		{
-			// Terminal: the index build failed for good.
-			name: "version failed",
-			err:  stratumerrors.ToGRPCStatus(stratumerrors.ErrVersionFailed),
-			want: false,
-		},
-		{
 			// Terminal: the DATA side was declared lost. Ask another replica and it
 			// answers the same thing, because the verdict is replicated — the caller
 			// has to write again under a new client_request_id.
@@ -73,16 +67,22 @@ func TestIsRetryableErr_DecidesOnTheSentinelNotTheCode(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			// These verdicts are the same for a read and a write: index_* means
-			// "another replica may have it", and the terminal ones mean "do not
-			// retry anywhere". version_pending is the one reason that differs by
-			// path, and it has its own case below.
 			for _, forWrite := range []bool{false, true} {
 				if got := isRetryableErr(tc.err, forWrite); got != tc.want {
 					t.Fatalf("isRetryableErr(%v, forWrite=%v) = %v, want %v", tc.err, forWrite, got, tc.want)
 				}
 			}
 		})
+	}
+}
+
+func TestIsRetryableErr_VersionFailedRetriesReadsOnly(t *testing.T) {
+	err := stratumerrors.ToGRPCStatus(stratumerrors.ErrVersionFailed)
+	if !isRetryableErr(err, false) {
+		t.Fatal("local index build circuit open (version_failed) must be retryable on reads so another replica can serve")
+	}
+	if isRetryableErr(err, true) {
+		t.Fatal("version_failed must remain terminal on writes")
 	}
 }
 

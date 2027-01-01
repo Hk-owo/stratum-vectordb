@@ -75,6 +75,9 @@ func TestIndexManager_TriggerBuildFailure(t *testing.T) {
 	}
 	im := newTestManager(t, vc, ds, cfg)
 
+	buildDone := make(chan struct{}, 1)
+	im.onBuildDone = func(string, int64) { buildDone <- struct{}{} }
+
 	var cbCalled atomic.Int32
 	im.RegisterBuildCallback(func(kbID string, versionID int64) error {
 		cbCalled.Add(1)
@@ -85,10 +88,12 @@ func TestIndexManager_TriggerBuildFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TriggerBuild should return immediately: %v", err)
 	}
-	if !testutil.Eventually(5*time.Second, func() bool {
-		_, open := im.BuildCircuitOpen("kb-1", 1)
-		return open
-	}) {
+	select {
+	case <-buildDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("build did not finish")
+	}
+	if _, open := im.BuildCircuitOpen("kb-1", 1); !open {
 		t.Fatal("expected build failure circuit to open")
 	}
 	if cbCalled.Load() != 0 {
@@ -219,6 +224,9 @@ func TestIndexManager_BuildReportsDocumentsWithoutChunks(t *testing.T) {
 	im := newTestManager(t, vc, ds, IndexManagerConfig{LRUCapacity: 4, LoadWaitTimeout: 5 * time.Second, VecstoreAddr: "unused"})
 	im.logger = zap.New(core)
 
+	buildDone := make(chan struct{}, 1)
+	im.onBuildDone = func(string, int64) { buildDone <- struct{}{} }
+
 	var cbCalled atomic.Int32
 	im.RegisterBuildCallback(func(kbID string, versionID int64) error {
 		cbCalled.Add(1)
@@ -228,10 +236,12 @@ func TestIndexManager_BuildReportsDocumentsWithoutChunks(t *testing.T) {
 	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
 		t.Fatalf("TriggerBuild failed: %v", err)
 	}
-	if !testutil.Eventually(5*time.Second, func() bool {
-		_, open := im.BuildCircuitOpen("kb-1", 1)
-		return open
-	}) {
+	select {
+	case <-buildDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("build did not finish")
+	}
+	if _, open := im.BuildCircuitOpen("kb-1", 1); !open {
 		t.Fatal("expected build failure circuit to open")
 	}
 	if cbCalled.Load() != 0 {
@@ -287,6 +297,9 @@ func TestIndexManager_DocumentsWithoutChunksIsNeverReportedReady(t *testing.T) {
 	im := newTestManager(t, vc, ds, IndexManagerConfig{LRUCapacity: 4, LoadWaitTimeout: 5 * time.Second, VecstoreAddr: "unused"})
 	im.logger = zap.NewNop()
 
+	buildDone := make(chan struct{}, 1)
+	im.onBuildDone = func(string, int64) { buildDone <- struct{}{} }
+
 	var cbCalled atomic.Int32
 	im.RegisterBuildCallback(func(kbID string, versionID int64) error {
 		cbCalled.Add(1)
@@ -296,10 +309,12 @@ func TestIndexManager_DocumentsWithoutChunksIsNeverReportedReady(t *testing.T) {
 	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
 		t.Fatalf("TriggerBuild: %v", err)
 	}
-	if !testutil.Eventually(5*time.Second, func() bool {
-		_, open := im.BuildCircuitOpen("kb-1", 1)
-		return open
-	}) {
+	select {
+	case <-buildDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("build did not finish")
+	}
+	if _, open := im.BuildCircuitOpen("kb-1", 1); !open {
 		t.Fatal("expected build failure circuit to open")
 	}
 	if cbCalled.Load() != 0 {

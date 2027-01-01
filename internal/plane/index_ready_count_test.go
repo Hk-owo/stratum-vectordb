@@ -25,12 +25,20 @@ func TestIndexReadyReplicaCount_ExcludesTheAsker(t *testing.T) {
 			{ID: 3, Addr: "s3:7000", State: storage.NodeActive},
 		},
 	}
-	present := map[string]bool{"s1:7000": true, "s2:7000": true, "s3:7000": true}
+	present := map[string]struct {
+		ok bool
+		id int64
+	}{
+		"s1:7000": {true, 1},
+		"s2:7000": {true, 2},
+		"s3:7000": {true, 3},
+	}
 	cp := NewLocalControlPlane(
 		meta,
 		WithKBPlacement(func(context.Context, string) (storage.Snapshot, error) { return snap, nil }),
-		WithIndexPresence(func(_ context.Context, addr, _ string, _ int64) (bool, error) {
-			return present[addr], nil
+		WithIndexPresence(func(_ context.Context, addr, _ string, _ int64) (bool, int64, error) {
+			p := present[addr]
+			return p.ok, p.id, nil
 		}),
 	)
 
@@ -49,6 +57,42 @@ func TestIndexReadyReplicaCount_ExcludesTheAsker(t *testing.T) {
 	}
 	if got != 3 {
 		t.Fatalf("count = %d, want 3 when the asker is not among the servers", got)
+	}
+}
+
+func TestIndexReadyReplicaCount_RejectsAliasedOrMismatchedIdentity(t *testing.T) {
+	meta := &stubMeta{versions: map[string][]types.VersionMeta{
+		"kb-1": {{VersionID: 7}},
+	}}
+	snap := storage.Snapshot{
+		Placement: storage.Placement{KBID: "kb-1", Epoch: 1, ReplicaIDs: []int64{1, 2, 3}, RequiredReplicas: 3},
+		Nodes: []storage.Node{
+			{ID: 1, Addr: "s1:7000", State: storage.NodeActive},
+			{ID: 2, Addr: "s2-alias:7000", State: storage.NodeActive}, // misconfigured alias pointing to node 1
+			{ID: 3, Addr: "s3:7000", State: storage.NodeActive},
+		},
+	}
+	cp := NewLocalControlPlane(
+		meta,
+		WithKBPlacement(func(context.Context, string) (storage.Snapshot, error) { return snap, nil }),
+		WithIndexPresence(func(_ context.Context, addr, _ string, _ int64) (bool, int64, error) {
+			switch addr {
+			case "s1:7000", "s2-alias:7000":
+				return true, 1, nil // answers as node 1
+			case "s3:7000":
+				return true, 3, nil
+			default:
+				return false, 0, nil
+			}
+		}),
+	)
+
+	got, err := cp.IndexReadyReplicaCount(context.Background(), "kb-1", 7, 1)
+	if err != nil {
+		t.Fatalf("IndexReadyReplicaCount: %v", err)
+	}
+	if got != 1 {
+		t.Fatalf("count = %d, want 1 (s2-alias answered as asker node 1 and must not be counted)", got)
 	}
 }
 

@@ -33,8 +33,8 @@ type MetadataProposer interface {
 }
 
 // IndexPresenceProber probes whether a peer storage replica holds a serviceable
-// index artifact for (kbID, versionID).
-type IndexPresenceProber func(ctx context.Context, addr, kbID string, versionID int64) (bool, error)
+// index artifact for (kbID, versionID), returning (present, responderNodeID, err).
+type IndexPresenceProber func(ctx context.Context, addr, kbID string, versionID int64) (bool, int64, error)
 
 // DefaultFailureBudget is how many failed attempts a version tolerates before
 // the control layer declares it permanently failed
@@ -306,16 +306,24 @@ func (c *LocalControlPlane) IndexReadyReplicaCount(ctx context.Context, kbID str
 		return 0, err
 	}
 	count := 0
-	for _, addr := range snap.Addresses(except) {
-		if addr == "" {
+	seen := make(map[int64]bool, len(snap.Nodes))
+	for _, n := range snap.Nodes {
+		if n.ID == except || n.Addr == "" {
 			continue
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		present, probeErr := prober(probeCtx, addr, kbID, versionID)
+		present, respNodeID, probeErr := prober(probeCtx, n.Addr, kbID, versionID)
 		cancel()
-		if probeErr == nil && present {
-			count++
+		if probeErr != nil || !present {
+			continue
 		}
+		// Reject mismatched or aliased responders (e.g. a directory alias pointing
+		// back to `except` or to an already-counted replica).
+		if respNodeID != n.ID || seen[respNodeID] {
+			continue
+		}
+		seen[respNodeID] = true
+		count++
 	}
 	return count, nil
 }

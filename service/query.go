@@ -544,11 +544,11 @@ func (s *QueryServiceImpl) Query(ctx context.Context, req *pb.QueryRequest) (*pb
 	scanned, answered, scanErr := s.indexManager.TrySearch(ctx, kbID, versionID, req.Vector, searchTopK)
 	stageSearch = time.Since(scanStart)
 	switch {
-	case answered && scanErr == nil:
+	case scanErr != nil:
+		searchResults, searchErr = scanned, scanErr
+	case answered:
 		searchResults = scanned
 		s.warmIndexInBackground(kbID, versionID)
-	case answered:
-		searchResults, searchErr = scanned, scanErr
 	default:
 		if snap, open := s.indexManager.BuildCircuitOpen(kbID, versionID); open {
 			return nil, stratumerrors.ToGRPCStatus(fmt.Errorf("%w: %s: version %d index build circuit open: %s",

@@ -268,9 +268,13 @@ func (s *AdminServer) GetClusterStatus(ctx context.Context, req *pb.GetClusterSt
 }
 
 func (s *AdminServer) RebuildIndex(ctx context.Context, req *pb.RebuildIndexRequest) (*pb.RebuildIndexResponse, error) {
+	var opts []ForwardOption
+	if id := req.GetTargetNodeId(); id > 0 {
+		opts = append(opts, WithTargetStorageNode(id))
+	}
 	return forwarded(Forward(s.r, ctx, pb.AdminService_RebuildIndex_FullMethodName, req.GetKnowledgeBaseId(), func(idx int, ctx context.Context) (*pb.RebuildIndexResponse, error) {
 		return s.r.adminClient(ctx, idx).RebuildIndex(ctx, req)
-	}))
+	}, opts...))
 }
 
 func (s *AdminServer) WarmupVersion(ctx context.Context, req *pb.WarmupVersionRequest) (*pb.WarmupVersionResponse, error) {

@@ -140,6 +140,10 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 	kbID, versionID, graphFree := req.kbID, req.versionID, req.graphFree
 	key := indexKey{kbID, versionID}
 
+	im.mu.Lock()
+	startGen := im.buildGen[key]
+	im.mu.Unlock()
+
 	buildOK := true
 	var buildErrMsg string
 	deterministicFail := false
@@ -150,6 +154,11 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 	var buildUs time.Duration
 
 	defer func() {
+		defer func() {
+			if hook := im.onBuildDone; hook != nil {
+				hook(kbID, versionID)
+			}
+		}()
 		if r := recover(); r != nil {
 			im.logger.Error("index build panicked",
 				zap.String("kb_id", kbID), zap.Int64("version_id", versionID),
@@ -182,6 +191,21 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 
 		im.mu.Lock()
 		delete(im.loading, key)
+		deleted := im.deletedVersions[key] || im.deletedKBs[kbID]
+		superseded := im.buildGen[key] != startGen
+		if deleted || superseded {
+			im.cond.Broadcast()
+			im.mu.Unlock()
+			if deleted && buildOK && im.vectorIndexClient != nil {
+				dropCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_, _ = im.vectorIndexClient.Drop(dropCtx, &vecstorepb.DropIndexRequest{
+					KbId:      kbID,
+					VersionId: versionID,
+				})
+				cancel()
+			}
+			return
+		}
 		if buildOK {
 			im.clearBuildFailureLocked(key)
 			atomic.AddUint64(&im.buildsOKTotal, 1)
