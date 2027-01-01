@@ -9,6 +9,7 @@ import (
 	"time"
 
 	pb "stratum/api/proto/stratum"
+	serrors "stratum/internal/errors"
 	"stratum/internal/types"
 	"stratum/testutil"
 )
@@ -23,13 +24,18 @@ type fakeDataSyncServer struct {
 	received   []string // "kb/version"
 	fail       bool
 	acceptOnly bool
+	pauseCalls int
 }
 
 func (s *fakeDataSyncServer) ExecuteVersionWrite(_ context.Context, req *pb.ExecuteVersionWriteRequest) (*pb.ExecuteVersionWriteResponse, error) {
 	s.mu.Lock()
 	s.received = append(s.received, req.GetKnowledgeBaseId()+"/"+strconv.FormatInt(req.GetVersionId(), 10))
+	paused := len(s.received) <= s.pauseCalls
 	fail, acceptOnly := s.fail, s.acceptOnly
 	s.mu.Unlock()
+	if paused {
+		return nil, serrors.ToGRPCStatus(serrors.ErrStorageServicePaused)
+	}
 	if fail {
 		return nil, errors.New("candidate refused the write")
 	}
@@ -191,5 +197,32 @@ func TestCoordinatorDispatcher_BudgetScalesWithTheBatch(t *testing.T) {
 
 	if huge := d.candidateBudget(1 << 30); huge != maxCandidateTimeout {
 		t.Fatalf("a huge batch must be capped: got %v, want %v", huge, maxCandidateTimeout)
+	}
+}
+
+func TestCoordinatorDispatcher_RetryPausedReplica(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		pauseCalls int
+		wantErr    bool
+	}{
+		{"reconciled", 1, false}, {"still paused", 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &fakeDataSyncServer{pauseCalls: tc.pauseCalls}
+			addr := testutil.ServeDataSync(t, s)
+			d := NewCoordinatorDispatcher(CoordinatorDispatcherConfig{
+				Replicas: func(context.Context) ([]string, error) { return []string{addr}, nil },
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			chosen, err := d.Dispatch(ctx, "kb-1", 7, 6, dispatchChanges())
+			if (err != nil) != tc.wantErr || (!tc.wantErr && chosen != addr) {
+				t.Fatalf("chosen=%q err=%v", chosen, err)
+			}
+			if got := s.got(); len(got) != 2 || got[0] != "kb-1/7" || got[1] != "kb-1/7" {
+				t.Fatalf("attempts = %v", got)
+			}
+		})
 	}
 }

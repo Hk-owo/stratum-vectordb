@@ -235,26 +235,22 @@ jobs:
           fi
           exit $status
 
-      - name: 收集 T4 持久化超时版本的节点错误
-        if: failure()
+      - name: 收集 T4 写入派发、重试结果和副本错误
+        if: always()
         run: |
           [[ -f t4.log ]] || exit 0
-          # 后续用例可能继续跑几分钟，按 KB 和版本筛选，避免只看到最后一次故障注入。
-          sed -nE 's/.*AwaitVersion\(DATA_DURABLE\) for (kb-[a-f0-9]+) v([0-9]+) on .*/\1 \2/p' t4.log |
-          sort -u | while read -r kb version; do
-            for node in stratum-node-{control,storage}{1,2,3}; do
-              echo "::group::$node $kb v$version"
-              docker logs "$node" 2>&1 |
-                jq -Rrc --arg kb "$kb" --argjson version "$version" '
-                  fromjson? | objects
-                  | select(.kb_id == $kb)
-                  | select(.version_id == $version or (.version_id == 0 and .entry_type != null))
-                  | select(.level == "warn" or .level == "error")
-                  | {ts, caller, msg, version_id, entry_type, candidate, replica, error}
-                ' | head -c 16384 || true
-              echo
-              echo "::endgroup::"
-            done
+          # 测试进程可能被总超时中断，不能依赖单个用例打印超时信息。
+          for node in stratum-node-{control,storage}{1,2,3}; do
+            echo "::group::$node"
+            docker logs "$node" 2>&1 |
+              jq -Rrc '
+                fromjson? | objects
+                | select(.level == "warn" or .level == "error" or .pass == 2)
+                | select(.kb_id and (.caller | test("(coordinator_dispatch|dispatch|write_dispatch|fanout|push_handler)\\.go:")))
+                | {ts, caller, msg, kb_id, version_id, pass, entry_type, candidate, replica, error}
+              ' | head -c 131072 || true
+            echo
+            echo "::endgroup::"
           done
 
       - name: 清理集群
