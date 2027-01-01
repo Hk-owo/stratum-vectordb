@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -651,6 +652,47 @@ func TestT4_QueryLatency(t *testing.T) {
 
 // --- T4-6: §8.6(d) collection under real dead weight ------------------------
 
+// A direct query can answer by scanning while the index warms in the background.
+// Wait for the same readiness reports that the collector counts, and ask missing
+// replicas directly instead of relying on the background standby sweep.
+func awaitGCIndexes(t *testing.T, ctx context.Context, addr, kbID string, version int64, members []int64, want int) {
+	t.Helper()
+	if len(members) < want {
+		t.Fatalf("GC needs %d replicas for %s v%d, placement has %v", want, kbID, version, members)
+	}
+	kb, _, _, conn, err := dialNode(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	var ready []int64
+	for ctx.Err() == nil {
+		resp, err := awaitOnce(ctx, kb, kbID, version, 1000)
+		if err != nil {
+			t.Fatalf("read index readiness for %s v%d: %v", kbID, version, err)
+		}
+		ready = resp.GetVersion().GetIndexReadyNodes()
+		var missing []int64
+		for _, id := range members {
+			if !slices.Contains(ready, id) {
+				missing = append(missing, id)
+			}
+		}
+		if len(members)-len(missing) >= want {
+			t.Logf("GC %s v%d index ready on %v", kbID, version, ready)
+			return
+		}
+		for _, id := range missing {
+			// A cold replica may return index_not_ready while scheduling the build.
+			_, _ = queryDirect(ctx, storageAddrOf(t, id), kbID, version)
+		}
+		time.Sleep(time.Second)
+	}
+	t.Fatalf("GC %s v%d needs %d ready indexes, last ready=%v placement=%v", kbID, version, want, ready, members)
+}
+
 // TestT4_GCPressure needs the two-tier fixture's GC scanner and collection
 // enabled. Check actual parent reuse, compaction on disk, then live reads.
 func TestT4_GCPressure(t *testing.T) {
@@ -677,6 +719,7 @@ func TestT4_GCPressure(t *testing.T) {
 	if len(members) == 0 {
 		t.Fatalf("missing placement for %s", kbID)
 	}
+	awaitGCIndexes(t, ctx, leaderAddr, kbID, baseVersion, members, len(members))
 	for _, id := range members {
 		if awaitDirectServable(t, ctx, storageAddrOf(t, id), kbID, baseVersion, indexBuildTimeout()) == nil {
 			t.Fatalf("replica %d never served the parent %s v%d", id, kbID, baseVersion)
@@ -727,6 +770,8 @@ func TestT4_GCPressure(t *testing.T) {
 	if err := rollbackTo(ctx, leaderAddr, kbID, trimmed); err != nil {
 		t.Fatalf("activate v%d: %v", trimmed, err)
 	}
+	// One collector plus the fixture's minimum of one other serving replica.
+	awaitGCIndexes(t, ctx, leaderAddr, kbID, trimmed, members, 2)
 	collected := awaitVersionEvent(t, "index: gc: collected dead vectors", kbID, trimmed, stressCollectTimeout())
 	for svc, line := range collected {
 		if logIntField(t, line, "dead_chunks") <= 0 {

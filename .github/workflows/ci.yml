@@ -235,7 +235,7 @@ jobs:
           fi
           exit $status
 
-      - name: 收集 T4 写入派发、重试结果和副本错误
+      - name: 收集 T4 写入派发、重试结果和索引回收日志
         if: always()
         run: |
           [[ -f t4.log ]] || exit 0
@@ -245,9 +245,10 @@ jobs:
             docker logs "$node" 2>&1 |
               jq -Rrc '
                 fromjson? | objects
-                | select(.level == "warn" or .level == "error" or .pass == 2)
-                | select(.kb_id and (.caller | test("(coordinator_dispatch|dispatch|write_dispatch|fanout|push_handler)\\.go:")))
-                | {ts, caller, msg, kb_id, version_id, pass, entry_type, candidate, replica, error}
+                | select(.kb_id and (.caller | test("(coordinator_dispatch|dispatch|write_dispatch|fanout|push_handler|gc_collect)\\.go:")))
+                | select(.level == "warn" or .level == "error" or .pass == 2 or (.msg | startswith("index: gc:")))
+                | {ts, caller, msg, kb_id, version_id, pass, entry_type, candidate, replica, error,
+                   others_serving, minimum_required, dead_chunks, was_dead_share} | map_values(select(. != null))
               ' | head -c 131072 || true
             echo
             echo "::endgroup::"
