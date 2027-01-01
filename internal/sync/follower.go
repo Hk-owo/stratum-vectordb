@@ -100,6 +100,7 @@ func (f *Follower) flushReceivedData(ctx context.Context) error {
 // the deferred VersionDocList in one commit so VersionDocList (and its digest)
 // never becomes visible before DocStore, ChunkDocMapper, and ChunkStore land.
 func (f *Follower) flushAndCommitVersionDocList(ctx context.Context, kbID string, versionID int64, docIDs []string) error {
+	f.gcBarrier.MarkVersion(kbID, versionID)
 	if err := f.flushReceivedData(ctx); err != nil {
 		return err
 	}

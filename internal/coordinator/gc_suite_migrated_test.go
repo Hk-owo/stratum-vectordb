@@ -119,6 +119,9 @@ func TestMigrated_Containerd_MultiKBIsolationAndSharedRefs(t *testing.T) {
 	if stats.ReclaimedDerivedFiles != 2 {
 		t.Fatalf("kb-1 ReclaimedDerivedFiles = %d, want 2 (v1 Deleting + v9 orphan)", stats.ReclaimedDerivedFiles)
 	}
+	if keptViews, err := vv.ListVersionIDs("kb-1"); err != nil || len(keptViews) != 1 || keptViews[0] != 2 {
+		t.Fatalf("kb-1 remaining version views = (%v, %v), want [2]", keptViews, err)
+	}
 
 	// kb-1 assertions: dead chunks gone, intra-KB shared chunk kept.
 	if ok, _ := cs.Exists(ctx, "kb-1", deadOnlyChunk); ok {
@@ -194,12 +197,14 @@ func TestMigrated_Containerd_MutationDuringCollection(t *testing.T) {
 
 	inMark := make(chan struct{})
 	releaseMark := make(chan struct{})
-	var once sync.Once
+	var markOnce, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseMark) }) }
+	t.Cleanup(release)
 
 	var h *triColorHarness
 	hooks := &GCCycleHooks{
 		OnMidMark: func(string, uint64) {
-			once.Do(func() {
+			markOnce.Do(func() {
 				close(inMark)
 				<-releaseMark
 			})
@@ -208,13 +213,26 @@ func TestMigrated_Containerd_MutationDuringCollection(t *testing.T) {
 	h = newTriColorHarness(t, "kb-mut-during-gc", true, hooks)
 	h.seedVersion(t, 1, map[string][]string{"d1": {"c1"}})
 
-	go h.gc.Run(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		h.gc.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		release()
+		<-runDone
+	})
 
 	// Trigger cycle 1 via version threshold (3).
 	if !h.gc.NotifyDirty(h.kbID, 3, 0) {
 		t.Fatal("initial NotifyDirty did not trigger")
 	}
-	<-inMark
+	select {
+	case <-inMark:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cycle 1 to reach OnMidMark")
+	}
 
 	// While cycle 1 is paused in Phase 1, add a new orphan and mark KB dirty
 	// again (above threshold) so a follow-up cycle is queued.
@@ -224,7 +242,7 @@ func TestMigrated_Containerd_MutationDuringCollection(t *testing.T) {
 		t.Fatal("NotifyDirty during active collection should queue follow-up cycle")
 	}
 
-	close(releaseMark)
+	release()
 
 	// Wait for BOTH cycle 1 and follow-up cycle 2 to complete and reclaim c-late-orphan.
 	deadline := time.Now().Add(3 * time.Second)
