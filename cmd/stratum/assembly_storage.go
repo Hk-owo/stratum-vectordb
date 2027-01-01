@@ -14,6 +14,7 @@ import (
 	"stratum/internal/docstore"
 	"stratum/internal/embed"
 	stratumerrors "stratum/internal/errors"
+	"stratum/internal/gcbarrier"
 	"stratum/internal/index"
 	"stratum/internal/nodestate"
 	"stratum/internal/plane"
@@ -52,6 +53,7 @@ type storageAssembly struct {
 	syncFollower     *stratumsync.Follower
 	syncPusher       *stratumsync.Pusher
 	serviceLease     *storage.ServiceLease
+	gcBarrier        *gcbarrier.Barrier
 	localAdvancer    *lateVersionAdvancer
 	chainTailsSource func() map[string]int64
 	peerPool         *rpcpool.Pool
@@ -86,6 +88,7 @@ type coordinatorStorageHandles struct {
 	chunkSplitter     splitter.ChunkSplitter
 	embedClient       *embed.HTTPEmbedClient
 	versionTombstones *tombstone.PebbleStore
+	gcBarrier         *gcbarrier.Barrier
 }
 
 // openStorageAssembly opens the storage fences, creates the storage node state
@@ -145,6 +148,7 @@ func openStorageAssembly(
 	stor.indexMgr = stack.IndexManager
 	stor.embedClient = stack.EmbedClient
 	stor.versionTombstones = stack.Tombstones
+	stor.gcBarrier = gcbarrier.New()
 	return stor, nil
 }
 
@@ -197,6 +201,7 @@ func (s *storageAssembly) coordinatorHandles() coordinatorStorageHandles {
 		chunkSplitter:     s.chunkSplitter,
 		embedClient:       s.embedClient,
 		versionTombstones: s.versionTombstones,
+		gcBarrier:         s.gcBarrier,
 	}
 }
 
@@ -314,6 +319,7 @@ func (s *storageAssembly) initSyncHalves(cfg appConfig, rn raft.RaftNode) {
 		stratumsync.WithFollowerLocalVersionAdvancer(s.localAdvancer),
 		stratumsync.WithVersionDocIDSetHash(raft.DocIDSetHashReader{Node: rn}),
 		stratumsync.WithFollowerPool(s.peerPool),
+		stratumsync.WithFollowerGCBarrier(s.gcBarrier),
 	)
 
 	s.syncPusher = stratumsync.NewPusher(stratumsync.PusherConfig{

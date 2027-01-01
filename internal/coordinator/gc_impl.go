@@ -34,6 +34,7 @@ type ChunkGarbageCollectorImpl struct {
 	mutationGuard atomic.Pointer[gcMutationGuard]
 	serviceLease  atomic.Pointer[storage.ServiceLease]
 	cfg           ChunkGarbageCollectorConfig
+	pacer         *gcPacer
 	logger        *zap.Logger
 }
 
@@ -52,6 +53,7 @@ func NewChunkGarbageCollectorImpl(cfg ChunkGarbageCollectorConfig) *ChunkGarbage
 	}
 	g := &ChunkGarbageCollectorImpl{
 		cfg:    cfg,
+		pacer:  newGCPacer(cfg.GCTriggerRatio, cfg.GCDirtyVersionThreshold),
 		logger: cfg.Logger,
 	}
 	if cfg.ServiceLease != nil {
@@ -75,10 +77,20 @@ func (g *ChunkGarbageCollectorImpl) Run(ctx context.Context) {
 	ticker := time.NewTicker(time.Duration(g.cfg.SweepIntervalSec) * time.Second)
 	defer ticker.Stop()
 
+	var triggerCh <-chan string
+	if g.pacer != nil {
+		triggerCh = g.pacer.triggerCh
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case kbID := <-triggerCh:
+			g.pacer.clearQueued(kbID)
+			if _, err := g.RunCycle(ctx, kbID); err != nil && g.logger != nil {
+				g.logger.Warn("chunk GC pacer cycle failed", zap.String("kb_id", kbID), zap.Error(err))
+			}
 		case <-ticker.C:
 			if err := g.Sweep(ctx); err != nil && g.logger != nil {
 				g.logger.Warn("chunk GC sweep failed", zap.Error(err))
@@ -128,6 +140,10 @@ func (g *ChunkGarbageCollectorImpl) Sweep(ctx context.Context) error {
 
 // sweepKB reclaims every orphan chunk of a single knowledge base.
 func (g *ChunkGarbageCollectorImpl) sweepKB(ctx context.Context, kbID string) error {
+	if g.useTriColor() {
+		_, err := g.runTriColorCycle(ctx, kbID, 0)
+		return err
+	}
 	mutationCtx, leaveMutation, mutationErr := g.enterMutation(ctx, kbID)
 	if mutationErr != nil {
 		return mutationErr
@@ -329,6 +345,18 @@ func (g *ChunkGarbageCollectorImpl) reclaimOrphan(ctx context.Context, kbID, chu
 // (a replica that never received it) — the delete flow can call it any number of
 // times, from a retry or from the tombstone's own retry loop.
 func (g *ChunkGarbageCollectorImpl) ReclaimVersionChunks(ctx context.Context, kbID string, versionID int64) error {
+	if versionID <= 0 {
+		return fmt.Errorf("chunk-gc: reclaim version chunks %s: invalid version id %d", kbID, versionID)
+	}
+	if g.cfg.VersionDocList == nil {
+		return nil // no local document list: nothing of this version lives here
+	}
+	if g.useTriColor() {
+		g.NotifyDirty(kbID, 1, 0)
+		_, err := g.runTriColorCycle(ctx, kbID, versionID)
+		return err
+	}
+
 	mutationCtx, leaveMutation, mutationErr := g.enterMutation(ctx, kbID)
 	if mutationErr != nil {
 		return mutationErr
@@ -342,13 +370,6 @@ func (g *ChunkGarbageCollectorImpl) ReclaimVersionChunks(ctx context.Context, kb
 	}
 	defer release()
 	ctx = c
-
-	if versionID <= 0 {
-		return fmt.Errorf("chunk-gc: reclaim version chunks %s: invalid version id %d", kbID, versionID)
-	}
-	if g.cfg.VersionDocList == nil {
-		return nil // no local document list: nothing of this version lives here
-	}
 
 	// The candidate set is read before the delete flow drops the version's
 	// document list; it is a superset of what can actually be reclaimed, and the

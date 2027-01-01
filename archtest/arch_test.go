@@ -171,6 +171,7 @@ func TestArch_GoLayerDependencies(t *testing.T) {
 		"internal/authmeta",
 		"internal/nodestate",
 		"internal/owner",
+		"internal/gcbarrier",
 	}
 	storageDataPkgs := []string{
 		"internal/storage",

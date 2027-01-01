@@ -12,6 +12,7 @@ import (
 	"stratum/internal/chunkstore"
 	"stratum/internal/docstore"
 	stratumerrors "stratum/internal/errors"
+	"stratum/internal/gcbarrier"
 	"stratum/internal/rpcpool"
 	"stratum/internal/storage"
 	"stratum/internal/types"
@@ -61,6 +62,10 @@ type Follower struct {
 	// Optional: without it a pull of such a version writes it back and the reverse
 	// reconciliation finds it later.
 	tombstones VersionTombstoneReader
+
+	// gcBarrier is the per-KB tri-color GC write barrier shared with the
+	// local write coordinator and garbage collector. Optional (nil is a no-op).
+	gcBarrier *gcbarrier.Barrier
 }
 
 // FollowerOption configures optional dependencies and timeouts of a Follower at
@@ -109,6 +114,12 @@ func (f *Follower) flushAndCommitVersionDocList(ctx context.Context, kbID string
 // WithFollowerVersionTombstones wires this node's record of deleted versions.
 func WithFollowerVersionTombstones(t VersionTombstoneReader) FollowerOption {
 	return func(f *Follower) { f.tombstones = t }
+}
+
+// WithFollowerGCBarrier wires the shared tri-color GC write barrier so pushed
+// and pulled chunks/versions are shaded black during active GC cycles.
+func WithFollowerGCBarrier(b *gcbarrier.Barrier) FollowerOption {
+	return func(f *Follower) { f.gcBarrier = b }
 }
 
 // errVersionTombstoned reports that a version was refused because this node knows
@@ -273,6 +284,9 @@ func (f *Follower) PullVersionData(ctx context.Context, leaderAddr string, kbID 
 			return stratumerrors.ErrNotKBReplica
 		}
 	}
+	writeTok := f.gcBarrier.EnterWrite(kbID)
+	defer f.gcBarrier.LeaveWrite(writeTok)
+	f.gcBarrier.MarkVersion(kbID, versionID)
 	// Refused before the connection is made: this node was told the version is
 	// deleted, so pulling it would write data back that the deletion already
 	// reclaimed. The refusal is a RETURN VALUE rather than a silent success because
@@ -411,6 +425,7 @@ func (f *Follower) applyDocStoreEntry(ctx context.Context, entry *pb.SyncEntry) 
 func (f *Follower) applyEntry(ctx context.Context, entry *pb.SyncEntry) error {
 	switch entry.GetEntryType() {
 	case pb.SyncEntryType_SYNC_ENTRY_TYPE_VERSION_DOC_LIST:
+		f.gcBarrier.MarkVersion(entry.GetKbId(), entry.GetVersionId())
 		return f.versionDoc.Write(ctx, entry.GetKbId(), entry.GetVersionId(), entry.GetDocId())
 
 	case pb.SyncEntryType_SYNC_ENTRY_TYPE_DOC_STORE:
@@ -419,6 +434,7 @@ func (f *Follower) applyEntry(ctx context.Context, entry *pb.SyncEntry) error {
 	case pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_DOC_FORWARD:
 		// Forward and reverse are the same Write call (PebbleChunkDocMapper
 		// writes both directions in a single batch).
+		f.gcBarrier.MarkChunk(entry.GetKbId(), entry.GetChunkId())
 		return f.chunkDoc.Write(ctx, entry.GetKbId(), entry.GetChunkId(), entry.GetDocId())
 
 	case pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_DOC_REVERSE:
@@ -427,9 +443,11 @@ func (f *Follower) applyEntry(ctx context.Context, entry *pb.SyncEntry) error {
 		// reverse-only entry without a forward entry means the leader is
 		// missing the forward mapping, which shouldn't happen; write it
 		// anyway (idempotent).
+		f.gcBarrier.MarkChunk(entry.GetKbId(), entry.GetChunkId())
 		return f.chunkDoc.Write(ctx, entry.GetKbId(), entry.GetChunkId(), entry.GetDocId())
 
 	case pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR_FP16:
+		f.gcBarrier.MarkChunk(entry.GetKbId(), entry.GetChunkId())
 		return f.chunkStore.WriteEncoded(ctx, entry.GetKbId(), entry.GetChunkId(), entry.GetPayload())
 
 	default:

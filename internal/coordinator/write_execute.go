@@ -15,6 +15,7 @@ import (
 	"stratum/internal/docstore"
 	"stratum/internal/embed"
 	stratumerrors "stratum/internal/errors"
+	"stratum/internal/gcbarrier"
 	"stratum/internal/index"
 	"stratum/internal/kvraft"
 	"stratum/internal/plane"
@@ -66,6 +67,11 @@ type WriteCoordinatorConfig struct {
 	// layer's — the version's tombstone stays PENDING on the receiving node, so its
 	// retry loop runs this again.
 	ChunkReclaimer VersionChunkReclaimer
+
+	// GCBarrier is the per-KB tri-color GC write barrier shared with the
+	// background ChunkGarbageCollectorImpl and sync.Follower. Optional: nil
+	// disables barrier notifications (no-op fast path).
+	GCBarrier *gcbarrier.Barrier
 
 	// DataPlane runs the storage layer's write transaction (BEGIN → storage
 	// writes → COMMIT) and reports its outcome back up

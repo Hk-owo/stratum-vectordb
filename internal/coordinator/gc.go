@@ -3,16 +3,48 @@ package coordinator
 
 import (
 	"context"
+	"errors"
+	"time"
 
 	"go.uber.org/zap"
 
 	"stratum/internal/chunkdoc"
 	"stratum/internal/chunkstore"
 	"stratum/internal/docstore"
+	"stratum/internal/gcbarrier"
 	"stratum/internal/raft"
 	"stratum/internal/storage"
 	"stratum/internal/versiondoc"
 )
+
+// ErrCheckmarkViolation is returned when CheckmarkMode (Stratum's equivalent of
+// Go's GODEBUG=gccheckmark=1) detects a live chunk that was missed by the
+// concurrent tri-color mark pass and write barrier.
+var ErrCheckmarkViolation = errors.New("chunk-gc: checkmark violation: live chunk missing from mark set")
+
+// GCCycleHooks provides deterministic pause/observation points inside a
+// tri-color GC cycle for concurrency and crash-recovery tests. All fields are
+// optional; nil hooks are skipped.
+type GCCycleHooks struct {
+	OnAfterPhase0      func(kbID string, epoch uint64)
+	OnMidMark          func(kbID string, epoch uint64)
+	OnBeforeQuiesce    func(kbID string, epoch uint64)
+	OnBeforeSweepChunk func(kbID, chunkID string)
+}
+
+// CycleStats summarizes one completed tri-color GC cycle for a knowledge base.
+type CycleStats struct {
+	KBID              string
+	Epoch             uint64
+	LiveVersions      int
+	MarkedDocs        int
+	MarkedChunks      int
+	ReclaimedChunks   int
+	ResurrectedChunks int
+	MarkDuration      time.Duration
+	QuiesceDuration   time.Duration
+	SweepDuration     time.Duration
+}
 
 // ChunkGarbageCollectorConfig bundles the dependencies of the orphan-chunk
 // garbage collector.
@@ -43,6 +75,30 @@ type ChunkGarbageCollectorConfig struct {
 	// concurrent writes; production wiring MUST inject the same set as
 	// WriteCoordinatorConfig.Locks.
 	Locks *KBLockSet
+
+	// Barrier enables the tri-color phased GC engine (ADR-0035): concurrent
+	// lock-free marking, epoch-based writer quiescence, and 256-way sharded
+	// chunk delete guards instead of per-KB exclusive write locks. When nil
+	// (or when VersionDocList is nil), the collector falls back to the legacy
+	// per-KB lock path.
+	Barrier *gcbarrier.Barrier
+
+	// GCTriggerRatio is the GOGC-style dirty ratio threshold (dirtyDocs /
+	// max(lastLiveDocs, 1)) that schedules a background GC cycle for a KB.
+	// <= 0 defaults to DefaultGCTriggerRatio (0.2).
+	GCTriggerRatio float64
+
+	// GCDirtyVersionThreshold is the number of deleted versions on a KB that
+	// schedules a background GC cycle even if dirtyDocs is below ratio.
+	// <= 0 defaults to DefaultGCDirtyVersionThreshold (5).
+	GCDirtyVersionThreshold int
+
+	// CheckmarkMode enables Go-style GODEBUG=gccheckmark=1 dual-mark
+	// verification before Phase 3 Sweep. Intended for tests and audits.
+	CheckmarkMode bool
+
+	// CycleHooks injects deterministic test callbacks at GC phase boundaries.
+	CycleHooks *GCCycleHooks
 
 	// Optional storage authorization and mutation guard wired at assembly time.
 	ServiceLease         *storage.ServiceLease

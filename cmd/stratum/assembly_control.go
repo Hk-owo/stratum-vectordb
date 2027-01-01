@@ -192,6 +192,7 @@ func (a *nodeAssembly) wireNodeComponents() {
 	gcImpl := coordinator.NewChunkGarbageCollectorImpl(coordinator.ChunkGarbageCollectorConfig{
 		SweepIntervalSec:     cfg.GCSweepIntervalSec,
 		Locks:                kbLocks,
+		Barrier:              h.gcBarrier,
 		RaftNode:             rn,
 		ChunkDocMapper:       h.chunkDocMapper,
 		DocStore:             h.docStore,
@@ -223,6 +224,7 @@ func (a *nodeAssembly) wireNodeComponents() {
 		VersionDocList:              h.versionDocList,
 		IndexManager:                h.indexMgr,
 		ChunkReclaimer:              gcImpl,
+		GCBarrier:                   h.gcBarrier,
 		Dispatch: func(ctx context.Context, kbID string, versionID, parentVersionID int64, changes []types.DocChange) error {
 			if a.dispatchVersionWrite == nil {
 				return fmt.Errorf("stratum: write dispatch is not wired")

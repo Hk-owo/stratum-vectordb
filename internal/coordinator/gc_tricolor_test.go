@@ -1,0 +1,563 @@
+package coordinator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"stratum/internal/chunkdoc"
+	"stratum/internal/gcbarrier"
+	"stratum/internal/raft"
+	"stratum/internal/types"
+)
+
+type syncGCRaftNode struct {
+	mu       sync.Mutex
+	kbs      []types.KnowledgeBaseMeta
+	versions map[string][]types.VersionMeta
+}
+
+var _ raft.MetaReader = (*syncGCRaftNode)(nil)
+
+func (r *syncGCRaftNode) GetKB(_ context.Context, _ string) (types.KnowledgeBaseMeta, error) {
+	return types.KnowledgeBaseMeta{}, nil
+}
+
+func (r *syncGCRaftNode) ListKnowledgeBases(_ context.Context) ([]types.KnowledgeBaseMeta, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]types.KnowledgeBaseMeta, len(r.kbs))
+	copy(out, r.kbs)
+	return out, nil
+}
+
+func (r *syncGCRaftNode) ListVersions(_ context.Context, kbID string) ([]types.VersionMeta, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	src := r.versions[kbID]
+	out := make([]types.VersionMeta, len(src))
+	copy(out, src)
+	return out, nil
+}
+
+func (r *syncGCRaftNode) LastVersionID(_ context.Context, kbID string) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var tail int64
+	for _, v := range r.versions[kbID] {
+		if v.VersionID > tail {
+			tail = v.VersionID
+		}
+	}
+	return tail, nil
+}
+
+func (r *syncGCRaftNode) ListVersionsInRange(context.Context, string, *int64, *int64) ([]types.VersionMeta, error) {
+	return nil, nil
+}
+
+func (r *syncGCRaftNode) GetVersion(_ context.Context, kbID string, versionID int64) (types.VersionMeta, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, v := range r.versions[kbID] {
+		if v.VersionID == versionID {
+			return v, nil
+		}
+	}
+	return types.VersionMeta{}, nil
+}
+
+type faultableGCChunkStore struct {
+	*gcChunkStore
+	faultMu   sync.Mutex
+	deleteErr error
+}
+
+func (f *faultableGCChunkStore) Delete(ctx context.Context, kbID, chunkID string) error {
+	f.faultMu.Lock()
+	err := f.deleteErr
+	f.faultMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return f.gcChunkStore.Delete(ctx, kbID, chunkID)
+}
+
+type triColorHarness struct {
+	kbID    string
+	barrier *gcbarrier.Barrier
+	locks   *KBLockSet
+	cdm     *chunkdoc.PebbleChunkDocMapper
+	ds      *testDocStore
+	cs      *faultableGCChunkStore
+	vd      *testVersionDocList
+	rn      *syncGCRaftNode
+	gc      *ChunkGarbageCollectorImpl
+}
+
+func newTriColorHarness(t *testing.T, kbID string, checkmark bool, hooks *GCCycleHooks) *triColorHarness {
+	t.Helper()
+	cdm, err := chunkdoc.NewPebbleChunkDocMapper(t.TempDir())
+	if err != nil {
+		t.Fatalf("chunkdoc: %v", err)
+	}
+	t.Cleanup(func() { cdm.Close() })
+
+	h := &triColorHarness{
+		kbID:    kbID,
+		barrier: gcbarrier.New(),
+		locks:   NewKBLockSet(),
+		cdm:     cdm,
+		ds:      newTestDocStore(),
+		cs:      &faultableGCChunkStore{gcChunkStore: newGCChunkStore()},
+		vd:      newTestVersionDocList(),
+		rn: &syncGCRaftNode{
+			kbs:      []types.KnowledgeBaseMeta{{KBID: kbID}},
+			versions: map[string][]types.VersionMeta{kbID: {}},
+		},
+	}
+	h.gc = NewChunkGarbageCollectorImpl(ChunkGarbageCollectorConfig{
+		SweepIntervalSec:        3600,
+		Locks:                   h.locks,
+		Barrier:                 h.barrier,
+		RaftNode:                h.rn,
+		ChunkDocMapper:          h.cdm,
+		DocStore:                h.ds,
+		ChunkStore:              h.cs,
+		VersionDocList:          h.vd,
+		CheckmarkMode:           checkmark,
+		CycleHooks:              hooks,
+		GCTriggerRatio:          0.2,
+		GCDirtyVersionThreshold: 3,
+	})
+	return h
+}
+
+func (h *triColorHarness) seedVersion(t *testing.T, v int64, docs map[string][]string) {
+	t.Helper()
+	ctx := context.Background()
+	h.rn.mu.Lock()
+	h.rn.versions[h.kbID] = append(h.rn.versions[h.kbID], types.VersionMeta{VersionID: v, KBID: h.kbID})
+	h.rn.mu.Unlock()
+
+	docIDs := make([]string, 0, len(docs))
+	for docID, chunks := range docs {
+		docIDs = append(docIDs, docID)
+		for _, cid := range chunks {
+			if err := h.cs.Write(ctx, h.kbID, cid, []float32{1}); err != nil {
+				t.Fatalf("cs.Write: %v", err)
+			}
+		}
+		if err := h.cdm.WriteMany(ctx, h.kbID, docID, chunks); err != nil {
+			t.Fatalf("cdm.WriteMany: %v", err)
+		}
+		if err := h.ds.Write(ctx, h.kbID, docID, v, []byte("body-"+docID)); err != nil {
+			t.Fatalf("ds.Write: %v", err)
+		}
+	}
+	if err := h.vd.WriteMany(ctx, h.kbID, v, docIDs); err != nil {
+		t.Fatalf("vd.WriteMany: %v", err)
+	}
+}
+
+func (h *triColorHarness) removeVersionMeta(v int64) {
+	h.rn.mu.Lock()
+	defer h.rn.mu.Unlock()
+	cur := h.rn.versions[h.kbID]
+	next := make([]types.VersionMeta, 0, len(cur))
+	for _, m := range cur {
+		if m.VersionID != v {
+			next = append(next, m)
+		}
+	}
+	h.rn.versions[h.kbID] = next
+}
+
+// TestTriColorGC_HistoricalLiveVersionProtected verifies that a chunk referenced
+// only by an older live version is kept until that older version is deleted.
+func TestTriColorGC_HistoricalLiveVersionProtected(t *testing.T) {
+	ctx := context.Background()
+	h := newTriColorHarness(t, "kb-hist", true, nil)
+
+	h.seedVersion(t, 1, map[string][]string{"doc-old": {"chunk-old"}, "doc-shared": {"chunk-shared"}})
+	h.seedVersion(t, 2, map[string][]string{"doc-shared": {"chunk-shared"}})
+
+	// Both v1 and v2 are live: chunk-old must survive.
+	stats, err := h.gc.RunCycle(ctx, h.kbID)
+	if err != nil {
+		t.Fatalf("RunCycle (both live): %v", err)
+	}
+	if stats.ReclaimedChunks != 0 {
+		t.Fatalf("reclaimed = %d, want 0 while v1 is live", stats.ReclaimedChunks)
+	}
+	if ok, _ := h.cs.Exists(ctx, h.kbID, "chunk-old"); !ok {
+		t.Fatal("chunk-old was prematurely reclaimed while v1 was live")
+	}
+
+	// Delete v1: now chunk-old is orphaned and must be reclaimed.
+	h.removeVersionMeta(1)
+	stats, err = h.gc.RunCycle(ctx, h.kbID)
+	if err != nil {
+		t.Fatalf("RunCycle (after v1 deleted): %v", err)
+	}
+	if stats.ReclaimedChunks != 1 {
+		t.Fatalf("reclaimed = %d, want 1", stats.ReclaimedChunks)
+	}
+	if ok, _ := h.cs.Exists(ctx, h.kbID, "chunk-old"); ok {
+		t.Fatal("chunk-old should have been reclaimed")
+	}
+	if ok, _ := h.cs.Exists(ctx, h.kbID, "chunk-shared"); !ok {
+		t.Fatal("chunk-shared must remain alive for v2")
+	}
+}
+
+// TestTriColorGC_ResurrectionDuringMark_BarrierSavesChunk uses deterministic
+// Phase hooks to simulate a concurrent write reusing an orphaned chunk during
+// Phase 1 Mark. The write barrier must shade it black and prevent reclamation.
+func TestTriColorGC_ResurrectionDuringMark_BarrierSavesChunk(t *testing.T) {
+	ctx := context.Background()
+	var h *triColorHarness
+	hooks := &GCCycleHooks{
+		OnMidMark: func(kbID string, _ uint64) {
+			// Simulate concurrent mutator reviving "chunk-orphan" via write barrier.
+			tok := h.barrier.EnterWrite(kbID)
+			defer h.barrier.LeaveWrite(tok)
+			h.barrier.MarkChunk(kbID, "chunk-orphan")
+		},
+	}
+	h = newTriColorHarness(t, "kb-resurrect-mark", true, hooks)
+
+	h.seedVersion(t, 1, map[string][]string{"doc-live": {"chunk-live"}})
+	// Seed an orphan chunk not referenced by v1.
+	_ = h.cs.Write(ctx, h.kbID, "chunk-orphan", []float32{2})
+	_ = h.cdm.Write(ctx, h.kbID, "chunk-orphan", "doc-dead")
+
+	stats, err := h.gc.RunCycle(ctx, h.kbID)
+	if err != nil {
+		t.Fatalf("RunCycle: %v", err)
+	}
+	if stats.ReclaimedChunks != 0 {
+		t.Fatalf("reclaimed = %d, want 0 (chunk-orphan resurrected in Phase 1)", stats.ReclaimedChunks)
+	}
+	if ok, _ := h.cs.Exists(ctx, h.kbID, "chunk-orphan"); !ok {
+		t.Fatal("chunk-orphan was deleted despite write-barrier mark during Phase 1")
+	}
+}
+
+// TestTriColorGC_ResurrectionDuringSweep_ShardGuardSavesChunk uses deterministic
+// Phase hooks to revive a white chunk right before Phase 3 deletes it.
+func TestTriColorGC_ResurrectionDuringSweep_ShardGuardSavesChunk(t *testing.T) {
+	ctx := context.Background()
+	var h *triColorHarness
+	hooks := &GCCycleHooks{
+		OnBeforeSweepChunk: func(kbID, chunkID string) {
+			if chunkID == "chunk-orphan" {
+				// Concurrent writer reuses chunk-orphan right before sweep deletes it.
+				h.barrier.MarkChunk(kbID, chunkID)
+			}
+		},
+	}
+	h = newTriColorHarness(t, "kb-resurrect-sweep", true, hooks)
+
+	h.seedVersion(t, 1, map[string][]string{"doc-live": {"chunk-live"}})
+	_ = h.cs.Write(ctx, h.kbID, "chunk-orphan", []float32{2})
+	_ = h.cdm.Write(ctx, h.kbID, "chunk-orphan", "doc-dead")
+
+	stats, err := h.gc.RunCycle(ctx, h.kbID)
+	if err != nil {
+		t.Fatalf("RunCycle: %v", err)
+	}
+	if stats.ResurrectedChunks != 1 || stats.ReclaimedChunks != 0 {
+		t.Fatalf("stats = %+v, want ResurrectedChunks=1 ReclaimedChunks=0", stats)
+	}
+	if ok, _ := h.cs.Exists(ctx, h.kbID, "chunk-orphan"); !ok {
+		t.Fatal("chunk-orphan was deleted despite late resurrection in Phase 3")
+	}
+}
+
+// TestTriColorGC_PreFenceWriterDrainedInQuiesce verifies Phase 2 WaitQuiesce:
+// a writer that entered BEFORE Phase 0 (so it bypassed the write barrier) has
+// its writes drained and incrementally marked before Phase 3 sweeps.
+func TestTriColorGC_PreFenceWriterDrainedInQuiesce(t *testing.T) {
+	ctx := context.Background()
+	quiesceEntered := make(chan struct{})
+	var h *triColorHarness
+	hooks := &GCCycleHooks{
+		OnBeforeQuiesce: func(string, uint64) {
+			close(quiesceEntered)
+		},
+	}
+	h = newTriColorHarness(t, "kb-prefence", true, hooks)
+
+	h.seedVersion(t, 1, map[string][]string{"doc-1": {"chunk-1"}})
+
+	// Pre-fence writer enters BEFORE Phase 0, allocates v2 in Raft, but has NOT
+	// landed VersionDocList yet when Phase 1 scans.
+	preTok := h.barrier.EnterWrite(h.kbID)
+	h.rn.mu.Lock()
+	h.rn.versions[h.kbID] = append(h.rn.versions[h.kbID], types.VersionMeta{VersionID: 2, KBID: h.kbID})
+	h.rn.mu.Unlock()
+
+	cycleDone := make(chan error, 1)
+	go func() {
+		_, err := h.gc.RunCycle(ctx, h.kbID)
+		cycleDone <- err
+	}()
+
+	<-quiesceEntered
+	// Now the pre-fence writer finishes landing v2's data (WITHOUT calling
+	// MarkChunk, simulating a writer that passed the mark point before Phase 0).
+	_ = h.cs.Write(ctx, h.kbID, "chunk-v2", []float32{3})
+	_ = h.cdm.Write(ctx, h.kbID, "chunk-v2", "doc-v2")
+	_ = h.vd.WriteMany(ctx, h.kbID, 2, []string{"doc-v2"})
+	h.barrier.LeaveWrite(preTok)
+
+	if err := <-cycleDone; err != nil {
+		t.Fatalf("RunCycle: %v", err)
+	}
+	if ok, _ := h.cs.Exists(ctx, h.kbID, "chunk-v2"); !ok {
+		t.Fatal("pre-fence writer's chunk-v2 was lost")
+	}
+}
+
+// TestTriColorGC_CheckmarkOracleCatchesMissingBarrier verifies our Go-style
+// GODEBUG=gccheckmark=1 oracle itself: if a rogue writer bypasses both
+// EnterWrite and MarkChunk, CheckmarkMode must fail with ErrCheckmarkViolation.
+func TestTriColorGC_CheckmarkOracleCatchesMissingBarrier(t *testing.T) {
+	ctx := context.Background()
+	var h *triColorHarness
+	hooks := &GCCycleHooks{
+		OnMidMark: func(kbID string, _ uint64) {
+			// Deliberately buggy writer: modifies v1's doc list directly after
+			// Phase 1 WITHOUT calling EnterWrite or MarkChunk!
+			_ = h.cs.Write(ctx, kbID, "chunk-rogue", []float32{9})
+			_ = h.cdm.Write(ctx, kbID, "chunk-rogue", "doc-rogue")
+			_ = h.vd.WriteMany(ctx, kbID, 1, []string{"doc-1", "doc-rogue"})
+		},
+	}
+	h = newTriColorHarness(t, "kb-checkmark-oracle", true, hooks)
+	h.seedVersion(t, 1, map[string][]string{"doc-1": {"chunk-1"}})
+
+	_, err := h.gc.RunCycle(ctx, h.kbID)
+	if !errors.Is(err, ErrCheckmarkViolation) {
+		t.Fatalf("err = %v, want ErrCheckmarkViolation", err)
+	}
+	// Barrier must still cleanly reset to PhaseIdle on error.
+	if got := h.barrier.Phase(h.kbID); got != gcbarrier.PhaseIdle {
+		t.Fatalf("phase after checkmark error = %v, want idle", got)
+	}
+}
+
+// TestTriColorGC_PacerTriggersOnDirtyThreshold mirrors Go's mgcpacer tests:
+// below threshold does not enqueue; hitting ratio or version limit enqueues
+// and coalesces duplicate notifications.
+func TestTriColorGC_PacerTriggersOnDirtyThreshold(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	h := newTriColorHarness(t, "kb-pacer", true, nil)
+	h.seedVersion(t, 1, map[string][]string{
+		"d1": {"c1"}, "d2": {"c2"}, "d3": {"c3"}, "d4": {"c4"}, "d5": {"c5"},
+	})
+	// Establish baseline lastLiveDocs = 5.
+	if _, err := h.gc.RunCycle(ctx, h.kbID); err != nil {
+		t.Fatalf("baseline RunCycle: %v", err)
+	}
+
+	// 1 version deleted (limit 3), 0 docs -> below threshold.
+	if triggered := h.gc.NotifyDirty(h.kbID, 1, 0); triggered {
+		t.Fatal("expected no trigger below threshold")
+	}
+
+	// Seed an orphan and trigger by dirtyDocs ratio (1/5 = 0.2 >= 0.2).
+	_ = h.cs.Write(ctx, h.kbID, "c-orphan", []float32{1})
+	_ = h.cdm.Write(ctx, h.kbID, "c-orphan", "d-dead")
+
+	if triggered := h.gc.NotifyDirty(h.kbID, 0, 1); !triggered {
+		t.Fatal("expected trigger at 0.2 dirty ratio")
+	}
+	// Coalescing: second notify while already queued returns false.
+	if triggered := h.gc.NotifyDirty(h.kbID, 1, 5); triggered {
+		t.Fatal("expected duplicate notify to coalesce while queued")
+	}
+
+	go h.gc.Run(ctx)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if ok, _ := h.cs.Exists(ctx, h.kbID, "c-orphan"); !ok {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("pacer-triggered background GC did not reclaim c-orphan in time")
+}
+
+// TestTriColorGC_CrashPointRecovery verifies that a failure mid-sweep (after
+// DeleteMapping, inside ChunkStore.Delete) leaves the barrier in PhaseIdle and
+// allows a subsequent cycle to converge cleanly.
+func TestTriColorGC_CrashPointRecovery(t *testing.T) {
+	ctx := context.Background()
+	h := newTriColorHarness(t, "kb-crash", true, nil)
+
+	h.seedVersion(t, 1, map[string][]string{"doc-live": {"chunk-live"}})
+	_ = h.cs.Write(ctx, h.kbID, "chunk-dead-1", []float32{1})
+	_ = h.cdm.Write(ctx, h.kbID, "chunk-dead-1", "doc-dead")
+	_ = h.cs.Write(ctx, h.kbID, "chunk-dead-2", []float32{2})
+	_ = h.cdm.Write(ctx, h.kbID, "chunk-dead-2", "doc-dead")
+
+	// Inject failure on chunk-dead-1's vector delete.
+	h.cs.faultMu.Lock()
+	h.cs.deleteErr = errors.New("injected crash during ChunkStore.Delete")
+	h.cs.faultMu.Unlock()
+
+	if _, err := h.gc.RunCycle(ctx, h.kbID); err == nil {
+		t.Fatal("expected injected delete error")
+	}
+	if got := h.barrier.Phase(h.kbID); got != gcbarrier.PhaseIdle {
+		t.Fatalf("phase after crash = %v, want idle", got)
+	}
+
+	// Clear injected error and re-run: remaining dead chunks must be reclaimed
+	// and live chunk must stay intact.
+	h.cs.faultMu.Lock()
+	h.cs.deleteErr = nil
+	h.cs.faultMu.Unlock()
+
+	if _, err := h.gc.RunCycle(ctx, h.kbID); err != nil {
+		t.Fatalf("recovery RunCycle: %v", err)
+	}
+	if ok, _ := h.cs.Exists(ctx, h.kbID, "chunk-live"); !ok {
+		t.Fatal("chunk-live must survive crash recovery")
+	}
+	if ok, _ := h.cs.Exists(ctx, h.kbID, "chunk-dead-2"); ok {
+		t.Fatal("chunk-dead-2 should be reclaimed after recovery")
+	}
+}
+
+// TestTriColorGC_ConcurrentMutatorCollector_RaceStress mirrors Go's
+// TestConcurrentMark / gc_test.go stress suite: concurrent writers reusing
+// content-addressed chunks and deleting older versions while GC runs
+// back-to-back cycles with CheckmarkMode enabled.
+func TestTriColorGC_ConcurrentMutatorCollector_RaceStress(t *testing.T) {
+	ctx := context.Background()
+	h := newTriColorHarness(t, "kb-stress", true, nil)
+
+	// Shared pool of 20 content-addressed chunk IDs so mutators constantly
+	// resurrect chunks that older versions dropped.
+	const chunkPool = 20
+	poolIDs := make([]string, chunkPool)
+	for i := range poolIDs {
+		poolIDs[i] = fmt.Sprintf("stress-chunk-%02d", i)
+	}
+
+	h.seedVersion(t, 1, map[string][]string{"doc-0": {poolIDs[0], poolIDs[1]}})
+
+	var nextVer atomic.Int64
+	nextVer.Store(1)
+	stop := make(chan struct{})
+
+	var mutatorWG sync.WaitGroup
+	// 4 concurrent writers reusing chunks from poolIDs.
+	for w := 0; w < 4; w++ {
+		mutatorWG.Add(1)
+		go func(workerID int) {
+			defer mutatorWG.Done()
+			for i := 0; i < 40; i++ {
+				v := nextVer.Add(1)
+				docID := fmt.Sprintf("doc-w%d-%d", workerID, i)
+				c1 := poolIDs[(workerID*7+i)%chunkPool]
+				c2 := poolIDs[(workerID*13+i*3)%chunkPool]
+
+				tok := h.barrier.EnterWrite(h.kbID)
+				h.barrier.MarkVersion(h.kbID, v)
+				h.barrier.MarkChunk(h.kbID, c1)
+				h.barrier.MarkChunk(h.kbID, c2)
+
+				// Simulate Exists -> Write dedup check.
+				for _, cid := range []string{c1, c2} {
+					if ok, _ := h.cs.Exists(ctx, h.kbID, cid); !ok {
+						_ = h.cs.Write(ctx, h.kbID, cid, []float32{float32(v)})
+					}
+				}
+				_ = h.cdm.WriteMany(ctx, h.kbID, docID, []string{c1, c2})
+				_ = h.ds.Write(ctx, h.kbID, docID, v, []byte("body"))
+				_ = h.vd.WriteMany(ctx, h.kbID, v, []string{docID})
+
+				h.rn.mu.Lock()
+				h.rn.versions[h.kbID] = append(h.rn.versions[h.kbID], types.VersionMeta{VersionID: v, KBID: h.kbID})
+				// Keep only the newest 4 versions live so older versions turn into garbage.
+				if len(h.rn.versions[h.kbID]) > 4 {
+					h.rn.versions[h.kbID] = h.rn.versions[h.kbID][len(h.rn.versions[h.kbID])-4:]
+				}
+				h.rn.mu.Unlock()
+				h.barrier.LeaveWrite(tok)
+			}
+		}(w)
+	}
+
+	// Concurrent collector running back-to-back cycles with CheckmarkMode=true.
+	collectorErr := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				collectorErr <- nil
+				return
+			default:
+				if _, err := h.gc.RunCycle(ctx, h.kbID); err != nil {
+					collectorErr <- err
+					return
+				}
+			}
+		}
+	}()
+
+	mutatorWG.Wait()
+	close(stop)
+	if err := <-collectorErr; err != nil {
+		t.Fatalf("concurrent RunCycle failed: %v", err)
+	}
+
+	// Final quiescent cycle: verify BOTH zero-false-deletion and zero-leak invariants.
+	if _, err := h.gc.RunCycle(ctx, h.kbID); err != nil {
+		t.Fatalf("final RunCycle: %v", err)
+	}
+
+	liveVersions, err := h.rn.ListVersions(ctx, h.kbID)
+	if err != nil {
+		t.Fatalf("ListVersions: %v", err)
+	}
+	expectedLiveChunks := make(map[string]struct{})
+	for _, v := range liveVersions {
+		docs, err := h.vd.ListDocIDs(ctx, h.kbID, v.VersionID)
+		if err != nil {
+			t.Fatalf("ListDocIDs(v%d): %v", v.VersionID, err)
+		}
+		chunks, err := h.cdm.ListChunkIDsByDocs(ctx, h.kbID, docs)
+		if err != nil {
+			t.Fatalf("ListChunkIDsByDocs: %v", err)
+		}
+		for _, cid := range chunks {
+			expectedLiveChunks[cid] = struct{}{}
+			if ok, err := h.cs.Exists(ctx, h.kbID, cid); err != nil || !ok {
+				t.Fatalf("FALSE DELETION: live chunk %s (v%d) missing from ChunkStore (ok=%v err=%v)", cid, v.VersionID, ok, err)
+			}
+		}
+	}
+
+	// Zero-leak check: every remaining mapped chunk must be in expectedLiveChunks.
+	remaining, err := h.cdm.ListChunkIDs(ctx, h.kbID)
+	if err != nil {
+		t.Fatalf("ListChunkIDs: %v", err)
+	}
+	for _, cid := range remaining {
+		if _, ok := expectedLiveChunks[cid]; !ok {
+			t.Fatalf("LEAK: orphan chunk %s still present in ChunkDocMapper after final RunCycle", cid)
+		}
+	}
+}
