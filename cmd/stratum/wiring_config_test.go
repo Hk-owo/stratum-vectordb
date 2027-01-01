@@ -2,13 +2,12 @@ package main
 
 // wiring_config_test.go — the config keys added when the "implemented but never
 // wired" audit closed its findings: control_plane.failure_budget,
-// index_manager.candidate_n and node.metrics_addr.
+// node.metrics_addr.
 //
 // Each of them is a knob whose failure mode is silence. A mistyped or
 // unparsed key does not error — it just leaves the behaviour at the default, and
 // the default is exactly what the feature was added to make changeable
-// (the failure budget was hardcoded, the candidate budget could only be edited
-// in C++, and the metrics endpoint did not exist at all).
+// (the failure budget was hardcoded and the metrics endpoint did not exist).
 
 import (
 	"context"
@@ -64,15 +63,11 @@ func TestLoadConfig_ControlPlaneFailureBudgetUnsetKeepsThePlaneDefault(t *testin
 	}
 }
 
-func TestLoadConfig_CandidateNAndMetricsAddr(t *testing.T) {
-	path := writeConfigFile(t, "node:\n  metrics_addr: \"127.0.0.1:9100\"\n"+
-		"index_manager:\n  candidate_n: 128\n")
+func TestLoadConfig_MetricsAddr(t *testing.T) {
+	path := writeConfigFile(t, "node:\n  metrics_addr: \"127.0.0.1:9100\"\n")
 	cfg, err := loadConfig(path)
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
-	}
-	if cfg.IndexCandidateN != 128 {
-		t.Errorf("IndexCandidateN = %d, want 128", cfg.IndexCandidateN)
 	}
 	if cfg.MetricsAddr != "127.0.0.1:9100" {
 		t.Errorf("MetricsAddr = %q, want 127.0.0.1:9100", cfg.MetricsAddr)

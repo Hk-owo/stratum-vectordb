@@ -92,19 +92,10 @@ export enum Similarity {
   UNRECOGNIZED = "UNRECOGNIZED",
 }
 
-/**
- * QuantizerType mirrors the vecstore-side QuantizerTypeProto
- * (docs/参考/历史/Stratum_设计文档v12.md 2.4): how the in-memory index stores vector
- * payloads. QUANTIZER_OFF keeps full-precision HNSW (single-stage exact
- * search); the others build quantized coarse retrievers whose results are
- * re-ranked against full-precision vectors on disk.
- */
+/** Immutable in-memory encoding. Omitted fields select FP16. */
 export enum QuantizerType {
-  QUANTIZER_OFF = "QUANTIZER_OFF",
+  QUANTIZER_FP16 = "QUANTIZER_FP16",
   QUANTIZER_SQ8 = "QUANTIZER_SQ8",
-  QUANTIZER_SQ_BF16 = "QUANTIZER_SQ_BF16",
-  QUANTIZER_SQ_FP16 = "QUANTIZER_SQ_FP16",
-  QUANTIZER_PQ = "QUANTIZER_PQ",
   UNRECOGNIZED = "UNRECOGNIZED",
 }
 
@@ -247,12 +238,7 @@ export interface KnowledgeBaseInfo {
   embed_config: EmbedConfig | undefined;
   active_version_id: string;
   status: KBStatus;
-  /** immutable after creation; default OFF */
   quantizer: QuantizerType;
-  /** PQ only; default 96 */
-  pq_m: number;
-  /** PQ only; default 8 */
-  pq_nbits: number;
 }
 
 export interface GetStorageDegradationRequest {
@@ -286,15 +272,8 @@ export interface CreateKnowledgeBaseRequest {
     | undefined;
   /** optional; defaults to COSINE */
   similarity: Similarity;
-  embed_config:
-    | EmbedConfig
-    | undefined;
-  /** optional; defaults to QUANTIZER_OFF */
+  embed_config: EmbedConfig | undefined;
   quantizer: QuantizerType;
-  /** PQ only; 0 = default 96 */
-  pq_m: number;
-  /** PQ only; 0 = default 8 */
-  pq_nbits: number;
   /**
    * Initial placement for a NEW KB only. Empty preserves the full deployment
    * policy. Changing an existing KB's members requires a migration.

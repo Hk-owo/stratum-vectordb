@@ -462,13 +462,17 @@ TEST_F(GrpcServiceTest, VectorIndexDropReleasesTheResidentIndex) {
   ASSERT_GT(restored_resp.results_size(), 0);
 }
 
-// QuantizedBuildSearchRunsTwoStageRerank exercises the full gRPC path for
-// a quantized index: Build with QUANTIZER_SQ8 creates a quantized coarse
-// retriever, and Search must run the two-stage pipeline (coarse pass →
-// full-precision vectors read back from the chunk store → exact rerank)
-// inside the vecstore service. Querying with an indexed chunk's own
-// vector must surface that chunk at the top.
-TEST_F(GrpcServiceTest, QuantizedBuildSearchRunsTwoStageRerank) {
+TEST_F(GrpcServiceTest, RejectsUnsupportedQuantizer) {
+  ::vecstore::BuildIndexRequest req;
+  req.set_kb_id("kb");
+  req.set_version_id(1);
+  req.set_quantizer(static_cast<::vecstore::QuantizerTypeProto>(42));
+  ::vecstore::BuildIndexResponse resp;
+  grpc::ClientContext ctx;
+  EXPECT_EQ(index_stub_->Build(&ctx, req, &resp).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+}
+
+TEST_F(GrpcServiceTest, SQ8SearchWithEmptyChunkStore) {
   const std::string kb_id = "kb-quant-e2e";
   constexpr int kDim = 16;
   constexpr int kNumChunks = 60;
@@ -480,14 +484,6 @@ TEST_F(GrpcServiceTest, QuantizedBuildSearchRunsTwoStageRerank) {
     std::vector<float> v(kDim);
     for (auto& x : v) x = dist(rng);
     vecs.push_back(v);
-
-    ::vecstore::WriteChunkRequest write_req;
-    write_req.set_key(EncodeKey(kb_id, "chunk-" + std::to_string(i)));
-    for (float x : v) write_req.add_vector(x);
-    ::vecstore::WriteChunkResponse write_resp;
-    grpc::ClientContext write_ctx;
-    auto st = chunk_stub_->Write(&write_ctx, write_req, &write_resp);
-    ASSERT_TRUE(st.ok()) << st.error_message();
   }
 
   ::vecstore::BuildIndexRequest build_req;
@@ -523,7 +519,6 @@ TEST_F(GrpcServiceTest, QuantizedBuildSearchRunsTwoStageRerank) {
   search_req.set_kb_id(kb_id);
   search_req.set_version_id(1);
   search_req.set_top_k(3);
-  search_req.set_candidate_n(200);
   for (float x : vecs[0]) search_req.add_vector(x);
   ::vecstore::SearchIndexResponse search_resp;
   grpc::ClientContext search_ctx2;
@@ -531,9 +526,7 @@ TEST_F(GrpcServiceTest, QuantizedBuildSearchRunsTwoStageRerank) {
   ASSERT_TRUE(status.ok()) << status.error_message();
   ASSERT_GT(search_resp.results_size(), 0);
   EXPECT_EQ(search_resp.results(0).chunk_id(), "chunk-0");
-  // Two-stage rerank returns exact cosine scores in [-1, 1].
-  EXPECT_GE(search_resp.results(0).score(), -1.0f - 1e-4f);
-  EXPECT_LE(search_resp.results(0).score(), 1.0f + 1e-4f);
+  EXPECT_NEAR(search_resp.results(0).score(), 1.f, 0.02f);
 }
 
 // SearchWhileBuildingIsRejected verifies the strict lifecycle (v12 2.6):
@@ -565,11 +558,6 @@ TEST_F(GrpcServiceTest, SearchWhileBuildingIsRejected) {
   EXPECT_EQ(status.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
 }
 
-// M3 of docs/参考/code-review-2026-09-24.md: top_k and candidate_n arrive from the wire
-// and size allocations on the vecstore side (the rerank's distance/label buffers,
-// the result set). They used to be taken at face value, so one request with
-// candidate_n = 2^31-1 asked for tens of GB inside a handler whose bad_alloc would
-// reach std::terminate.
 TEST_F(GrpcServiceTest, VectorIndexClampsHugeSearchBudgets) {
   grpc::ClientContext build_ctx;
   ::vecstore::BuildIndexRequest build_req;
@@ -598,7 +586,6 @@ TEST_F(GrpcServiceTest, VectorIndexClampsHugeSearchBudgets) {
     req.set_kb_id("kb-clamp");
     req.set_version_id(1);
     req.set_top_k(top_k);
-    req.set_candidate_n(2147483647);  // INT32_MAX: the allocation that used to be fatal
     for (int d = 0; d < 8; ++d) req.add_vector(static_cast<float>(d));
     ::vecstore::SearchIndexResponse resp;
     const grpc::Status status = index_stub_->Search(&ctx, req, &resp);
@@ -726,8 +713,7 @@ TEST_F(GrpcServiceTest, LoadOfAMalformedIndexFileAnswersInternalInsteadOfDying) 
 }
 
 // H6 of docs/参考/code-review-2026-09-24.md: Search resolves its index under mu_ and then
-// uses it with the lock RELEASED (the rerank reads the chunk store, which must not
-// happen while holding a lock every other index RPC needs). A concurrent Build can
+// uses it with the lock released. A concurrent Build can
 // replace that entry inside the window — a §8.6a cold reshape, or a KB quantizer
 // change — and with the map holding unique_ptr that replacement destroyed the object
 // the search was still dereferencing. indexes_ holds shared_ptr now, and the search's
@@ -762,9 +748,7 @@ TEST_F(GrpcServiceTest, ConcurrentReshapeDoesNotFreeTheIndexBeingSearched) {
     return status.ok();
   };
 
-  // Start from a quantized index: its search reads the chunk store back for the
-  // rerank, which is the window between resolving the object and being done with it
-  // (a full-precision search never leaves the vecstore's own memory).
+  // Exercise replacement while readers hold a quantized index.
   ASSERT_TRUE(build(::vecstore::QUANTIZER_SQ8));
   {
     grpc::ClientContext ctx;
@@ -800,7 +784,7 @@ TEST_F(GrpcServiceTest, ConcurrentReshapeDoesNotFreeTheIndexBeingSearched) {
 
   // Reshape under the searcher: every iteration replaces the resident object.
   for (int i = 0; i < 60; ++i) {
-    if (!build(i % 2 == 0 ? ::vecstore::QUANTIZER_OFF : ::vecstore::QUANTIZER_SQ8)) {
+    if (!build(i % 2 == 0 ? ::vecstore::QUANTIZER_FP16 : ::vecstore::QUANTIZER_SQ8)) {
       break;
     }
   }

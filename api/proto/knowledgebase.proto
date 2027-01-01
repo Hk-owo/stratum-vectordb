@@ -65,17 +65,11 @@ enum Similarity {
   SIMILARITY_INNER_PRODUCT = 2;
 }
 
-// QuantizerType mirrors the vecstore-side QuantizerTypeProto
-// (docs/参考/历史/Stratum_设计文档v12.md 2.4): how the in-memory index stores vector
-// payloads. QUANTIZER_OFF keeps full-precision HNSW (single-stage exact
-// search); the others build quantized coarse retrievers whose results are
-// re-ranked against full-precision vectors on disk.
+// Immutable in-memory encoding. Omitted fields select FP16.
 enum QuantizerType {
-  QUANTIZER_OFF = 0;
+  QUANTIZER_FP16 = 0;
   QUANTIZER_SQ8 = 1;
-  QUANTIZER_SQ_BF16 = 2;
-  QUANTIZER_SQ_FP16 = 3;
-  QUANTIZER_PQ = 4;
+  reserved 2 to 4;
 }
 
 // KBStatus mirrors internal/types.KBStatus.
@@ -153,9 +147,8 @@ message KnowledgeBaseInfo {
   EmbedConfig embed_config = 7;
   int64 active_version_id = 8;
   KBStatus status = 9;
-  QuantizerType quantizer = 10; // immutable after creation; default OFF
-  int32 pq_m = 11;              // PQ only; default 96
-  int32 pq_nbits = 12;          // PQ only; default 8
+  QuantizerType quantizer = 10;
+  reserved 11, 12;
 }
 
 service KnowledgeBaseService {
@@ -220,9 +213,8 @@ message CreateKnowledgeBaseRequest {
   optional IndexType index_type = 4;
   Similarity similarity = 5;  // optional; defaults to COSINE
   EmbedConfig embed_config = 6;
-  QuantizerType quantizer = 7;  // optional; defaults to QUANTIZER_OFF
-  int32 pq_m = 8;               // PQ only; 0 = default 96
-  int32 pq_nbits = 9;           // PQ only; 0 = default 8
+  QuantizerType quantizer = 7;
+  reserved 8, 9;
   // Initial placement for a NEW KB only. Empty preserves the full deployment
   // policy. Changing an existing KB's members requires a migration.
   repeated int64 storage_replica_ids = 10;

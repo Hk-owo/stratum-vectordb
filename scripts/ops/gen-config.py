@@ -124,11 +124,8 @@ DEFAULT_TEMPLATE = {
         # 内存字节阈值；0 = 不换出（建议按节点 RAM 40%–50% 核算）。
         "memory_threshold_mb": 2048,
         "version_view_memory_mb": 256,
-        "default_quantizer": "SQ8",
         "standby_failover_grace_ms": 60000,
         "standby_recovery_gc_grace_ms": 120000,
-        # 量化粗筛候选数（§2.2）。0 = 由 vecstore 用 clamp(top_k × 8, 16, 4096)。
-        "candidate_n": 0,
         "load_wait_timeout_ms": 5000,
         "callback_max_retries": 3,
         "callback_retry_base_interval_ms": 200,

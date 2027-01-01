@@ -324,15 +324,11 @@ type KnowledgeBaseMeta struct {
 	// Only HNSW has a real implementation today.
 	Similarity string // COSINE / EUCLIDEAN / INNER_PRODUCT; immutable after
 	// creation; defaults to COSINE.
-	// QuantizerType selects the in-memory index payload storage:
-	// OFF / SQ8 / SQ_BF16 / SQ_FP16 / PQ (docs/参考/历史/Stratum_设计文档v12.md). Immutable
-	// after creation; defaults to OFF (full precision, current behavior).
-	QuantizerType    string
-	QuantizerPQM     int // PQ sub-vectors; used only when QuantizerType == "PQ".
-	QuantizerPQNBits int // PQ bits per sub-quantizer; used only when QuantizerType == "PQ".
-	EmbedConfig      EmbedConfig
-	ActiveVersionID  int64
-	Status           KBStatus
+	// QuantizerType is immutable per knowledge base (FP16 or SQ8).
+	QuantizerType   string
+	EmbedConfig     EmbedConfig
+	ActiveVersionID int64
+	Status          KBStatus
 }
 
 // Chunking returns the splitter input this knowledge base's versions must be

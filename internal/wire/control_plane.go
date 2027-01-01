@@ -40,8 +40,6 @@ func KnowledgeBaseFromInfo(info *pb.KnowledgeBaseInfo) (types.KnowledgeBaseMeta,
 		IndexType:        indexTypeFromProto(info.GetIndexType()),
 		Similarity:       similarityFromProto(info.GetSimilarity()),
 		QuantizerType:    QuantizerFromProto(info.GetQuantizer()),
-		QuantizerPQM:     int(info.GetPqM()),
-		QuantizerPQNBits: int(info.GetPqNbits()),
 		EmbedConfig: types.EmbedConfig{
 			ServiceAddr: info.GetEmbedConfig().GetServiceAddr(),
 			ModelID:     info.GetEmbedConfig().GetModelId(),
@@ -126,23 +124,15 @@ func ClusterStatusFromProto(resp *pb.GetClusterStatusResponse) types.ClusterStat
 	}
 }
 
-// QuantizerFromProto maps the console-facing quantizer enum back to the short
-// internal name stored in KnowledgeBaseMeta ("" / QUANTIZER_OFF ⇒ OFF).
-//
-// Exported because the knowledge base service performs the same conversion when
-// it accepts a create request, and one spelling of this table is enough.
+// QuantizerFromProto returns the immutable storage metadata spelling.
 func QuantizerFromProto(q pb.QuantizerType) string {
 	switch q {
+	case pb.QuantizerType_QUANTIZER_FP16:
+		return "FP16"
 	case pb.QuantizerType_QUANTIZER_SQ8:
 		return "SQ8"
-	case pb.QuantizerType_QUANTIZER_SQ_BF16:
-		return "SQ_BF16"
-	case pb.QuantizerType_QUANTIZER_SQ_FP16:
-		return "SQ_FP16"
-	case pb.QuantizerType_QUANTIZER_PQ:
-		return "PQ"
 	default:
-		return "OFF"
+		return q.String()
 	}
 }
 

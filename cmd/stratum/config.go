@@ -180,10 +180,6 @@ type appConfig struct {
 	// negative disables the byte cap.
 	IndexVersionViewMemoryMB int64
 
-	// IndexDefaultQuantizer overrides QUANTIZER_OFF on CreateKnowledgeBase when
-	// set (e.g. "SQ8"). Empty / "OFF" keeps proto zero-value behavior.
-	IndexDefaultQuantizer string
-
 	// IndexStandbyFailoverGrace and IndexStandbyRecoveryGCGrace govern rank-2
 	// hot-standby backfill and recovery auto-GC (0 uses plane defaults 60s/120s;
 	// negative disables).
@@ -193,11 +189,6 @@ type appConfig struct {
 	// PebbleCacheMB sets the shared PebbleDB block cache size in MiB across
 	// local stores (0 defaults to 128 MiB, negative uses Pebble defaults).
 	PebbleCacheMB int64
-
-	// IndexCandidateN is the coarse-pass candidate budget sent to the vector
-	// store on every search (index_manager.candidate_n, §2.2); <= 0 leaves the
-	// field unset so the vector store applies clamp(top_k × 8, 16, 4096).
-	IndexCandidateN int
 
 	// IndexColdThreshold is how long a version may go unqueried before it is
 	// built in the graph-free form (index_manager.cold_threshold_ms, §8.6a);
@@ -244,9 +235,7 @@ type appConfig struct {
 	// fires and the build rebuilds from scratch instead of appending, which is the
 	// only way to train a NEW codebook. <= 0 means the IndexManager's default.
 	//
-	// Both are inert unless the KB's quantizer actually learns a codebook (SQ8 or
-	// PQ): SQ_FP16 / SQ_BF16 are trained at construction and OFF has none, so
-	// those KBs never trigger a refresh however these knobs are set.
+	// Applies to SQ8 ranges and IVF centroids.
 	IndexMaxCodebookDriftRatio float64
 	IndexMaxCodebookAppends    int64
 	// IndexMinCodebookBaselineVectors is the baseline size below which the drift
@@ -635,23 +624,19 @@ type fileConfig struct {
 	} `yaml:"reconcile"`
 
 	IndexManager struct {
-		LRUCapacity              int    `yaml:"lru_capacity"`
-		MemoryThresholdMB        int    `yaml:"memory_threshold_mb"`
-		VersionViewMemoryMB      int    `yaml:"version_view_memory_mb"`
-		DefaultQuantizer         string `yaml:"default_quantizer"`
-		StandbyFailoverGraceMS   int    `yaml:"standby_failover_grace_ms"`
-		StandbyRecoveryGCGraceMS int    `yaml:"standby_recovery_gc_grace_ms"`
-		// CandidateN is the coarse-pass budget for quantized search (§2.2).
-		// 0 leaves it to the vector store's own clamp(top_k × 8, 16, 4096).
-		CandidateN          int   `yaml:"candidate_n"`
-		LoadWaitTimeoutMS   int   `yaml:"load_wait_timeout_ms"`
-		CallbackMaxRetries  int   `yaml:"callback_max_retries"`
-		CallbackRetryBaseMS int   `yaml:"callback_retry_base_interval_ms"`
-		IVFThresholdChunks  *int  `yaml:"ivf_threshold_chunks"`
-		FlatThresholdChunks *int  `yaml:"flat_threshold_chunks"`
-		IVFLists            int32 `yaml:"ivf_nlist"`
-		IVFProbes           int32 `yaml:"ivf_nprobe"`
-		ColdThresholdMS     int   `yaml:"cold_threshold_ms"`
+		LRUCapacity              int   `yaml:"lru_capacity"`
+		MemoryThresholdMB        int   `yaml:"memory_threshold_mb"`
+		VersionViewMemoryMB      int   `yaml:"version_view_memory_mb"`
+		StandbyFailoverGraceMS   int   `yaml:"standby_failover_grace_ms"`
+		StandbyRecoveryGCGraceMS int   `yaml:"standby_recovery_gc_grace_ms"`
+		LoadWaitTimeoutMS        int   `yaml:"load_wait_timeout_ms"`
+		CallbackMaxRetries       int   `yaml:"callback_max_retries"`
+		CallbackRetryBaseMS      int   `yaml:"callback_retry_base_interval_ms"`
+		IVFThresholdChunks       *int  `yaml:"ivf_threshold_chunks"`
+		FlatThresholdChunks      *int  `yaml:"flat_threshold_chunks"`
+		IVFLists                 int32 `yaml:"ivf_nlist"`
+		IVFProbes                int32 `yaml:"ivf_nprobe"`
+		ColdThresholdMS          int   `yaml:"cold_threshold_ms"`
 		// RetentionProtectWindowMS shields recently-queried versions from the
 		// disk retention policy. 0 takes the default (24h), negative disables.
 		RetentionProtectWindowMS int `yaml:"retention_protect_window_ms"`
@@ -667,8 +652,7 @@ type fileConfig struct {
 		GCRatioThreshold float64 `yaml:"gc_ratio_threshold"`
 		// §3 codebook refresh. Either trigger fires and the build rebuilds from
 		// scratch instead of appending, which is the only way to retrain the
-		// quantizer. Both are inert for KBs whose quantizer does not learn a
-		// codebook (OFF / SQ_FP16 / SQ_BF16); <= 0 takes the default.
+		// SQ8 ranges or IVF centroids.
 		MaxCodebookDriftRatio float64 `yaml:"max_codebook_drift_ratio"`
 		MaxCodebookAppends    int64   `yaml:"max_codebook_appends"`
 		// MinBaselineVectors is the baseline size below which the drift ratio is
@@ -949,9 +933,6 @@ func loadConfig(path string) (appConfig, error) {
 	if fc.IndexManager.VersionViewMemoryMB != 0 {
 		cfg.IndexVersionViewMemoryMB = int64(fc.IndexManager.VersionViewMemoryMB)
 	}
-	if fc.IndexManager.DefaultQuantizer != "" {
-		cfg.IndexDefaultQuantizer = fc.IndexManager.DefaultQuantizer
-	}
 	if fc.IndexManager.StandbyFailoverGraceMS < 0 {
 		cfg.IndexStandbyFailoverGrace = -1
 	} else if fc.IndexManager.StandbyFailoverGraceMS > 0 {
@@ -961,9 +942,6 @@ func loadConfig(path string) (appConfig, error) {
 		cfg.IndexStandbyRecoveryGCGrace = -1
 	} else if fc.IndexManager.StandbyRecoveryGCGraceMS > 0 {
 		cfg.IndexStandbyRecoveryGCGrace = time.Duration(fc.IndexManager.StandbyRecoveryGCGraceMS) * time.Millisecond
-	}
-	if fc.IndexManager.CandidateN != 0 {
-		cfg.IndexCandidateN = fc.IndexManager.CandidateN
 	}
 	if fc.IndexManager.LoadWaitTimeoutMS != 0 {
 		cfg.IndexLoadWaitTimeout = time.Duration(fc.IndexManager.LoadWaitTimeoutMS) * time.Millisecond
@@ -1235,8 +1213,7 @@ func defaultConfig() appConfig {
 		IndexAppendMaxDeadRatio: 0,
 
 		// §3 codebook refresh: 0 means the IndexManager's own defaults (drift
-		// ratio 0.25, 50 appends since training). Only a KB whose quantizer
-		// learns a codebook (SQ8 / PQ) can trigger it.
+		// ratio 0.25, 50 appends since training).
 		IndexMaxCodebookDriftRatio: 0,
 		IndexMaxCodebookAppends:    0,
 		// 0 => the IndexManager's floor (1000); negative removes it.

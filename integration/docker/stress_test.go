@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -275,13 +276,8 @@ func writeVersion(t *testing.T, ctx context.Context, addr, kbID string, docs []d
 
 // genUniqueDocs generates n documents whose contents are all DISTINCT.
 //
-// datavolume_test.go's genDataVolumeDocs cycles a 6-sentence list seeded by the
-// document index, so its documents come in only 6 distinct flavours — fine for
-// measuring write volume, useless for the §8.6(d) case. Chunks are
-// content-addressed and stored once, so near-identical documents share their
-// chunks: deleting 480 of 600 such documents removed almost no chunk, and the
-// tombstones this case exists to provoke never appeared. (Measured: 600 documents
-// collapsed to 18 chunk ids, and the scan found no candidate at all.)
+// GC tests also require unique chunks throughout the body, so use an
+// independent character stream rather than structured records here.
 //
 // This generator drives each document from its own PRNG seed over a character
 // pool, so every sliding-window chunk is its own. That is the precondition for
@@ -656,6 +652,47 @@ func TestT4_QueryLatency(t *testing.T) {
 
 // --- T4-6: §8.6(d) collection under real dead weight ------------------------
 
+// A direct query can answer by scanning while the index warms in the background.
+// Wait for the same readiness reports that the collector counts, and ask missing
+// replicas directly instead of relying on the background standby sweep.
+func awaitGCIndexes(t *testing.T, ctx context.Context, addr, kbID string, version int64, members []int64, want int) {
+	t.Helper()
+	if len(members) < want {
+		t.Fatalf("GC needs %d replicas for %s v%d, placement has %v", want, kbID, version, members)
+	}
+	kb, _, _, conn, err := dialNode(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	var ready []int64
+	for ctx.Err() == nil {
+		resp, err := awaitOnce(ctx, kb, kbID, version, 1000)
+		if err != nil {
+			t.Fatalf("read index readiness for %s v%d: %v", kbID, version, err)
+		}
+		ready = resp.GetVersion().GetIndexReadyNodes()
+		var missing []int64
+		for _, id := range members {
+			if !slices.Contains(ready, id) {
+				missing = append(missing, id)
+			}
+		}
+		if len(members)-len(missing) >= want {
+			t.Logf("GC %s v%d index ready on %v", kbID, version, ready)
+			return
+		}
+		for _, id := range missing {
+			// A cold replica may return index_not_ready while scheduling the build.
+			_, _ = queryDirect(ctx, storageAddrOf(t, id), kbID, version)
+		}
+		time.Sleep(time.Second)
+	}
+	t.Fatalf("GC %s v%d needs %d ready indexes, last ready=%v placement=%v", kbID, version, want, ready, members)
+}
+
 // TestT4_GCPressure needs the two-tier fixture's GC scanner and collection
 // enabled. Check actual parent reuse, compaction on disk, then live reads.
 func TestT4_GCPressure(t *testing.T) {
@@ -667,7 +704,7 @@ func TestT4_GCPressure(t *testing.T) {
 	kbID := probeKB
 	replicaIDs := stressReplicaIDs(t, ctx)
 	if len(replicaIDs) > 0 {
-		kbID, _ = createStressKB(t, ctx, leaderAddr, "stress-gc", pb.QuantizerType_QUANTIZER_OFF)
+		kbID, _ = createStressKB(t, ctx, leaderAddr, "stress-gc", pb.QuantizerType_QUANTIZER_FP16)
 	}
 	docCount := stressDocs()
 	deletePct := stressDeletePercent()
@@ -682,6 +719,7 @@ func TestT4_GCPressure(t *testing.T) {
 	if len(members) == 0 {
 		t.Fatalf("missing placement for %s", kbID)
 	}
+	awaitGCIndexes(t, ctx, leaderAddr, kbID, baseVersion, members, len(members))
 	for _, id := range members {
 		if awaitDirectServable(t, ctx, storageAddrOf(t, id), kbID, baseVersion, indexBuildTimeout()) == nil {
 			t.Fatalf("replica %d never served the parent %s v%d", id, kbID, baseVersion)
@@ -732,6 +770,8 @@ func TestT4_GCPressure(t *testing.T) {
 	if err := rollbackTo(ctx, leaderAddr, kbID, trimmed); err != nil {
 		t.Fatalf("activate v%d: %v", trimmed, err)
 	}
+	// One collector plus the fixture's minimum of one other serving replica.
+	awaitGCIndexes(t, ctx, leaderAddr, kbID, trimmed, members, 2)
 	collected := awaitVersionEvent(t, "index: gc: collected dead vectors", kbID, trimmed, stressCollectTimeout())
 	for svc, line := range collected {
 		if logIntField(t, line, "dead_chunks") <= 0 {
@@ -794,7 +834,7 @@ func TestT4_MultiVersionEviction(t *testing.T) {
 	leaderAddr := nodeAddrs[leaderIdx]
 	kbID := probeKB
 	if len(stressReplicaIDs(t, ctx)) > 0 {
-		kbID, _ = createStressKB(t, ctx, leaderAddr, "stress-evict", pb.QuantizerType_QUANTIZER_OFF)
+		kbID, _ = createStressKB(t, ctx, leaderAddr, "stress-evict", pb.QuantizerType_QUANTIZER_FP16)
 	}
 	versions := stressVersions()
 	perVersion := stressDocs() / versions
@@ -810,7 +850,7 @@ func TestT4_MultiVersionEviction(t *testing.T) {
 	for v := 0; v < versions; v++ {
 		// Prefix the ids so the versions hold visibly distinct document sets, which
 		// makes "did the right version answer?" answerable from the results.
-		docs := genDataVolumeDocs(perVersion, 1000)
+		docs := genVersionDocs(v, perVersion, 1000)
 		for i := range docs {
 			docs[i].id = "v" + strconv.Itoa(v) + "-" + docs[i].id
 		}

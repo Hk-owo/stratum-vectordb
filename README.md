@@ -23,6 +23,8 @@ Stratum 只做 RAG 管线的**存储与检索层**；聊天历史、会话与 pr
 
 ## 关键数据
 
+当前版本采用 FP16 持久化与单阶段检索，应用可自行选择重排模型。升级需要新数据目录，详见[部署要求](#8-单阶段检索与-fp16-向量存储)。量化对照见[性能实测](#性能实测)。下表为历史版本的工程测量。
+
 | 指标 | 结果 | 说明 |
 |---|---|---|
 | 查询延迟（热 p50） | **1.27 / 1.82 / 3.05 ms** | 2k / 8k / 20k 篇文档，768 维，3+5 集群每库 3 副本，HTTP/2 长连接经服务站测量 |
@@ -31,9 +33,8 @@ Stratum 只做 RAG 管线的**存储与检索层**；聊天历史、会话与 pr
 | 索引构建次数 | **−24%**（8 个版本：21 → 16 次） | 索引 owner 分片：每版本只由 owner 集持有 |
 | 墓碑回收 | 索引产物 49.3 MB → 24.3 MB（**−50.6%**） | 2,000 篇删除 80% 后，3+5 每库 3 副本滚动回收，相对 3 副本干净基线降 75.2% |
 | 写入 API | 20,000 篇 / 20 批合计 **0.96 s** | 写入与索引构建解耦，20 批端到端 **4 m 42.1 s**（3 副本合计 228.24 MiB） |
-| 测试 | **1,749** 个 Go 测试函数 + vecstore **74** 个 C++ 用例 + **36** 个 Docker 集群集成测试 | CI 跑单测、`-race` 与真实集群集成 |
 
-完整读数与测量口径见下方[性能实测](#性能实测)。
+历史数据的环境与测量口径见[旧版报告](#历史性能实测fp32-存储与服务端重排时期)。
 
 ## 架构
 
@@ -49,7 +50,7 @@ Stratum 只做 RAG 管线的**存储与检索层**；聊天历史、会话与 pr
   知识库 · 版本链 ·         每版本索引 · 复制 · 追赶与修复
   活跃版本 · 副本可用性            │ gRPC
                             C++ vecstore：Faiss FLAT、HNSW、IVF-HNSW（L0 内存）
-                            · .index 产物（L1 磁盘）· RocksDB 全精度向量（L2）
+                            · .index 产物（L1 磁盘）· RocksDB FP16 向量（L2）
 ```
 
 分层的原则是**每一层只拥有自己该知道的事**：
@@ -79,7 +80,7 @@ Stratum 只做 RAG 管线的**存储与检索层**；聊天历史、会话与 pr
 ### 3. 每版本一份索引 + owner 分片 + 按需拉取
 
 - **做法**：每个 (知识库, 版本) 一份独立 Faiss 索引，版本之间零干扰；索引**不在所有副本上复制**，而是按 (知识库, 版本) 确定性算出 owner 集（活跃版本所有副本都是 owner，非活跃版本按近期是否被查询加档）。需要索引的副本向持有者**拉取**产物直接装载，拉不到再自建；同一版本的并发拉取会合并成一次读盘。
-- **查询评分**：所有度量均按得分从高到低排序。EUCLIDEAN 返回负欧氏距离，例如距离为 2 时得分为 −2。省略 `threshold` 时不过滤，显式传 0 会过滤负分。滚动升级时先更新全部服务站和控制面，再逐副本配对更新 vecstore 和存储 Go 进程。新版服务站向旧节点显式传递负无穷阈值。混用期间直连存储的客户端需显式指定阈值或固定路由到新版节点。旧快照的度量与 KB 不符时需重新获取或重建。
+- **查询评分**：得分越高越相似，EUCLIDEAN 返回负欧氏距离。省略 `threshold` 时不过滤，显式传 0 会过滤负分。量化索引直接返回近似分数，余弦分数可能略超出 [−1, 1]。阈值在文档聚合前作用于分块，需要按索引类型和实际语料标定。
 - **索引选型**：建库省略 `index_type` 时使用 AUTO。启用冷策略后冷版本使用 FLAT。按规模选择时默认不超过 1024 个向量使用 FLAT，达到 20 万切到 IVF-HNSW，其余使用 HNSW。本机父快照为 IVF 时，子版本达到 16 万即可保留。显式 `INDEX_TYPE_HNSW`、`INDEX_TYPE_FLAT`、`INDEX_TYPE_IVF` 优先。配置见 [configs/config1.yaml](configs/config1.yaml) 的 `index_manager`。将 `ivf_threshold_chunks` 设为 0 可关闭规模切换。显式 IVF 默认至少需要 2496 条向量，覆盖 `ivf_nlist` 后至少需要其 39 倍。
 - **调度**：构建池是两级优先队列——有人在等的实时构建永远先于后台补建，补建积压再多也挡不住一次实时写入。
 - **代价**：构建总成本随**版本数**超线性增长（3+5 每库 3 副本下 8 批 → 20 批：53.3 s → 4 m 42.1 s）。owner 分片减少的是持有份数，而非单份成本；纯追加的版本会以父版本产物为起点只追加新 chunk 来缓解。
@@ -115,12 +116,13 @@ Stratum 只做 RAG 管线的**存储与检索层**；聊天历史、会话与 pr
 - 判据来自周期心跳与有效放置目录，**判不出时一律放行**：leader 换届瞬间变成写熔断是不可接受的。
 - 两道门：服务站转发前拦一次（省掉往返），控制面在提交 Raft 前再拦一次（不浪费版本号与日志），两处报同一个错误名。
 
-### 8. 可选的量化两段式检索
+### 8. 单阶段检索与 FP16 向量存储
 
-- 建库时可选 `SQ8` / `SQ_FP16` / `SQ_BF16` / `PQ`：内存只驻留量化粗筛器，查询先粗筛候选，再读 RocksDB 中的全精度向量精确 rerank——**最终精度由 rerank 决定，量化只影响候选覆盖**。
-- 选型：对比 hnswlib（无量化）、DiskANN、USearch 后选 Faiss 内建 `IndexHNSWSQ` / `IndexHNSWPQ`，零新依赖，与现有序列化格式兼容。
-- 码本会随数据分布漂移，所以累积新增向量比例或追加次数越界时自动全量重训。
-- **实测结论**：在 2 万篇以内的规模，量化买到的是内存（4 B/维 → 1 B/维），不是延迟。
+- 建库省略 `quantizer` 时使用 **FP16**。需要压缩索引向量时可显式选择 **SQ8**。编码在建库后固定，独立于 FLAT、HNSW 和 IVF-HNSW。Faiss 单阶段检索直接返回候选和分数，小库直接扫描和重建索引仍会读取持久化向量。
+- vecstore 将输入舍入为 FP16。RocksDB 和副本推送、拉取、KB 迁移共用 `SF16 | LE32 维度 | binary16 小端数组 | LE32 CRC-32C`。1024 维记录占 2060 字节。构建和扫描时展开为 FP32，舍入丢失的精度无法恢复。
+- **部署要求** 使用支持 IEEE `_Float16` 的 C++17 编译器。全组更新节点、vecstore、网关及客户端，使用全新的数据与索引目录。协议和索引不支持混部或原地升级。
+- HTTP 建库只接受枚举名 `QUANTIZER_FP16`、`QUANTIZER_SQ8` 或对应数字 0、1，未知字段或非法枚举会被拒绝。运维脚本可用 `scripts/ops/kb-create.sh --name 手册 --quantizer SQ8`。
+- 客户端可保存原始问题，用 `top_k=50` 获取候选文档，再用自选模型选出 5 篇。注意控制全文传输量和模型输入长度。模型只能对已返回的候选排序。
 
 ### 9. 服务站与网关分成两层，安全边界只有一处
 
@@ -134,12 +136,48 @@ Stratum 只做 RAG 管线的**存储与检索层**；聊天历史、会话与 pr
 
 ## 工程实践
 
-- **测试**：38 个 Go 包中 33 个带测试，共 **1,749** 个常规测试函数；vecstore **74** 个 C++ 用例（另有 3 个基准测试）；`integration/docker` **36** 个集群集成测试在真实 3+3 / 3+5 集群上覆盖幂等、追赶、退化、换出、回收、重叠放置、迁移与排空退役等场景。CI 跑单测 + 覆盖率、`-race`（共识与索引核心）与 Docker 集成。
+- **测试**：**1,748** 个 Go 测试函数（不含 Docker 测试）；vecstore **86** 个 C++ 用例（另有 4 个基准测试）；`integration/docker` **37** 个集群集成测试在真实 3+3 / 3+5 集群上覆盖幂等、追赶、退化、换出、回收、重叠放置、迁移与排空退役等场景。CI 跑单测 + 覆盖率、`-race`（共识与索引核心）与 Docker 集成。
 - **可观测**：三态健康检查、Prometheus `/metrics`（含每方法 gRPC 请求计数、请求/响应字节与耗时直方图）、查询与写入分段计时（`query: stage timings` / `write: stage timings`），以及 `GetSystemStatus` 中的卡住 / 数据缺失 / 永久失败 / GC 受阻版本列表。
 
 ## 性能实测
 
-> **2026-11-22（当前代码 `f8f9e2b`，两层 3+5 拓扑）**：控制组 3 + 存储组 5（每个存储容器自带真实 Faiss HNSW + RocksDB，768 维），宿主 12 核 / 7.2 GiB 内存，服务站运行在集群网络 `stratum-net` 内。随 `internal/rpcpool` 与 `internal/versionview`（L0/L1/L2 版本读视图缓存）落地，`TestT4_QueryLatency` 采用单条客户端 HTTP/2 长连接（`conn=persistent-http2`）测量稳态查询。每档前均执行 `clean` 重建全新集群、`info` 级日志（`debug` 分段采样单列）。压测用例通过 `STRATUM_STRESS_REPLICAS=3` 显式按 `storage_replica_ids=[11,12,13]` 落入 3 个存储副本（quorum 2），其余 2 个存储节点（14/15）不承接该库；多库轮转分摊由 `TestStorageTopologyPerf_PlacementProfile` 测量。
+### 真实向量与量化对照
+
+从 [ANN-Benchmarks GloVe-25](https://ann-benchmarks.com/glove-25-angular.hdf5) 的训练集前 10 万行中，用固定种子 `20261229` 无放回抽出 10,000 条库向量和 1,000 条查询。每篇文档只有一个分块。向量归一化后，用 NumPy 对原始 FP32 样本穷举余弦 Top 10，按命中比例计算 Recall@10。这里使用自定义留出集，不能与官方全库榜单直接比较。
+
+同一台 i9-14900HX 主机（12 个逻辑 CPU、约 11 GiB 内存）上，启动隔离的 3 控制 + 3 存储 Docker 集群。通过服务站的一条 gRPC 长连接指定版本查询，建图后先跑完 1,000 条查询统计召回，再用 8 个并发协程测 3 轮，每轮 3,000 次。P99 和 QPS 分别取三轮中位数。计时包含路由、向量检索、文档聚合及返回，不含向量生成和客户端重排。任一计时请求失败、降级或结果不足 10 条都会中止测试。
+
+2026-12-29 在同一测试集群中按顺序建库，每种编码建一次索引。见[三轮原始读数](scripts/ann/glove-25-results.csv)。
+
+| HNSW 编码 | Recall@10 | P99 (ms) | QPS |
+|---|---:|---:|---:|
+| FP16（默认） | 99.85% | 7.53 | 2887.7 |
+| SQ8 | 97.70% | 5.55 | 3328.1 |
+
+这批 25 维样本上，SQ8 的索引向量载荷减半，Recall@10 下降 2.15 个百分点。高维向量、长文档和多分块聚合需要用业务语料另测。
+
+### 复现
+
+在仓库根目录执行。需要 Docker、Go、Python 3.12 和已构建的两层节点镜像（`scripts/cluster.sh --topology two-tier build`）。测试脚本为每次运行创建临时网络和容器，退出时清理。通过 `STRATUM_ANN_TYPES=SQ8` 可只测指定类型。
+
+```bash
+python3.12 -m venv build/ann/env
+source build/ann/env/bin/activate
+python -m pip install -r scripts/ann/requirements.txt
+curl -fL https://ann-benchmarks.com/glove-25-angular.hdf5 -o build/ann/glove.hdf5
+python scripts/ann/dataset.py build/ann/real --glove build/ann/glove.hdf5
+scripts/ann/run.sh stratum-storage:latest build/ann/real
+
+# 合成向量，沿用相同的维度、查询规模和精确答案算法
+python scripts/ann/dataset.py build/ann/mix
+scripts/ann/run.sh stratum-storage:latest build/ann/mix
+```
+
+输出列依次为 `ANN,量化类型,轮次,Recall@10,P99(ms),QPS`。合成向量用 scikit-learn 和 NumPy 混合不同密度的簇、瑞士卷流形、近重复向量和随机干扰项。文档写入压测另用 gofakeit 生成中英文工单、API 日志、商品表格、问答和发布记录，长度在目标值的 50% 到 150% 之间变化。两种合成负载均可按种子复现。
+
+## 历史性能实测（FP32 存储与服务端重排时期）
+
+> **2026-11-22（历史版本 `f8f9e2b`，两层 3+5 拓扑）**：控制组 3 + 存储组 5（每个存储容器自带真实 Faiss HNSW + RocksDB，768 维），宿主 12 核 / 7.2 GiB 内存，服务站运行在集群网络 `stratum-net` 内。随 `internal/rpcpool` 与 `internal/versionview`（L0/L1/L2 版本读视图缓存）落地，`TestT4_QueryLatency` 采用单条客户端 HTTP/2 长连接（`conn=persistent-http2`）测量稳态查询。每档前均执行 `clean` 重建全新集群、`info` 级日志（`debug` 分段采样单列）。压测用例通过 `STRATUM_STRESS_REPLICAS=3` 显式按 `storage_replica_ids=[11,12,13]` 落入 3 个存储副本（quorum 2），其余 2 个存储节点（14/15）不承接该库；多库轮转分摊由 `TestStorageTopologyPerf_PlacementProfile` 测量。
 
 ### 查询延迟（全精度，`TestT4_QueryLatency`，每档 200 次热查询，3 副本）
 
@@ -169,18 +207,6 @@ Stratum 只做 RAG 管线的**存储与检索层**；聊天历史、会话与 pr
 | **`total_us`** | 合计 | **558** | **1075** |
 
 （`debug` 日志级别下采集，每档 209 / 236 条样本；`versionview` L0 缓存命中后 `chunkmap_us` 归零，`filter_us` 从 2325 / 5460 µs 降至 **48 / 185 µs**，节点内总耗时降至 **0.56 / 1.08 ms**。）
-
-### 量化对照（`SQ8` vs 全精度，三档全部实测）
-
-![全精度 OFF 与 SQ8 的查询延迟对照](assets/quantization-off-vs-sq8.svg)
-
-| 规模 | `OFF` 冷 / p50 / p95 / p99 | `SQ8` 冷 / p50 / p95 / p99 |
-|---|---|---|
-| 2,000 篇 | 2.65 / **1.27** / 1.56 / 2.54 ms | 2.83 / **1.32** / 1.63 / 2.13 ms |
-| 8,000 篇 | 3.11 / **1.82** / 3.43 / 4.28 ms | 3.58 / **1.88** / 6.24 / 8.25 ms |
-| 20,000 篇 | 4.33 / **3.05** / 4.84 / 7.78 ms | 5.15 / **3.04** / 7.25 / 10.43 ms |
-
-三档下热 p50 几乎完全持平（差值在 ±0.06 ms 内）；8k / 20k 篇下 `SQ8` 的 `p95` / `p99` 因粗筛后需回读 RocksDB 全精度向量 rerank 而略高。结合 1 B/维的向量存储，结论依然是"买的是内存（降为 1/4），不是延迟"。
 
 ### 写入与索引构建（`TestT4_DataVolume`，每批 1,000 篇，3 副本）
 
@@ -274,7 +300,7 @@ Raft、WAL、chunkdoc、docstore 和 versiondoc 的公共行为写在各包的 `
 | `internal/sync` | 节点间数据推送 / 拉取 / 增量流、心跳与在线迁移导出/安装 |
 | `internal/wire` · `authmeta` · `errors` · `rpcpool` · `fsutil` | 控制/存储协议编解码、服务站 HMAC 信任标记、跨进程错误码、gRPC 长连接池与原子文件工具 |
 | `service/` | 对外 gRPC 服务实现（含 `StorageAdminService`）与 `/metrics` gRPC 计数指标 |
-| `vecstore/` | C++17 向量存储：Faiss FLAT、HNSW、IVF-HNSW 量化粗筛 + RocksDB 全精度向量（CRC-32C 旁车） |
+| `vecstore/` | C++17 向量存储：Faiss FLAT、HNSW、IVF-HNSW 单阶段检索 + RocksDB FP16 向量（记录内 CRC-32C） |
 | `cmd/stratum-gateway` · `web/` | HTTP 网关、运维台与 Web 控制台 |
 | `integration/` | 进程内集成测试与 Docker 集群测试（含 3+5 放置与迁移验收） |
 
@@ -303,21 +329,18 @@ Raft、WAL、chunkdoc、docstore 和 versiondoc 的公共行为写在各包的 `
 - **冷版本免图分层**：版本连续 `cold_threshold_ms`（默认 0 = 关闭）未被查询时，以"量化码 + 暴力扫描"的免图形态构建，查询语义不变；在阈值一半内被查询则重建回带图形态，两阈值之间是迟滞带。形态随产物旁车走，拉取或重启后都能正确识别。
 - **纯追加复用**：版本 N 只是 N−1 的纯追加且父产物在本地时，以父产物为起点只追加新 chunk；墓碑占比超过 `append_max_dead_ratio`（默认 0.2）时改为全量重建。
 - **墓碑回收**：默认开启的滚动回收——一次只动一个副本，该副本临时退出服务池（查询返回可重试哨兵，服务站换候选）。墓碑占比超过 `gc_ratio_threshold`（默认 0.3）时触发；收集前确认"除我之外至少还有 `serving_replica_min`（默认 1）个副本在服务"，否则以 `gc_blocked_versions` 上报。回收门槛必须高于复用门槛，否则追加路径总会抢先重建、回收永远看不到候选——这一约束由测试钉住。FLAT 和 IVF-HNSW 可原地删除。普通 HNSW 只能整图重建（Faiss HNSW 不支持删点），阈值 `graph_rebuild_ratio` 默认 0.5。
-- **码本重训**：对 `SQ8` / `PQ`，自上次训练以来新增向量超过基线的 `max_codebook_drift_ratio`（默认 0.25）或追加次数超过 `max_codebook_appends`（默认 50）时全量重建；免训练类型不参与判定。
+- **重训** 当累计向量变动比例或追加次数达到阈值（默认 `max_codebook_drift_ratio=0.25`、`max_codebook_appends=50`），索引会全量重建以更新 SQ8 的逐维范围或 IVF 的聚类中心。FP16 编码本身无需训练。
 - **残留回收**：构建失败留下的临时文件按 mtime 超过 `build_abandon_timeout_ms`（默认 30 分钟）回收；同一版本产物的读写另有分片锁。
-- **vecstore 生命周期**：每个索引实例显式区分 `EMPTY` / `BUILDING` / `READY`，读锁贯穿查询（含 rerank 磁盘 IO），写锁保护构建、加载与重置，避免并发下的 use-after-free 与错位结果。
+- **vecstore 生命周期**：每个索引实例显式区分 `EMPTY` / `BUILDING` / `READY`，读锁贯穿查询，写锁保护构建、加载与重置，避免并发下的 use-after-free 与错位结果。
 
 量化类型对照（d=768、n=100 万单版本的示例内存）：
 
 | 类型 | 每向量载荷 | 训练 | 示例内存 | 备注 |
 |---|---|---|---|---|
-| `OFF`（默认） | 4 B/维 | 无 | ≈ 3.07 GB | 单段精确检索 |
-| `SQ8` | 1 B/维 | 首批一次 | ≈ 768 MB | 召回 ≈ 全精度 |
-| `SQ_FP16` | 2 B/维 | 免训练 | ≈ 1.54 GB | 推荐档 |
-| `SQ_BF16` | 2 B/维 | 免训练 | ≈ 1.54 GB | 无硬件 bf16 时延迟约 7× |
-| `PQ`（m, 8-bit） | m B/向量 | 首批 k-means | ≈ 96 MB（m=96） | 召回随候选数提升 |
+| `FP16` | 2 B/维 | 免训练 | ≈ 1.54 GB | 默认 |
+| `SQ8` | 1 B/维 | 首批学习逐维范围 | ≈ 768 MB | 节省索引内存 |
 
-量化路径的候选数默认为 `clamp(top_k × 8, 16, 4096)`，可用 `index_manager.candidate_n` 覆盖。
+表中仅计算索引向量载荷，不含图结构、码本或持久化记录。两种编码都使用相同的 FP16 持久化和副本同步格式。
 
 </details>
 

@@ -45,8 +45,6 @@ type mockVectorIndexClient struct {
 	lastBuildRequest   *vecstorepb.BuildIndexRequest
 	sealedBytes        int64
 	lastBuildQuantizer vecstorepb.QuantizerTypeProto
-	lastBuildPqM       int32
-	lastBuildPqNbits   int32
 	// memToReport, when > 0, is returned as the mem_bytes in Build /
 	// AddChunks responses, simulating the vecstore's memory estimate.
 	memToReport int64
@@ -80,8 +78,6 @@ func (m *mockVectorIndexClient) Build(_ context.Context, in *vecstorepb.BuildInd
 	m.buildCalls++
 	m.lastBuildRequest = in
 	m.lastBuildQuantizer = in.Quantizer
-	m.lastBuildPqM = in.PqM
-	m.lastBuildPqNbits = in.PqNbits
 	if m.memToReport > 0 {
 		return &vecstorepb.BuildIndexResponse{MemBytes: m.memToReport}, nil
 	}

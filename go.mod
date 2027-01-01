@@ -4,6 +4,7 @@ go 1.24
 
 require (
 	github.com/bits-and-blooms/bloom/v3 v3.7.1
+	github.com/brianvoe/gofakeit/v6 v6.28.0
 	github.com/cockroachdb/pebble v1.1.5
 	github.com/prometheus/client_golang v1.20.5
 	github.com/restic/chunker v0.2.0

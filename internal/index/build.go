@@ -430,7 +430,10 @@ func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID in
 
 	shape := im.chooseShape(ctx, kbID, versionID, kb.IndexType, len(chunkIDs), graphFree)
 	graphFree = shape == shapeFlat
-	quantizerType, pqM, pqNBits := quantizerForKB(kb, graphFree)
+	quantizerType, err := quantizerForKB(kb)
+	if err != nil {
+		return 0, err
+	}
 	metric := snapshotMetric(kb)
 	// A failed append may fall back to a full build. Clean up only if the
 	// whole attempt exits with an open or indeterminate vecstore object.
@@ -445,7 +448,7 @@ func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID in
 	// 时才需要 —— 判定成立就把它关掉，让下面走全量重建，而全量重建正是重训码本
 	// 的唯一途径。放在 appendBase 之前，是为了不先白付一次 LoadForAppend。
 	if !skipReuse {
-		if needed, reason, ratio := im.codebookRefreshNeeded(ctx, kbID, versionID, quantizerType, pqNBits, len(chunkIDs)); needed {
+		if needed, reason, ratio := im.codebookRefreshNeeded(ctx, kbID, versionID, quantizerType, len(chunkIDs)); needed {
 			skipReuse = true
 			im.logger.Info("index: full rebuild to refresh the quantizer codebook (§3)",
 				zap.String("kb_id", kbID), zap.Int64("version_id", versionID),
@@ -518,15 +521,13 @@ func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID in
 	// 分批读取并发送：单条 Build/AddChunks RPC 的载荷必须小于 gRPC 默认
 	// 4 MiB 上限。第一批用 Build 全量建索引，后续批用 AddChunks 增量追加。
 	// A version must remain rebuildable after its parent snapshot is reclaimed.
-	// Keep a trained parent when possible, otherwise persist a full-precision
-	// flat snapshot until the version has enough samples for fresh training.
+	// When IVF has too few samples, scan the same scalar codes without a graph.
 	if shape == shapeIVF && len(chunkIDs) > 0 {
 		if im.cfg.IVFLists < 0 || im.cfg.IVFProbes < 0 {
 			return 0, status.Errorf(codes.InvalidArgument, "index: negative IVF configuration (lists=%d, probes=%d)", im.cfg.IVFLists, im.cfg.IVFProbes)
 		}
-		if !im.canTrainIVF(len(chunkIDs)) || pqSamplesShort(quantizerType, pqNBits, len(chunkIDs)) {
+		if !im.canTrainIVF(len(chunkIDs)) {
 			shape = shapeFlat
-			quantizerType, pqM, pqNBits = vecstorepb.QuantizerTypeProto_QUANTIZER_OFF_FLAT, 0, 0
 		}
 	}
 	batches, sizeBytes, err := im.collectChunkBatches(ctx, kbID, chunkIDs)
@@ -610,8 +611,7 @@ func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID in
 				Nlist:         im.cfg.IVFLists,
 				Nprobe:        im.cfg.IVFProbes,
 				Quantizer:     quantizerType,
-				PqM:           pqM,
-				PqNbits:       pqNBits,
+				GraphFree:     shape == shapeFlat,
 			})
 			if buildErr != nil {
 				return 0, fmt.Errorf("index: Build RPC: %w", buildErr)
@@ -630,13 +630,8 @@ func (im *IndexManagerImpl) build(ctx context.Context, kbID string, versionID in
 		}
 	}
 
-	// Memory accounting (docs/参考/历史/Stratum_设计文档v12.md 3.3): for quantized KBs the
-	// vecstore reports the index's resident estimate on the coarse-
-	// retriever basis (HNSW graph edges + quantized codes); prefer that
-	// over the 4×d×n vector-payload estimate (which is only right for
-	// full-precision OFF indexes). OFF KBs and unreported quantized
-	// builds keep the historical sizeBytes estimate.
-	if (shape == shapeIVF || quantizerType != vecstorepb.QuantizerTypeProto_QUANTIZER_OFF) && reportedMemBytes > 0 {
+	// Prefer the resident estimate, including graph and ID tables.
+	if reportedMemBytes > 0 {
 		sizeBytes = reportedMemBytes
 	}
 

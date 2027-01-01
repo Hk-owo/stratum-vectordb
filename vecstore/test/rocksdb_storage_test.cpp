@@ -56,6 +56,36 @@ TEST_F(RocksDBChunkStorageTest, WriteThenReadReturnsSameVector) {
   EXPECT_EQ(read.value(), vec);
 }
 
+TEST_F(RocksDBChunkStorageTest, RejectsUnmarkedDatabaseAndCorruptValues) {
+  ASSERT_TRUE(storage_->Write("source", {1.2f, -3.125f}).ok());
+  auto record = storage_->ReadEncoded("source");
+  ASSERT_TRUE(record.ok());
+  EXPECT_EQ(record->size(), 16u);
+  ASSERT_TRUE(storage_->WriteEncoded("copy", *record).ok());
+  EXPECT_EQ(storage_->ReadEncoded("copy"), record);
+  (*record)[9] ^= 1;
+  EXPECT_FALSE(storage_->WriteEncoded("copy", *record).ok());
+  EXPECT_FALSE(storage_->Delete("").ok());
+  storage_.reset();
+  rocksdb::DB* raw = nullptr;
+  ASSERT_TRUE(rocksdb::DB::Open(rocksdb::Options(), test_dir_.string(), &raw).ok());
+  std::unique_ptr<rocksdb::DB> db(raw);
+  ASSERT_TRUE(db->Put(rocksdb::WriteOptions(), "copy", *record).ok());
+  db.reset();
+  auto opened = RocksDBChunkStorage::Open(test_dir_.string());
+  ASSERT_TRUE(opened.ok());
+  storage_ = std::move(*opened);
+  EXPECT_EQ(storage_->Read("copy").status().code(), absl::StatusCode::kDataLoss);
+  EXPECT_EQ(storage_->Exists("copy").status().code(), absl::StatusCode::kDataLoss);
+  storage_.reset();
+  ASSERT_TRUE(rocksdb::DB::Open(rocksdb::Options(), test_dir_.string(), &raw).ok());
+  db.reset(raw);
+  ASSERT_TRUE(db->Delete(rocksdb::WriteOptions(), "").ok());
+  db.reset();
+  EXPECT_EQ(RocksDBChunkStorage::Open(test_dir_.string()).status().code(),
+            absl::StatusCode::kFailedPrecondition);
+}
+
 TEST_F(RocksDBChunkStorageTest, ReadMissingKeyReturnsNotFound) {
   auto read = storage_->Read("does-not-exist");
   EXPECT_FALSE(read.ok());
@@ -182,10 +212,10 @@ TEST_F(RocksDBChunkStorageTest, FlushWALKeepsAcknowledgedWritesDurable) {
   ASSERT_TRUE(reopened_or.ok()) << reopened_or.status();
   storage_ = std::move(reopened_or.value());
 
-  auto recovered = storage_->ReadMulti({"kb1#chunk1", "kb1#chunk2"});
-  ASSERT_TRUE(recovered.ok()) << recovered.status();
-  EXPECT_EQ(recovered.value().found.size(), 2u);
-  EXPECT_TRUE(recovered.value().missing.empty());
+  for (const auto* key : {"kb1#chunk1", "kb1#chunk2"}) {
+    auto recovered = storage_->Read(key);
+    ASSERT_TRUE(recovered.ok()) << recovered.status();
+  }
 }
 
 // A version whose chunks were all deduplicated away writes nothing, but the Go

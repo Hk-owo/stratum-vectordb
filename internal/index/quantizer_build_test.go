@@ -13,16 +13,6 @@ import (
 	"stratum/internal/types"
 )
 
-// testIndexManagerWithEmptyKB keeps its historical name for the call sites
-// below, but it now returns an IndexManager over a one-chunk version: an
-// empty version no longer reaches the vecstore at all (see
-// TestIndexManager_BuildEmptyVersionDoesNotCallVecstore), so asserting
-// quantizer forwarding needs a real chunk.
-func testIndexManagerWithEmptyKB(t *testing.T) *IndexManagerImpl {
-	t.Helper()
-	return newIndexManagerWithData(t)
-}
-
 func TestBuildForwardsKBQuantizerConfig(t *testing.T) {
 	im := newIndexManagerWithData(t, WithKBMetaGetter(func(_ context.Context, kbID string) (types.KnowledgeBaseMeta, error) {
 		return types.KnowledgeBaseMeta{KBID: kbID, QuantizerType: "SQ8"}, nil
@@ -40,34 +30,15 @@ func TestBuildForwardsKBQuantizerConfig(t *testing.T) {
 	}
 }
 
-func TestBuildForwardsPQParams(t *testing.T) {
-	im := newIndexManagerWithData(t, WithKBMetaGetter(func(_ context.Context, kbID string) (types.KnowledgeBaseMeta, error) {
-		return types.KnowledgeBaseMeta{
-			KBID: kbID, QuantizerType: "PQ", QuantizerPQM: 32, QuantizerPQNBits: 8,
-		}, nil
-	}))
-
-	if _, err := im.buildWithRetry("kb-pq", 1, false); err != nil {
-		t.Fatalf("buildWithRetry: %v", err)
-	}
-	vc := im.vectorIndexClient.(*mockVectorIndexClient)
-	if vc.lastBuildQuantizer != vecstorepb.QuantizerTypeProto_QUANTIZER_PQ {
-		t.Errorf("Build quantizer = %v, want QUANTIZER_PQ", vc.lastBuildQuantizer)
-	}
-	if vc.lastBuildPqM != 32 || vc.lastBuildPqNbits != 8 {
-		t.Errorf("Build pq_m/pq_nbits = %d/%d, want 32/8", vc.lastBuildPqM, vc.lastBuildPqNbits)
-	}
-}
-
-func TestBuildDefaultsToOffWithoutKBMeta(t *testing.T) {
-	im := testIndexManagerWithEmptyKB(t)
-	// No SetKBMetaGetter and no meta registered: OFF default.
+func TestBuildDefaultsToFP16WithoutKBMeta(t *testing.T) {
+	im := newIndexManagerWithData(t)
+	// No SetKBMetaGetter and no meta registered: FP16 default.
 	if _, err := im.buildWithRetry("kb-plain", 1, false); err != nil {
 		t.Fatalf("buildWithRetry: %v", err)
 	}
 	vc := im.vectorIndexClient.(*mockVectorIndexClient)
-	if vc.lastBuildQuantizer != vecstorepb.QuantizerTypeProto_QUANTIZER_OFF {
-		t.Errorf("Build quantizer = %v, want QUANTIZER_OFF (default)", vc.lastBuildQuantizer)
+	if vc.buildCalls != 1 || vc.lastBuildQuantizer != vecstorepb.QuantizerTypeProto_QUANTIZER_FP16 {
+		t.Errorf("Build quantizer = %v, want QUANTIZER_FP16 (default)", vc.lastBuildQuantizer)
 	}
 }
 
@@ -91,39 +62,29 @@ func newIndexManagerWithData(t *testing.T, opts ...IndexManagerOption) *IndexMan
 	return im
 }
 
-// TestBuildAccountingPrefersReportedMemForQuantized verifies v12.md 3.3:
-// for quantized KBs, the vecstore-reported memory estimate (coarse
-// retriever basis) replaces the historical 4×d×n payload estimate in the
-// returned size (which feeds .index.mem and LRU byte accounting).
-func TestBuildAccountingPrefersReportedMemForQuantized(t *testing.T) {
-	im := newIndexManagerWithData(t, WithKBMetaGetter(func(_ context.Context, kbID string) (types.KnowledgeBaseMeta, error) {
-		return types.KnowledgeBaseMeta{KBID: kbID, QuantizerType: "SQ8"}, nil
-	}))
-	vc := im.vectorIndexClient.(*mockVectorIndexClient)
-	vc.memToReport = 50000
-
-	size, err := im.buildWithRetry("kb-sq8", 1, false)
-	if err != nil {
-		t.Fatalf("buildWithRetry: %v", err)
-	}
-	if size != 50000 {
-		t.Errorf("accounted size = %d, want vecstore-reported 50000", size)
+// The .index.mem sidecar and LRU must use the resident estimate for both encodings.
+func TestBuildAccountingUsesResidentEstimate(t *testing.T) {
+	for _, q := range []string{"FP16", "SQ8"} {
+		t.Run(q, func(t *testing.T) {
+			im := newIndexManagerWithData(t, WithKBMetaGetter(func(context.Context, string) (types.KnowledgeBaseMeta, error) {
+				return types.KnowledgeBaseMeta{QuantizerType: q}, nil
+			}))
+			defer im.Close()
+			vc := im.vectorIndexClient.(*mockVectorIndexClient)
+			vc.memToReport = 50000
+			size, err := im.buildWithRetry("kb", 1, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if size != vc.memToReport {
+				t.Fatalf("accounted size = %d, want %d", size, vc.memToReport)
+			}
+		})
 	}
 }
 
-// TestBuildAccountingKeepsPayloadEstimateForOff verifies the OFF path is
-// unchanged: reported mem is ignored and the historical 4×d×n payload
-// estimate (here 4 dims × 1 chunk × 4 bytes = 16) is used.
-func TestBuildAccountingKeepsPayloadEstimateForOff(t *testing.T) {
-	im := newIndexManagerWithData(t)
-	vc := im.vectorIndexClient.(*mockVectorIndexClient)
-	vc.memToReport = 50000 // must be ignored for OFF KBs
-
-	size, err := im.buildWithRetry("kb-plain", 1, false)
-	if err != nil {
-		t.Fatalf("buildWithRetry: %v", err)
-	}
-	if size != 16 {
-		t.Errorf("accounted size = %d, want historical payload estimate 16", size)
+func TestRejectUnknownIndexEncoding(t *testing.T) {
+	if _, err := quantizerForKB(types.KnowledgeBaseMeta{QuantizerType: "INVALID"}); err == nil {
+		t.Fatal("unrecognized encoding accepted")
 	}
 }

@@ -13,14 +13,13 @@
 #     --embed-addr http://localhost:8080 --model-id mock-embed-v1
 #
 # 可选参数都有默认值：分块窗口 512 / 重叠 64，索引 HNSW，相似度 COSINE，
-# 量化器 SQ8（都不给就是这四样）。切块算法的常量在 internal/types，不在这里。
+# 量化器 FP16（都不给就是这四样）。切块算法的常量在 internal/types，不在这里。
 #
 # 索引类型 / 相似度 / 量化器只认下表的值（也可以直接写 proto 全名，
 # 如 INDEX_TYPE_IVF）：
 #   --index-type   HNSW | IVF | FLAT
 #   --similarity   COSINE | EUCLIDEAN | INNER_PRODUCT
-#   --quantizer    OFF | SQ8 | SQ_BF16 | SQ_FP16 | PQ     （创建后不可改）
-#   --pq-m / --pq-nbits  仅 PQ 用；不填用服务端默认（96 / 8）
+#   --quantizer    FP16 | SQ8（默认 FP16，创建后不可改）
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -29,9 +28,7 @@ WINDOW=512
 OVERLAP=64
 INDEX_TYPE="HNSW"
 SIMILARITY="COSINE"
-QUANTIZER="SQ8"
-PQ_M=""
-PQ_NBITS=""
+QUANTIZER="FP16"
 EMBED_ADDR="http://localhost:8080"
 MODEL_ID="mock-embed-v1"
 JSON_OUT=0
@@ -44,12 +41,10 @@ while [[ $# -gt 0 ]]; do
     --index-type) INDEX_TYPE="$2"; shift 2 ;;
     --similarity) SIMILARITY="$2"; shift 2 ;;
     --quantizer) QUANTIZER="$2"; shift 2 ;;
-    --pq-m) PQ_M="$2"; shift 2 ;;
-    --pq-nbits) PQ_NBITS="$2"; shift 2 ;;
     --embed-addr) EMBED_ADDR="$2"; shift 2 ;;
     --model-id) MODEL_ID="$2"; shift 2 ;;
     --json) JSON_OUT=1; shift ;;
-    -h|--help) echo "用法: $0 --name 名称 [--chunk-window N] [--chunk-overlap N] [--index-type HNSW|IVF|FLAT] [--similarity COSINE|EUCLIDEAN|INNER_PRODUCT] [--quantizer OFF|SQ8|SQ_BF16|SQ_FP16|PQ] [--pq-m N] [--pq-nbits N] [--embed-addr URL] [--model-id ID] [--json] [--api URL]"; exit 0 ;;
+    -h|--help) echo "用法: $0 --name 名称 [--chunk-window N] [--chunk-overlap N] [--index-type HNSW|IVF|FLAT] [--similarity COSINE|EUCLIDEAN|INNER_PRODUCT] [--quantizer FP16|SQ8] [--embed-addr URL] [--model-id ID] [--json] [--api URL]"; exit 0 ;;
     -a|--api) STRATUM_API="http://${2#http://}"; STRATUM_API="${STRATUM_API%/}"; shift 2 ;;
     *) echo "未知参数: $1" >&2; exit 1 ;;
   esac
@@ -60,26 +55,20 @@ if [[ -z "$NAME" ]]; then
   exit 1
 fi
 
-# 枚举一律归一化成 proto 全名：gateway 的 protojson 对认不出的枚举名是静默
-# 丢弃（退回默认值），也就是说 --index-type IVF 会悄悄建成 HNSW。
+# 建库请求严格校验枚举名称，发送前统一转换为 proto 全名。
+quant=$(proto_enum quantizer "$QUANTIZER")
 body=$(jq -n \
   --arg name "$NAME" \
   --argjson window "$WINDOW" \
   --argjson overlap "$OVERLAP" \
   --arg index "$(proto_enum index_type "$INDEX_TYPE")" \
   --arg sim "$(proto_enum similarity "$SIMILARITY")" \
-  --arg quant "$(proto_enum quantizer "$QUANTIZER")" \
+  --arg quant "$quant" \
   --arg embed "$EMBED_ADDR" \
   --arg model "$MODEL_ID" \
   '{name: $name, chunk_window_size: $window, chunk_overlap_size: $overlap,
     index_type: $index, similarity: $sim, quantizer: $quant,
     embed_config: {service_addr: $embed, model_id: $model}}')
-if [[ -n "$PQ_M" ]]; then
-  body=$(echo "$body" | jq -c --argjson m "$PQ_M" '.pq_m = $m')
-fi
-if [[ -n "$PQ_NBITS" ]]; then
-  body=$(echo "$body" | jq -c --argjson n "$PQ_NBITS" '.pq_nbits = $n')
-fi
 
 resp=$(api_post_raw "/api/knowledge-bases" "$body")
 if [[ "$JSON_OUT" -eq 1 ]]; then

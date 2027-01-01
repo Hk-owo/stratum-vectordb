@@ -335,6 +335,7 @@ func (h *PushHandler) PushVersionData(stream pb.DataSyncService_PushVersionDataS
 	deletedHere := false
 	var streamKB string
 	var streamVersion int64
+	var coverage vectorCoverage
 	var pendingDocIDs []string
 	var pendingDocVersion int64
 	releaseMutation := func() {}
@@ -418,6 +419,9 @@ func (h *PushHandler) PushVersionData(stream pb.DataSyncService_PushVersionDataS
 		if deletedHere {
 			continue
 		}
+		if err := coverage.observe(entry); err != nil {
+			return status.Error(codes.InvalidArgument, err.Error())
+		}
 		// Defer VERSION_DOC_LIST until all DocStore/ChunkDocMapper/ChunkVector
 		// frames have applied and flushed so concurrent readers never observe
 		// a complete DocIDSetHash before the version's chunks and documents land.
@@ -457,6 +461,9 @@ func (h *PushHandler) PushVersionData(stream pb.DataSyncService_PushVersionDataS
 	}
 
 	if kbID != "" {
+		if err := coverage.finish(); err != nil {
+			return status.Error(codes.InvalidArgument, err.Error())
+		}
 		// ACK and the persisted contiguous cursor must not outlive chunk data,
 		// and VersionDocList must not become visible before chunk/doc rows land.
 		if err := h.follower.flushAndCommitVersionDocList(ctx, kbID, pendingDocVersion, pendingDocIDs); err != nil {

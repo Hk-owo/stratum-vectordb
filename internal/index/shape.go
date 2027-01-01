@@ -247,16 +247,10 @@ func (im *IndexManagerImpl) canReshape(ctx context.Context, key indexKey) bool {
 		return false
 	}
 	fixed = kb.IndexType != "" && kb.IndexType != "AUTO"
-	if !fixed && im.cfg.IVFThresholdChunks > 0 && (im.cfg.FlatThresholdChunks > 0 || kb.QuantizerType == "PQ") {
+	if !fixed && im.cfg.IVFThresholdChunks > 0 && im.cfg.FlatThresholdChunks > 0 {
 		n, err := im.artifactChunkCount(key.kbID, key.versionID)
 		if err == nil {
-			fixed = im.cfg.FlatThresholdChunks > 0 && n <= im.cfg.FlatThresholdChunks
-			// A hot rebuild must not reproduce the same full-precision fallback.
-			q, _, bits := quantizerForKB(kb, false)
-			if pqSamplesShort(q, bits, n) && im.artifactShape(key.kbID, key.versionID) == shapeFlat &&
-				im.chooseShape(ctx, key.kbID, key.versionID, kb.IndexType, n, false) == shapeIVF {
-				fixed = true
-			}
+			fixed = n <= im.cfg.FlatThresholdChunks
 		}
 	}
 	if fixed && entry != nil {

@@ -145,23 +145,16 @@ index_manager:
   memory_threshold_mb: 2048
   # versionview L0 读视图缓存字节上限（MiB）。0 = 默认 256 MiB；负数 = 仅按条目驱逐。
   version_view_memory_mb: 256
-  # CreateKnowledgeBase 未指定非 OFF 量化（proto3 零值）时的默认量化方式。
-  default_quantizer: "SQ8"
   # Top-2 失联超过该宽限期后 rank-2 自动补拉热备盘（ms，0 = 默认 60s，负数 = 关闭）。
   standby_failover_grace_ms: 60000
   # Top-2 均恢复并追平后 rank-2 自动清理临时热备盘（ms，0 = 默认 120s，负数 = 关闭）。
   standby_recovery_gc_grace_ms: 120000
-  # 量化粗筛的候选数（docs/参考/历史/Stratum_设计文档v12.md §2.2）。它是「量化召回 / 延迟」
-  # 之间唯一的旋钮：候选集就是拿去与全精度向量 rerank 的那批，放大它覆盖更多
-  # 真实近邻、代价是更多磁盘读。0 = 不发送该字段，由 vecstore 用自带默认
-  # clamp(top_k × 8, 16, 4096)。
-  candidate_n: 0
   load_wait_timeout_ms: 5000
   callback_max_retries: 3
   callback_retry_base_interval_ms: 200
   # §8.6a 冷版本免图分层。某个版本连续 cold_threshold_ms 没有被查询，它的
   # 索引就建成「免图」形态（量化码 + 暴力扫描，省掉 HNSW 图边的构建耗时与
-  # 常驻内存）；检索语义不变（量化方式与 rerank 一致）。0 = 关闭该策略
+  # 常驻内存）；检索语义不变（保持相同的量化方式）。0 = 关闭该策略
   # （默认），行为与历史一致：每个版本都建完整 HNSW 图。
   #
   # 形态在**构建那一刻**按本节点自己的访问记录决定（internal/index/impl.go 的

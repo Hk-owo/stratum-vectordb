@@ -91,8 +91,8 @@ func TestIndexManager_CodebookRefresh(t *testing.T) {
 		{"before_append_limit", "SQ8", baseline(4, 2), 0, 3, 0, true},
 		{"missing", "SQ8", missing, 0, 0, 0, false},
 		{"malformed", "SQ8", missing + "trained not-a-number x\n", 0, 0, 0, false},
-		{"training_free", "SQ_FP16", baseline(1, 0), 0, 0, 0, true},
-		{"full_precision", "", baseline(1, 0), 0, 0, 0, true},
+		{"training_free", "FP16", baseline(1, 0), 0, 0, 0, true},
+		{"default_fp16", "", baseline(1, 0), 0, 0, 0, true},
 		{"below_minimum", "SQ8", baseline(3, 0), 0, 0, 0, true},
 		{"disabled", "SQ8", baseline(1, 0), -1, 0, -1, true},
 		{"exactly_doubled", "SQ8", baseline(2, 0), 1, 0, -1, false},
@@ -127,7 +127,7 @@ func TestIndexManager_CodebookRefreshSkipsWhenParentArtifactIsAbsent(t *testing.
 	// 刻意不写 im.indexPath("kb-1", 1)：父产物不在本节点。
 
 	needed, reason, _ := im.codebookRefreshNeeded(context.Background(), "kb-1", 2,
-		vecstorepb.QuantizerTypeProto_QUANTIZER_SQ8, 0, 4)
+		vecstorepb.QuantizerTypeProto_QUANTIZER_SQ8, 4)
 	if needed {
 		t.Fatalf("codebookRefreshNeeded = true (reason %q), want false: an absent parent artifact is not a lost baseline", reason)
 	}

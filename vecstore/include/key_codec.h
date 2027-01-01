@@ -3,11 +3,6 @@
 // internal/chunkstore/grpc_client.go (encodeKey / encodeKBPrefix) byte for
 // byte.
 //
-// Why this exists: the two-stage search (quantized coarse pass + exact
-// rerank over full-precision vectors) resolves candidates to chunk_ids on
-// the C++ side, but the full-precision vectors live in the chunk store
-// under keys constructed by the Go side as kb_id + chunk_id. Search must
-// rebuild those keys locally, so the encoding rule is duplicated here.
 // The cross-language consistency test (test/key_codec_test.cpp) pins the
 // two implementations together.
 #ifndef STRATUM_VECSTORE_INCLUDE_KEY_CODEC_H_

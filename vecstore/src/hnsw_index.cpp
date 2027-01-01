@@ -23,17 +23,15 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "faiss/Index.h"
+#include "faiss/IndexFlat.h"
 #include "faiss/IndexFlatCodes.h"
 #include "faiss/IndexHNSW.h"
-#include "faiss/IndexIVFFlat.h"
-#include "faiss/IndexIVFPQ.h"
-#include "faiss/IndexPQ.h"
+#include "faiss/IndexIVF.h"
 #include "faiss/IndexScalarQuantizer.h"
 #include "faiss/impl/IDSelector.h"
 #include "faiss/impl/ScalarQuantizer.h"
 #include "faiss/index_io.h"
 #include "faiss/invlists/InvertedLists.h"
-#include "vecstore/include/key_codec.h"
 #include "vecstore/include/types.h"
 #include "vecstore/include/vector_index.h"
 
@@ -79,13 +77,6 @@ constexpr int kM = 32;  // HNSW graph connectivity parameter
 // below are sized directly from top_n — no exception guard between them and a
 // caller-supplied number (M3 of docs/参考/code-review-2026-09-24.md).
 constexpr int kMaxSearchTopN = 4096;
-
-// kCancelCheckStride is how often SearchWithRerank's re-scoring loop asks the
-// caller's CancelCheck. The loop itself is arithmetic over vectors that are
-// already in memory, so a stride is enough: what the check is there for is a very
-// large candidate_n on a slow machine (see CancelCheck in vector_index.h), not
-// for cutting a few hundred float comparisons short.
-constexpr size_t kCancelCheckStride = 256;
 
 int AutoLists(int64_t n) {
   return static_cast<int>(
@@ -369,67 +360,19 @@ absl::Status HNSWVectorIndex::AddChunksLocked(const std::vector<ChunkVector>& ch
   }
 
   if (index_ == nullptr) {
-    // First call (no prior Build/Load): create the index of the type
-    // selected by config_ (full-precision HNSWFlat by default, quantized
-    // SQ/PQ variants when configured), then fall through to append this
-    // batch.
-    if (config_.type == QuantizerType::kPQ &&
-        (config_.pq_m <= 0 || config_.pq_nbits <= 0 || dim % config_.pq_m != 0)) {
-      return absl::InvalidArgumentError(
-          "hnsw_index: AddChunks: PQ requires pq_m > 0, pq_nbits > 0, and "
-          "dim % pq_m == 0");
-    }
     if (config_.ivf_hnsw) {
-      if (isGraphFree(config_.type) || config_.nlist < 0 || config_.nprobe < 0 ||
+      if (config_.graph_free || config_.nlist < 0 || config_.nprobe < 0 ||
           (dim_ != 0 && dim_ != dim)) {
         return absl::InvalidArgumentError("invalid IVF configuration or dimension");
       }
     } else {
-      switch (config_.type) {
-        case QuantizerType::kOff:
-          index_ = std::make_unique<faiss::IndexHNSWFlat>(dim, kM, ToFaissMetric(metric_));
-          break;
-        case QuantizerType::kSQ8:
-          index_ = std::make_unique<faiss::IndexHNSWSQ>(dim, faiss::ScalarQuantizer::QT_8bit, kM,
-                                                        ToFaissMetric(metric_));
-          break;
-        case QuantizerType::kSQBF16:
-          index_ = std::make_unique<faiss::IndexHNSWSQ>(dim, faiss::ScalarQuantizer::QT_bf16, kM,
-                                                        ToFaissMetric(metric_));
-          break;
-        case QuantizerType::kSQFP16:
-          index_ = std::make_unique<faiss::IndexHNSWSQ>(dim, faiss::ScalarQuantizer::QT_fp16, kM,
-                                                        ToFaissMetric(metric_));
-          break;
-        case QuantizerType::kPQ:
-          index_ = std::make_unique<faiss::IndexHNSWPQ>(dim, config_.pq_m, kM, config_.pq_nbits,
-                                                        ToFaissMetric(metric_));
-          break;
-        // Graph-free variants (§8.6a): same quantizers, no HNSW. They scan every
-        // stored code per query, which is the point — the graph is what makes a
-        // cold version expensive to build and to keep resident.
-        case QuantizerType::kOffFlat:
-          index_ = std::make_unique<faiss::IndexFlat>(dim, ToFaissMetric(metric_));
-          break;
-        case QuantizerType::kSQ8Flat:
-          index_ = std::make_unique<faiss::IndexScalarQuantizer>(
-              dim, faiss::ScalarQuantizer::QT_8bit, ToFaissMetric(metric_));
-          break;
-        case QuantizerType::kSQBF16Flat:
-          index_ = std::make_unique<faiss::IndexScalarQuantizer>(
-              dim, faiss::ScalarQuantizer::QT_bf16, ToFaissMetric(metric_));
-          break;
-        case QuantizerType::kSQFP16Flat:
-          index_ = std::make_unique<faiss::IndexScalarQuantizer>(
-              dim, faiss::ScalarQuantizer::QT_fp16, ToFaissMetric(metric_));
-          break;
-        case QuantizerType::kPQFlat:
-          index_ = std::make_unique<faiss::IndexPQ>(dim, config_.pq_m, config_.pq_nbits,
-                                                    ToFaissMetric(metric_));
-          break;
+      const auto qt = config_.type == QuantizerType::kSQ8 ? faiss::ScalarQuantizer::QT_8bit
+                                                          : faiss::ScalarQuantizer::QT_fp16;
+      if (config_.graph_free) {
+        index_ = std::make_unique<faiss::IndexScalarQuantizer>(dim, qt, ToFaissMetric(metric_));
+      } else {
+        index_ = std::make_unique<faiss::IndexHNSWSQ>(dim, qt, kM, ToFaissMetric(metric_));
       }
-      // The tuning knobs exist only on HNSW indexes; a graph-free index has none
-      // to tune.
     }
     if (auto* hnsw = dynamic_cast<faiss::IndexHNSW*>(index_.get()); hnsw != nullptr) {
       hnsw->hnsw.efConstruction = kEfConstruction;
@@ -438,11 +381,6 @@ absl::Status HNSWVectorIndex::AddChunksLocked(const std::vector<ChunkVector>& ch
     dim_ = dim;
     // 新建索引 = 码本此刻（重新）训练出来 ⇒ 这是一条新的基线，Save 时写下去。
     baseline_pending_ = true;
-    // Quantized variants are approximate coarse retrievers whose search
-    // results need re-ranking against full-precision vectors (see
-    // SearchWithRerank); Flat stays exact and single-stage. The graph-free
-    // variants quantize the same way, so they rerank the same way.
-    quantized_ = isQuantized(config_.type);
   } else if (dim != dim_) {
     return absl::InvalidArgumentError(
         "hnsw_index: AddChunks: dimension mismatch with existing index");
@@ -486,40 +424,14 @@ absl::Status HNSWVectorIndex::AddChunksLocked(const std::vector<ChunkVector>& ch
     // computes the list count from the final deduplicated population.
     if (config_.expected_total > 0) {
       int lists = config_.nlist ? config_.nlist : AutoLists(config_.expected_total);
-      int ksub =
-          config_.type == QuantizerType::kPQ && config_.pq_nbits <= 16 ? 1 << config_.pq_nbits : 1;
-      const auto target = std::min<int64_t>(config_.expected_total, 64LL * std::max(lists, ksub));
+      const auto target = std::min<int64_t>(config_.expected_total, 64LL * lists);
       if (static_cast<int64_t>(chunk_id_table_.Size()) >= target)
         return TrainIVF(lists);
     }
     return absl::OkStatus();
   }
   if (!index_->is_trained) {
-    // Codebook / range training must happen before the first add. Train
-    // once on this batch (Faiss samples internally when appropriate);
-    // every later AddChunks batch only encodes against the trained
-    // quantizer. Full-precision (Flat) indexes are always is_trained.
-    //
-    // PQ is the one quantizer whose codebook (2^pq_nbits centroids) puts a hard
-    // floor under the training batch: faiss throws below it, so without this
-    // pre-check every small PQ version would fail through the generic
-    // exception path with nothing said about the floor. Checking it here names
-    // the numbers the caller has to change, and leaves the tolerant
-    // catch-all in FaissRejected for whatever faiss objects to next.
-    if (config_.type == QuantizerType::kPQ || config_.type == QuantizerType::kPQFlat) {
-      const int nbits = config_.pq_nbits;
-      if (nbits > 0 && nbits < 31) {  // out-of-range nbits: faiss gets to speak
-        const int64_t ksub = int64_t{1} << nbits;
-        if (static_cast<int64_t>(n) < ksub) {
-          return absl::InvalidArgumentError(
-              "hnsw_index: AddChunks: PQ training needs at least 2^pq_nbits = " +
-              std::to_string(ksub) + " vectors, but this version has " +
-              std::to_string(static_cast<int64_t>(n)) +
-              "; lower pq_nbits or pq_m, or use an untrained quantizer "
-              "(SQ_BF16/SQ_FP16)");
-        }
-      }
-    }
+    // SQ8 learns per-dimension ranges from the initial batch.
     index_->train(n, flat.data());
     // Subsequent AddChunks batches only encode against this first batch.
     trained_ntotal_ = n;
@@ -541,19 +453,6 @@ absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::Search(const std::vec
         "hnsw_index: search: index is still building; not queryable yet");
   }
   return SearchTopN(vector, top_k);
-}
-
-absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::SearchCandidates(
-    const std::vector<float>& vector, int top_n) {
-  std::shared_lock<std::shared_mutex> read_lock(state_mu_);
-  if (state_ == LifecycleState::kEmpty) {
-    return std::vector<SearchResult>{};
-  }
-  if (state_ == LifecycleState::kBuilding) {
-    return absl::FailedPreconditionError(
-        "hnsw_index: search: index is still building; not queryable yet");
-  }
-  return SearchTopN(vector, top_n);
 }
 
 absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::SearchTopN(
@@ -603,165 +502,6 @@ absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::SearchTopN(
   return results;
 }
 
-absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::SearchWithRerank(
-    ChunkStorage* storage, const std::string& kb_id, const std::vector<float>& vector, int top_k,
-    int candidate_n, const CancelCheck& cancelled) {
-  // The shared lock is held for the WHOLE two-stage body, including the
-  // rerank disk reads: a concurrent Reset/Load/Build (writers) cannot tear
-  // the index away mid-search (docs/参考/历史/Stratum_设计文档v12.md 2.6).
-  std::shared_lock<std::shared_mutex> read_lock(state_mu_);
-  if (state_ == LifecycleState::kEmpty) {
-    return std::vector<SearchResult>{};  // nothing built/loaded: empty result
-  }
-  if (state_ == LifecycleState::kBuilding) {
-    return absl::FailedPreconditionError(
-        "hnsw_index: search: index is still building; not queryable yet");
-  }
-  if (index_ == nullptr || index_->ntotal == 0) {
-    return std::vector<SearchResult>{};
-  }
-  if (!quantized_) {
-    if (cancelled && cancelled())
-      return absl::CancelledError("cancelled before search");
-    // Full-precision index: single-stage exact search, no disk reads.
-    return SearchTopN(vector, top_k);
-  }
-  if (storage == nullptr) {
-    return absl::FailedPreconditionError(
-        "hnsw_index: SearchWithRerank: quantized index requires a "
-        "ChunkStorage to read full-precision vectors");
-  }
-  if (top_k <= 0) {
-    return std::vector<SearchResult>{};
-  }
-  // Seam 1, before the coarse pass: a caller that is already gone costs nothing
-  // here, and everything below it is the part worth not doing (see CancelCheck).
-  if (cancelled && cancelled()) {
-    return absl::CancelledError(
-        "hnsw_index: SearchWithRerank: caller cancelled before the coarse pass");
-  }
-
-  // Stage 1: coarse candidates from the in-memory quantized index.
-  // (Directly calls SearchTopN — the lock-free core — instead of the
-  // public SearchCandidates, which would try to take the shared lock
-  // again; std::shared_mutex is not reentrant.)
-  auto candidates_or = SearchTopN(vector, candidate_n);
-  if (!candidates_or.ok()) {
-    return candidates_or.status();
-  }
-  const auto& candidates = candidates_or.value();
-  if (candidates.empty()) {
-    return std::vector<SearchResult>{};
-  }
-  // Seam 2, between the coarse pass and the disk read: this is the seam that
-  // matters. The read below is a single multi-get of up to candidate_n
-  // full-precision vectors (tens of MB at 768 dims), and it cannot be
-  // interrupted once started — so the question has to be asked before it starts.
-  if (cancelled && cancelled()) {
-    return absl::CancelledError(
-        "hnsw_index: SearchWithRerank: caller cancelled before reading "
-        "candidate vectors from the chunk store");
-  }
-
-  // Stage 2: read the candidates' full-precision vectors from the chunk
-  // store, keyed by the Go-side (kb_id, chunk_id) encoding.
-  std::vector<std::string> keys;
-  keys.reserve(candidates.size());
-  for (const auto& c : candidates) {
-    keys.push_back(EncodeKey(kb_id, c.chunk_id));
-  }
-  auto read_or = storage->ReadMulti(keys);
-  if (!read_or.ok()) {
-    return read_or.status();
-  }
-  const auto& read = read_or.value();
-  if (read.found.empty()) {
-    return std::vector<SearchResult>{};
-  }
-  // Seam 3, after the read finished: the vectors are in memory, so the
-  // re-scoring could be finished cheaply — but "cheap" is not the caller's
-  // question. A cancelled caller wants nothing back, and abandoning here keeps
-  // the promise that a cancelled call stops at the next seam.
-  if (cancelled && cancelled()) {
-    return absl::CancelledError(
-        "hnsw_index: SearchWithRerank: caller cancelled after reading "
-        "candidate vectors from the chunk store");
-  }
-
-  // Stage 3: exact re-score of the candidates whose vectors were found;
-  // missing keys are skipped (defensive; see docs/参考/历史/Stratum_设计文档v12.md 2.3.3).
-  //
-  // Re-checked every kCancelCheckStride candidates rather than every one: this
-  // loop is arithmetic over vectors already in memory (microseconds for a
-  // candidate set this size), so the check is not there to cut the loop short so
-  // much as to keep the seam honest for a very large candidate_n on a slow
-  // machine.
-  std::vector<std::pair<float, std::string>> scored;  // (score, chunk_id)
-  scored.reserve(candidates.size());
-  for (size_t i = 0; i < candidates.size(); ++i) {
-    if (cancelled && (i % kCancelCheckStride) == 0 && i > 0 && cancelled()) {
-      return absl::CancelledError(
-          "hnsw_index: SearchWithRerank: caller cancelled while re-scoring "
-          "candidates");
-    }
-    auto it = read.found.find(keys[i]);
-    if (it == read.found.end()) {
-      continue;
-    }
-    scored.emplace_back(ExactScore(vector, it->second), candidates[i].chunk_id);
-  }
-  if (scored.empty()) {
-    return std::vector<SearchResult>{};
-  }
-
-  const size_t keep = std::min<size_t>(scored.size(), static_cast<size_t>(top_k));
-  std::partial_sort(scored.begin(), scored.begin() + keep, scored.end(),
-                    [](const auto& a, const auto& b) { return a.first > b.first; });
-
-  std::vector<SearchResult> results;
-  results.reserve(keep);
-  for (size_t i = 0; i < keep; ++i) {
-    results.push_back(SearchResult{scored[i].second, scored[i].first});
-  }
-  return results;
-}
-
-float HNSWVectorIndex::ExactScore(const std::vector<float>& query,
-                                  const std::vector<float>& stored) const {
-  double acc = 0;
-  switch (metric_) {
-    case MetricType::EUCLIDEAN: {
-      double sq = 0;
-      for (size_t i = 0; i < stored.size() && i < query.size(); ++i) {
-        double d = static_cast<double>(query[i]) - stored[i];
-        sq += d * d;
-      }
-      return static_cast<float>(-std::sqrt(sq));  // negate: higher = more similar
-    }
-    case MetricType::COSINE: {
-      // Cosine of the raw vectors; equivalent to inner product over
-      // L2-normalized vectors (matches how the index was built).
-      double dot = 0, norm_q = 0, norm_s = 0;
-      for (size_t i = 0; i < stored.size() && i < query.size(); ++i) {
-        dot += static_cast<double>(query[i]) * stored[i];
-        norm_q += static_cast<double>(query[i]) * query[i];
-        norm_s += static_cast<double>(stored[i]) * stored[i];
-      }
-      if (norm_q == 0 || norm_s == 0) {
-        return 0.0f;
-      }
-      return static_cast<float>(dot / (std::sqrt(norm_q) * std::sqrt(norm_s)));
-    }
-    case MetricType::INNER_PRODUCT: {
-      for (size_t i = 0; i < stored.size() && i < query.size(); ++i) {
-        acc += static_cast<double>(query[i]) * stored[i];
-      }
-      return static_cast<float>(acc);
-    }
-  }
-  return 0.0f;
-}
-
 absl::Status HNSWVectorIndex::TrainIVF(int hint) {
   // A failed training prefix cannot be published or extended. Release it
   // even if the caller loses the RPC response and never sends Drop.
@@ -789,25 +529,13 @@ absl::Status HNSWVectorIndex::TrainIVFLocked(int hint) {
   auto coarse = std::make_unique<faiss::IndexHNSWFlat>(dim_, kM, metric);
   coarse->hnsw.efConstruction = kEfConstruction;
   coarse->hnsw.efSearch = kEfSearch;
-  std::unique_ptr<faiss::IndexIVF> ivf;
   using SQ = faiss::ScalarQuantizer;
-  switch (config_.type) {
-    case QuantizerType::kOff:
-      ivf = std::make_unique<faiss::IndexIVFFlat>(coarse.get(), dim_, lists, metric);
-      break;
-    case QuantizerType::kPQ:
-      if (config_.pq_nbits > 16 || n < (1LL << config_.pq_nbits))
-        return absl::InvalidArgumentError("invalid IVF-PQ bits or insufficient samples");
-      ivf = std::make_unique<faiss::IndexIVFPQ>(coarse.get(), dim_, lists, config_.pq_m,
-                                                config_.pq_nbits, metric);
-      break;
-    default: {
-      const auto qt = config_.type == QuantizerType::kSQ8
-                          ? SQ::QT_8bit
-                          : (config_.type == QuantizerType::kSQFP16 ? SQ::QT_fp16 : SQ::QT_bf16);
-      ivf = std::make_unique<faiss::IndexIVFScalarQuantizer>(coarse.get(), dim_, lists, qt, metric);
-    }
-  }
+  const auto qt = config_.type == QuantizerType::kSQ8 ? SQ::QT_8bit : SQ::QT_fp16;
+  // Non-COSINE vectors near +/-65504 can produce residuals outside FP16 range
+  // (up to +/-131008), which Faiss encodes as +/-inf and drops from results.
+  const bool by_residual = qt != SQ::QT_fp16;
+  auto ivf = std::make_unique<faiss::IndexIVFScalarQuantizer>(coarse.get(), dim_, lists, qt, metric,
+                                                              by_residual);
   ivf->own_fields = true;
   ivf->quantizer = coarse.release();
   ivf->nprobe =
@@ -1133,10 +861,18 @@ absl::Status HNSWVectorIndex::LoadLocked(const std::string& path, const char* op
                                path);
   }
 
-  // The sidecar and the index must agree on the shape as well as on the vector
-  // count: a pair that disagrees does not belong together — the same class of
-  // failure the checksum catches — and silently serving the other shape is
-  // worse than refusing to load. Sidecars that predate the line are skipped.
+  // Reject artifacts using any other vector encoding, including a graph
+  // whose storage is not a scalar quantizer.
+  const auto* graph = dynamic_cast<const faiss::IndexHNSWSQ*>(raw);
+  const auto* sq = dynamic_cast<const faiss::IndexScalarQuantizer*>(graph ? graph->storage : raw);
+  const auto* ivfsq = dynamic_cast<const faiss::IndexIVFScalarQuantizer*>(raw);
+  const auto* codec = sq ? &sq->sq : (ivfsq ? &ivfsq->sq : nullptr);
+  if (!codec || (codec->qtype != faiss::ScalarQuantizer::QT_fp16 &&
+                 codec->qtype != faiss::ScalarQuantizer::QT_8bit)) {
+    delete raw;
+    return absl::InvalidArgumentError(pre + "unsupported vector encoding");
+  }
+  // Validate the sidecar shape against the index.
   if (const auto* ivf = dynamic_cast<faiss::IndexIVF*>(raw);
       ivf && (!dynamic_cast<faiss::IndexHNSWFlat*>(ivf->quantizer) ||
               !dynamic_cast<faiss::ArrayInvertedLists*>(ivf->invlists))) {
@@ -1162,16 +898,6 @@ absl::Status HNSWVectorIndex::LoadLocked(const std::string& path, const char* op
   dim_ = dim;
   metric_ = static_cast<MetricType>(metric_int);
   SetChunkIDTable(ids, final_state == LifecycleState::kBuilding);
-  // The on-disk file is self-describing: restore the runtime retrieval
-  // mode from the actual stored type rather than from config_, so legacy
-  // Flat files keep working and quantized files behave as coarse
-  // retrievers regardless of the in-memory config.
-  quantized_ = (dynamic_cast<faiss::IndexIVFScalarQuantizer*>(raw) != nullptr ||
-                dynamic_cast<faiss::IndexIVFPQ*>(raw) != nullptr ||
-                dynamic_cast<faiss::IndexHNSWSQ*>(raw) != nullptr ||
-                dynamic_cast<faiss::IndexHNSWPQ*>(raw) != nullptr ||
-                dynamic_cast<faiss::IndexScalarQuantizer*>(raw) != nullptr ||
-                dynamic_cast<faiss::IndexPQ*>(raw) != nullptr);
   // 码本基线随文件继承：读到什么就是什么；没有这一行（早于本机制的产物）就保持
   // 0 = 未知，Go 侧读到未知会 fail-safe 全量重建一次，重建后基线自然补上。
   trained_ntotal_ = has_trained ? sidecar_trained_ntotal : 0;
@@ -1195,7 +921,6 @@ void HNSWVectorIndex::ResetLocked() {
   index_.reset();
   ResetChunkIDTable();
   dim_ = 0;
-  quantized_ = false;
   trained_ntotal_ = 0;
   appends_since_train_ = 0;
   baseline_pending_ = false;
@@ -1256,8 +981,6 @@ int64_t HNSWVectorIndex::EstimatedMemoryBytes() const {
     } else {
       bytes += n * (ivf->code_size + sizeof(faiss::idx_t));
     }
-    if (const auto* pq = dynamic_cast<const faiss::IndexIVFPQ*>(ivf))
-      bytes += (pq->pq.centroids.size() + pq->precomputed_table.size()) * sizeof(float);
     if (const auto* sq = dynamic_cast<const faiss::IndexIVFScalarQuantizer*>(ivf))
       bytes += sq->sq.trained.size() * sizeof(float);
     return static_cast<int64_t>(bytes);
@@ -1266,29 +989,10 @@ int64_t HNSWVectorIndex::EstimatedMemoryBytes() const {
     return 0;
   }
 
-  // Payload: quantized indexes report their code size, full-precision ones
-  // the float32 vectors. The two graph-free variants (§8.6a) hold the codes
-  // directly (IndexScalarQuantizer / IndexPQ), while their graphed twins
-  // keep them behind a storage member — hence the four cases.
-  int64_t payload = 0;
-  if (const auto* sq = dynamic_cast<const faiss::IndexHNSWSQ*>(index_.get())) {
-    const auto* storage = dynamic_cast<const faiss::IndexScalarQuantizer*>(sq->storage);
-    if (storage != nullptr) {
-      payload = static_cast<int64_t>(n) * storage->code_size;
-    }
-  } else if (const auto* pq = dynamic_cast<const faiss::IndexHNSWPQ*>(index_.get())) {
-    const auto* storage = dynamic_cast<const faiss::IndexPQ*>(pq->storage);
-    if (storage != nullptr) {
-      payload = static_cast<int64_t>(n) * storage->code_size;
-    }
-  } else if (const auto* flat_sq = dynamic_cast<const faiss::IndexScalarQuantizer*>(index_.get())) {
-    payload = static_cast<int64_t>(n) * flat_sq->code_size;
-  } else if (const auto* flat_pq = dynamic_cast<const faiss::IndexPQ*>(index_.get())) {
-    payload = static_cast<int64_t>(n) * flat_pq->code_size;
-  } else {
-    // IndexHNSWFlat / IndexFlat (unquantized): float32 payload.
-    payload = static_cast<int64_t>(n) * dim_ * sizeof(float);
-  }
+  const auto* graph_index = dynamic_cast<const faiss::IndexHNSWSQ*>(index_.get());
+  const auto* codes = dynamic_cast<const faiss::IndexScalarQuantizer*>(
+      graph_index ? graph_index->storage : index_.get());
+  const int64_t payload = codes ? static_cast<int64_t>(n) * codes->code_size : 0;
 
   const int64_t side_table = chunk_id_table_.MemoryBytes();
 
@@ -1312,10 +1016,9 @@ int64_t HNSWVectorIndex::EstimatedMemoryBytes() const {
 
 bool HNSWVectorIndex::MatchesConfig(const QuantizerConfig& config) const {
   // config_ is set at construction and never mutated, so no lock is needed.
-  return config_.type == config.type && config_.pq_m == config.pq_m &&
-         config_.pq_nbits == config.pq_nbits && config_.ivf_hnsw == config.ivf_hnsw &&
-         config_.nlist == config.nlist && config_.nprobe == config.nprobe &&
-         config_.expected_total == config.expected_total;
+  return config_.type == config.type && config_.graph_free == config.graph_free &&
+         config_.ivf_hnsw == config.ivf_hnsw && config_.nlist == config.nlist &&
+         config_.nprobe == config.nprobe && config_.expected_total == config.expected_total;
 }
 
 int64_t HNSWVectorIndex::TotalVectors() const {

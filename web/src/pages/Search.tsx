@@ -195,7 +195,7 @@ export function Search({
           <summary>更多参数</summary>
           <div className="advanced-grid" style={{ paddingBottom: 0 }}>
             <label>
-              <span>相似度阈值（可空）</span>
+              <span>分块相似度阈值（可空，量化索引使用近似分数）</span>
               <input
                 type="number"
                 step="0.01"

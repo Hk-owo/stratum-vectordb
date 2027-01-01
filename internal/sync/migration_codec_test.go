@@ -24,7 +24,7 @@ func migrationCodecFixture() (*pb.MigrationTransferRequest, storage.MigrationMan
 		{VersionId: 1, Entry: entry(pb.SyncEntryType_SYNC_ENTRY_TYPE_DOC_STORE, "doc", "", 1, []byte{tagContent, 'b'})},
 		{VersionId: 1, Entry: entry(pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_DOC_REVERSE, "doc", "chunk", 0, nil)},
 		{VersionId: 1, Entry: entry(pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_DOC_FORWARD, "doc", "chunk", 0, nil)},
-		{VersionId: 1, Entry: entry(pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR, "", "chunk", 0, float32sToBytes([]float32{1, 2}))},
+		{VersionId: 1, Entry: entry(pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR_FP16, "", "chunk", 0, testSF16(0x3c00, 0x4000))},
 		{VersionId: 1, VersionEnd: true},
 	}
 	return req, manifest, frames
@@ -50,6 +50,11 @@ func withMigrationFooter(t *testing.T, frames []*pb.MigrationDataFrame) []*pb.Mi
 }
 func TestMigrationCodecRejectsIncompleteOrOutOfScopeDataDespiteValidChecksum(t *testing.T) {
 	tests := map[string]func([]*pb.MigrationDataFrame) []*pb.MigrationDataFrame{
+		"bad-vector-crc": func(f []*pb.MigrationDataFrame) []*pb.MigrationDataFrame { f[6].Entry.Payload[8] ^= 1; return f },
+		"retired-fp32-type": func(f []*pb.MigrationDataFrame) []*pb.MigrationDataFrame {
+			f[6].Entry.EntryType = pb.SyncEntryType(5)
+			return f
+		},
 		"missing-vector":           func(f []*pb.MigrationDataFrame) []*pb.MigrationDataFrame { return append(f[:6], f[7:]...) },
 		"missing-visible-body":     func(f []*pb.MigrationDataFrame) []*pb.MigrationDataFrame { return append(f[:3], f[4:]...) },
 		"missing-forward-relation": func(f []*pb.MigrationDataFrame) []*pb.MigrationDataFrame { return append(f[:5], f[6:]...) },

@@ -2,7 +2,9 @@ package chunkstore
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"math"
 	"sync"
 )
 
@@ -126,3 +128,27 @@ func (s *MockChunkStore) Reset() {
 }
 
 var _ ChunkStore = (*MockChunkStore)(nil)
+
+// WriteEncoded expands the test record for MockChunkStore.Read assertions only.
+func (s *MockChunkStore) WriteEncoded(ctx context.Context, kbID, chunkID string, b []byte) error {
+	dim, err := ValidateSF16(b)
+	if err != nil {
+		return err
+	}
+	v := make([]float32, dim)
+	for i := range v {
+		bits := binary.LittleEndian.Uint16(b[8+2*i:])
+		exp := int(bits >> 10 & 31)
+		mant := bits & 1023
+		if exp != 0 {
+			mant += 1024
+		} else {
+			exp = 1
+		}
+		v[i] = float32(math.Ldexp(float64(mant), exp-25))
+		if bits&0x8000 != 0 {
+			v[i] = -v[i]
+		}
+	}
+	return s.Write(ctx, kbID, chunkID, v)
+}

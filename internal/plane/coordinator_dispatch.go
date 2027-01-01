@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc"
 
 	pb "stratum/api/proto/stratum"
+	serrors "stratum/internal/errors"
 	"stratum/internal/rpcpool"
 	"stratum/internal/storage"
 	stratuminternalsync "stratum/internal/sync"
@@ -86,7 +87,7 @@ const defaultCandidateTimeout = 15 * time.Second
 // write that was about to land.
 //
 // The default for CoordinatorDispatcherConfig.CandidateTimeoutPerDoc.
-const candidateTimeoutPerDoc = 50 * time.Millisecond
+const candidateTimeoutPerDoc = 150 * time.Millisecond
 
 // maxCandidateTimeout caps a scaled budget so a very large batch cannot hold one
 // candidate indefinitely. Batches are bounded by the 4 MiB gRPC message limit
@@ -256,52 +257,75 @@ func (d *CoordinatorDispatcher) Dispatch(ctx context.Context, kbID string, versi
 	}
 
 	var lastErr error
-	for _, addr := range candidates {
-		// Each candidate gets its own bounded turn: one that is unreachable must
-		// cost this dispatch a timeout, not the whole write.
-		attemptCtx, cancel := context.WithTimeout(ctx, budget)
-		attemptStart := time.Now()
+	// A directory revision can pause every replica at the same renewal tick.
+	// Keep the committed changes for one more pass over paused peers only.
+	// Each new RPC must acquire fresh authorization under the bound placement.
+	pending := candidates
+	for pass := 0; len(pending) > 0; pass++ {
+		if pass > 0 {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(time.Second):
+			}
+		}
+		var paused []string
+		for _, addr := range pending {
+			// Each candidate gets its own bounded turn: one that is unreachable must
+			// cost this dispatch a timeout, not the whole write.
+			attemptCtx, cancel := context.WithTimeout(ctx, budget)
+			attemptStart := time.Now()
 
-		if addr == d.selfAddr {
-			// Coordinating locally: no RPC, no serialization.
-			err := d.localhost(attemptCtx, kbID, versionID, parentVersionID, changes)
+			if addr == d.selfAddr {
+				// Coordinating locally: no RPC, no serialization.
+				err := d.localhost(attemptCtx, kbID, versionID, parentVersionID, changes)
+				cancel()
+				recordAttempt(addr, time.Since(attemptStart))
+				// The local attempt is an observation too, but it is about this
+				// node rather than a peer: recording it would let a node demote
+				// itself, and §7.13.5's view exists to order PEERS.
+				if err != nil {
+					lastErr = fmt.Errorf("coordinate %s v%d locally: %w", kbID, versionID, err)
+					d.logger.Warn("plane: dispatch: local coordination failed, trying the next candidate",
+						zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(err))
+					continue
+				}
+				chosen = addr
+				return addr, nil
+			}
+
+			err := d.dispatchTo(attemptCtx, addr, kbID, versionID, parentVersionID, changes)
 			cancel()
 			recordAttempt(addr, time.Since(attemptStart))
-			// The local attempt is an observation too, but it is about this
-			// node rather than a peer: recording it would let a node demote
-			// itself, and §7.13.5's view exists to order PEERS.
+			// §7.13.5: the attempt just made IS the observation — no probe loop,
+			// no extra RPC. It only ever reorders later dispatches.
+			d.health.Observe(addr, err == nil)
+			// docs/已实施/storage-node-state-machine-plan.md §3.2: the same observation is
+			// what this node knows about its own redundancy. Derived here rather than
+			// on a timer, so the verdict follows real traffic — and so a node that
+			// talks to nobody keeps saying UNKNOWN instead of guessing.
+			d.reportRedundancy(candidates)
 			if err != nil {
-				lastErr = fmt.Errorf("coordinate %s v%d locally: %w", kbID, versionID, err)
-				d.logger.Warn("plane: dispatch: local coordination failed, trying the next candidate",
-					zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(err))
+				lastErr = err
+				if pass == 0 && serrors.ByName(serrors.ReasonOf(err)) == serrors.ErrStorageServicePaused {
+					paused = append(paused, addr)
+				}
+				d.logger.Warn("plane: dispatch: candidate did not take the write",
+					zap.String("kb_id", kbID), zap.Int64("version_id", versionID),
+					zap.String("candidate", addr), zap.Int("pass", pass+1), zap.Error(err))
 				continue
+			}
+			if pass > 0 {
+				d.logger.Info("plane: dispatch: paused replica completed write on retry",
+					zap.String("kb_id", kbID), zap.Int64("version_id", versionID),
+					zap.String("candidate", addr), zap.Int("pass", pass+1))
 			}
 			chosen = addr
 			return addr, nil
 		}
 
-		err := d.dispatchTo(attemptCtx, addr, kbID, versionID, parentVersionID, changes)
-		cancel()
-		recordAttempt(addr, time.Since(attemptStart))
-		// §7.13.5: the attempt just made IS the observation — no probe loop,
-		// no extra RPC. It only ever reorders later dispatches.
-		d.health.Observe(addr, err == nil)
-		// docs/已实施/storage-node-state-machine-plan.md §3.2: the same observation is
-		// what this node knows about its own redundancy. Derived here rather than
-		// on a timer, so the verdict follows real traffic — and so a node that
-		// talks to nobody keeps saying UNKNOWN instead of guessing.
-		d.reportRedundancy(candidates)
-		if err != nil {
-			lastErr = err
-			d.logger.Warn("plane: dispatch: candidate did not take the write",
-				zap.String("kb_id", kbID), zap.Int64("version_id", versionID),
-				zap.String("candidate", addr), zap.Error(err))
-			continue
-		}
-		chosen = addr
-		return addr, nil
+		pending = paused
 	}
-
 	if lastErr == nil {
 		lastErr = errors.New("no candidate replicas")
 	}

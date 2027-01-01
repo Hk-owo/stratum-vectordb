@@ -1,6 +1,6 @@
 # Stratum — AGENTS.md
 
-Stratum 是面向 RAG 的分布式、版本化（MVCC）向量知识库：Go 负责元数据 Raft 共识、集群协调、路由与网关，C++ `vecstore` 负责 Faiss HNSW 检索与 RocksDB 全精度向量存储。
+Stratum 是面向 RAG 的分布式、版本化（MVCC）向量知识库：Go 负责元数据 Raft 共识、集群协调、路由与网关，C++ `vecstore` 负责 Faiss HNSW 检索与 RocksDB FP16 向量存储。
 
 > 本文件只记录**结构地图、架构红线、核心不变量与验证命令**。项目展示见 `README.md`，现行架构总览见 `docs/architecture.md`，决策与演进索引见 `docs/README.md`。
 

@@ -5,54 +5,22 @@ package index
 
 import (
 	"context"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	vecstorepb "stratum/api/proto/vecstore"
 	"stratum/internal/types"
 )
 
-// quantizerForKB maps a knowledge base's quantizer metadata to the
-// vecstore Build RPC fields. OFF (or an unknown value) maps to no
-// quantization, keeping the historical full-precision behavior.
-func quantizerForKB(kb types.KnowledgeBaseMeta, graphFree bool) (vecstorepb.QuantizerTypeProto, int32, int32) {
-	var q vecstorepb.QuantizerTypeProto
+func quantizerForKB(kb types.KnowledgeBaseMeta) (vecstorepb.QuantizerTypeProto, error) {
 	switch kb.QuantizerType {
+	case "", "FP16":
+		return vecstorepb.QuantizerTypeProto_QUANTIZER_FP16, nil
 	case "SQ8":
-		q = vecstorepb.QuantizerTypeProto_QUANTIZER_SQ8
-	case "SQ_BF16":
-		q = vecstorepb.QuantizerTypeProto_QUANTIZER_SQ_BF16
-	case "SQ_FP16":
-		q = vecstorepb.QuantizerTypeProto_QUANTIZER_SQ_FP16
-	case "PQ":
-		q = vecstorepb.QuantizerTypeProto_QUANTIZER_PQ
+		return vecstorepb.QuantizerTypeProto_QUANTIZER_SQ8, nil
 	default:
-		q = vecstorepb.QuantizerTypeProto_QUANTIZER_OFF
-	}
-	pqM, pqNBits := int32(0), int32(0)
-	if kb.QuantizerType == "PQ" {
-		pqM = int32(kb.QuantizerPQM)
-		pqNBits = int32(kb.QuantizerPQNBits)
-	}
-	return graphFreeVariant(q, graphFree), pqM, pqNBits
-}
-
-// graphFreeVariant maps a quantizer to its graph-free twin (§8.6a). The
-// quantizer itself is unchanged; only the HNSW graph is dropped.
-func graphFreeVariant(q vecstorepb.QuantizerTypeProto, graphFree bool) vecstorepb.QuantizerTypeProto {
-	if !graphFree {
-		return q
-	}
-	switch q {
-	case vecstorepb.QuantizerTypeProto_QUANTIZER_OFF:
-		return vecstorepb.QuantizerTypeProto_QUANTIZER_OFF_FLAT
-	case vecstorepb.QuantizerTypeProto_QUANTIZER_SQ8:
-		return vecstorepb.QuantizerTypeProto_QUANTIZER_SQ8_FLAT
-	case vecstorepb.QuantizerTypeProto_QUANTIZER_SQ_BF16:
-		return vecstorepb.QuantizerTypeProto_QUANTIZER_SQ_BF16_FLAT
-	case vecstorepb.QuantizerTypeProto_QUANTIZER_SQ_FP16:
-		return vecstorepb.QuantizerTypeProto_QUANTIZER_SQ_FP16_FLAT
-	case vecstorepb.QuantizerTypeProto_QUANTIZER_PQ:
-		return vecstorepb.QuantizerTypeProto_QUANTIZER_PQ_FLAT
-	default:
-		return q
+		return 0, status.Errorf(codes.InvalidArgument, "unsupported quantizer %q", kb.QuantizerType)
 	}
 }
 
@@ -109,36 +77,6 @@ func (im *IndexManagerImpl) minCodebookBaselineVectors() int64 {
 	return im.cfg.MinCodebookBaselineVectors
 }
 
-// quantizerNeedsTraining reports whether this shape keeps a TRAINED codebook.
-// Only those can drift: SQ8 learns a per-dimension range and PQ learns k-means
-// centroids, while SQ_FP16 / SQ_BF16 are pure bit truncation (already trained at
-// construction) and OFF has no codebook at all.
-//
-// This gate is what keeps the mechanism off every default deployment: OFF is the
-// default quantizer, so an ungated trigger would buy a periodic full rebuild for
-// exactly zero benefit. The drift benchmark measures the untrained shapes'
-// codebook-drift cost as zero, which is why excluding them costs nothing.
-func quantizerNeedsTraining(q vecstorepb.QuantizerTypeProto) bool {
-	switch q {
-	case vecstorepb.QuantizerTypeProto_QUANTIZER_SQ8,
-		vecstorepb.QuantizerTypeProto_QUANTIZER_SQ8_FLAT,
-		vecstorepb.QuantizerTypeProto_QUANTIZER_PQ,
-		vecstorepb.QuantizerTypeProto_QUANTIZER_PQ_FLAT:
-		return true
-	}
-	return false
-}
-
-func pqSamplesShort(q vecstorepb.QuantizerTypeProto, bits int32, n int) bool {
-	if q != vecstorepb.QuantizerTypeProto_QUANTIZER_PQ && q != vecstorepb.QuantizerTypeProto_QUANTIZER_PQ_FLAT {
-		return false
-	}
-	if bits == 0 {
-		bits = 8
-	}
-	return bits > 0 && bits <= 16 && n < 1<<bits
-}
-
 // codebookRefreshNeeded decides whether this build should give up append reuse
 // and rebuild from scratch — the only path that retrains the quantizer
 // (docs/已实施/codebook-refresh-plan.md §3).
@@ -161,7 +99,7 @@ func pqSamplesShort(q vecstorepb.QuantizerTypeProto, bits int32, n int) bool {
 // log how close a build is to the threshold.
 func (im *IndexManagerImpl) codebookRefreshNeeded(
 	ctx context.Context, kbID string, versionID int64,
-	quantizerType vecstorepb.QuantizerTypeProto, pqNBits int32, totalChunks int,
+	quantizerType vecstorepb.QuantizerTypeProto, totalChunks int,
 ) (needed bool, reason string, cumulativeRatio float64) {
 	if im.versionParent == nil {
 		return false, "", 0
@@ -182,12 +120,12 @@ func (im *IndexManagerImpl) codebookRefreshNeeded(
 		return false, "", 0
 	}
 	ivf := im.artifactShape(kbID, parent) == shapeIVF
-	if !ivf && !quantizerNeedsTraining(quantizerType) {
+	if !ivf && quantizerType != vecstorepb.QuantizerTypeProto_QUANTIZER_SQ8 {
 		return false, "", 0
 	}
 	// Even an unknown baseline cannot justify abandoning a usable parent
 	// when a new codebook cannot be trained.
-	if (ivf && !im.canTrainIVF(totalChunks)) || pqSamplesShort(quantizerType, pqNBits, totalChunks) {
+	if ivf && !im.canTrainIVF(totalChunks) {
 		return false, "", 0
 	}
 	trainedNtotal, appends, known := im.artifactTrainedBaseline(kbID, parent)

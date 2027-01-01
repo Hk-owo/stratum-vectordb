@@ -17,11 +17,7 @@ namespace stratum {
 namespace vecstore {
 
 // RocksDBChunkStorage stores each chunk vector as a single RocksDB value:
-// a flat little-endian float32 array, with the key passed through exactly
-// as given by the caller (Go-side ChunkStore constructs keys as
-// knowledge_base_id + chunk_id, but RocksDBChunkStorage itself is
-// key-format-agnostic — it just stores bytes under whatever string key it
-// is given).
+// an SF16 record. The empty key is reserved for the database format.
 class RocksDBChunkStorage : public ChunkStorage {
  public:
   // Open opens (creating if necessary) a RocksDB database at path and
@@ -39,7 +35,8 @@ class RocksDBChunkStorage : public ChunkStorage {
 
   absl::Status Write(const std::string& key, const std::vector<float>& vector) override;
   absl::StatusOr<std::vector<float>> Read(const std::string& key) override;
-  absl::StatusOr<MultiReadResult> ReadMulti(const std::vector<std::string>& keys) override;
+  absl::StatusOr<std::string> ReadEncoded(const std::string& key) override;
+  absl::Status WriteEncoded(const std::string& key, const std::string& value) override;
   absl::StatusOr<bool> Exists(const std::string& key) override;
   absl::Status Delete(const std::string& key) override;
   absl::Status DeleteByPrefix(const std::string& prefix) override;

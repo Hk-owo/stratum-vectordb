@@ -214,13 +214,15 @@ type fanoutStages struct {
 const replicaPushTimeout = 3 * time.Second
 
 // pushTimeoutPerDoc is what one document's worth of remote work adds to a push's
-// budget: the peer pulls the documents and runs its own local transaction
-// (measured at ~14.6 ms/document for a 1000-document batch, split/embed/write).
-// Without it the budget is a constant while the work is not, and a large batch
-// times out on a replica that is doing exactly what it was asked to.
+// budget: the leader streams the version's documents, chunk-doc mappings, and
+// SF16 chunk vectors (ReadEncoded -> WriteEncoded) to each peer, which then
+// flushes both Pebble and RocksDB. With unique multi-chunk documents on a
+// 2-core runner, 1000 docs (~2500 unique chunks) can exceed 20ms/doc.
+// Without enough per-doc headroom a large batch times out on a replica that is
+// doing exactly what it was asked to.
 //
 // The default for LocalDataPlaneConfig.PushTimeoutPerDoc.
-const pushTimeoutPerDoc = 20 * time.Millisecond
+const pushTimeoutPerDoc = 80 * time.Millisecond
 
 func (d *LocalDataPlane) fanOut(ctx context.Context, kbID string, versionID int64, docs int, st *fanoutStages) error {
 	if d.placements == nil && (d.pusher == nil || !d.hasReplicaResolver()) {

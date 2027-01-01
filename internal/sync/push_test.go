@@ -12,6 +12,8 @@ import (
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	pb "stratum/api/proto/stratum"
 	"stratum/internal/chunkstore"
@@ -51,7 +53,7 @@ func TestPusher_PushVersion_EndToEnd(t *testing.T) {
 	if err := leader.versionDoc.Write(ctx, kbID, versionID, "doc-1"); err != nil {
 		t.Fatal(err)
 	}
-	leader.vecstore.vectors[encodeVecstoreKey(kbID, "c-1")] = []float32{1, 2, 3, 4}
+	leader.vecstore.vectors[chunkstore.EncodeKey(kbID, "c-1")] = testSF16(0x3c00, 0x4000, 0x4200, 0x4400)
 
 	follower, trigger, addr := startPushServer(t, 2)
 
@@ -340,6 +342,9 @@ func TestPushHandler_PushVersionData_DefersVersionDocListUntilCommit(t *testing.
 	}); err != nil {
 		t.Fatalf("Send CHUNK_DOC_FORWARD: %v", err)
 	}
+	if err := stream.Send(&pb.SyncEntry{EntryType: pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR_FP16, KbId: "kb-push-stage", ChunkId: "chunk-1", Payload: testSF16(0x3c00)}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := stream.CloseAndRecv(); err != nil {
 		t.Fatalf("CloseAndRecv: %v", err)
 	}
@@ -351,5 +356,39 @@ func TestPushHandler_PushVersionData_DefersVersionDocListUntilCommit(t *testing.
 	chunks, err := follower.chunkDoc.ListChunkIDsByDocs(ctx, "kb-push-stage", docs)
 	if err != nil || len(chunks) != 1 || chunks[0] != "chunk-1" {
 		t.Fatalf("ChunkDocMapper after push = %v, %v, want [chunk-1]", chunks, err)
+	}
+}
+
+func TestPushRejectsIncompleteSF16BeforeCommit(t *testing.T) {
+	for name, value := range map[string][]byte{"missing": nil, "old-fp32": {0, 0, 128, 63}, "nan": testSF16(0x7e00), "infinite": testSF16(0xfc00), "truncated": testSF16(0x3c00)[:13]} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			adv := &recordingAdvancer{}
+			f, _, addr := startPushServer(t, 4, WithLocalVersionAdvancer(adv))
+			stream, err := dialSyncServer(t, addr).PushVersionData(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries := []*pb.SyncEntry{
+				{EntryType: pb.SyncEntryType_SYNC_ENTRY_TYPE_VERSION_DOC_LIST, KbId: "kb", DocId: "doc", VersionId: 1},
+				{EntryType: pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_DOC_REVERSE, KbId: "kb", DocId: "doc", ChunkId: "chunk"},
+			}
+			if value != nil {
+				entries = append(entries, &pb.SyncEntry{EntryType: pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR_FP16, KbId: "kb", ChunkId: "chunk", Payload: value})
+			}
+			for _, e := range entries {
+				if err := stream.Send(e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := stream.CloseAndRecv(); status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("expected invalid stream, got %v", err)
+			}
+			docs, err := f.versionDoc.ListDocIDs(ctx, "kb", 1)
+			if err != nil || len(docs) != 0 || len(adv.got()) != 0 {
+				t.Fatalf("published incomplete version: %v %v %v", docs, adv.got(), err)
+			}
+		})
 	}
 }

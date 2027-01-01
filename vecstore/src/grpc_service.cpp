@@ -62,6 +62,8 @@ grpc::Status ToGrpcStatus(const absl::Status& s) {
     return grpc::Status::OK;
   }
   switch (s.code()) {
+    case absl::StatusCode::kDataLoss:
+      return grpc::Status(grpc::StatusCode::DATA_LOSS, std::string(s.message()));
     case absl::StatusCode::kNotFound:
       return grpc::Status(grpc::StatusCode::NOT_FOUND, std::string(s.message()));
     case absl::StatusCode::kInvalidArgument:
@@ -82,10 +84,7 @@ grpc::Status ToGrpcStatus(const absl::Status& s) {
 // started. Nothing has been done yet, so there is nothing to finish and nothing
 // to undo — and nothing worth spending on an answer nobody will read.
 //
-// This is the only cancellation check the handlers do themselves. Everything a
-// handler does afterwards is short except the index operations, and those carry
-// the check into their own seams (see CancelCheck in vector_index.h): the handler
-// owns "do not start", the index owns "stop at the next seam".
+// Search checks again after Faiss returns, before materializing the response.
 //
 // gRPC discards whatever a cancelled handler returns; the point is the work that
 // did not happen.
@@ -107,77 +106,7 @@ MetricType FromProtoMetric(::vecstore::MetricTypeProto proto_metric) {
   }
 }
 
-QuantizerConfig FromProtoQuantizer(::vecstore::QuantizerTypeProto proto_quantizer, int pq_m,
-                                   int pq_nbits) {
-  QuantizerConfig cfg;
-  switch (proto_quantizer) {
-    case ::vecstore::QUANTIZER_SQ8:
-      cfg.type = QuantizerType::kSQ8;
-      break;
-    case ::vecstore::QUANTIZER_SQ_BF16:
-      cfg.type = QuantizerType::kSQBF16;
-      break;
-    case ::vecstore::QUANTIZER_SQ_FP16:
-      cfg.type = QuantizerType::kSQFP16;
-      break;
-    case ::vecstore::QUANTIZER_PQ:
-      cfg.type = QuantizerType::kPQ;
-      break;
-    case ::vecstore::QUANTIZER_OFF_FLAT:
-      cfg.type = QuantizerType::kOffFlat;
-      break;
-    case ::vecstore::QUANTIZER_SQ8_FLAT:
-      cfg.type = QuantizerType::kSQ8Flat;
-      break;
-    case ::vecstore::QUANTIZER_SQ_BF16_FLAT:
-      cfg.type = QuantizerType::kSQBF16Flat;
-      break;
-    case ::vecstore::QUANTIZER_SQ_FP16_FLAT:
-      cfg.type = QuantizerType::kSQFP16Flat;
-      break;
-    case ::vecstore::QUANTIZER_PQ_FLAT:
-      cfg.type = QuantizerType::kPQFlat;
-      break;
-    case ::vecstore::QUANTIZER_OFF:
-    default:
-      cfg.type = QuantizerType::kOff;
-      break;
-  }
-  if (pq_m > 0) {
-    cfg.pq_m = pq_m;
-  }
-  if (pq_nbits > 0) {
-    cfg.pq_nbits = pq_nbits;
-  }
-  return cfg;
-}
-
-// Coarse-pass candidate budget for the two-stage search (Stratum_设计文档
-// v12.md 2.2): N = clamp(top_k * multiplier). This is a server-side
-// default for now; the per-request override (SearchIndexRequest.candidate_n)
-// lands with the proto/config work in stage ②.
-constexpr int kCandidateMultiplier = 8;
-constexpr int kMinCandidates = 16;
 constexpr int kMaxCandidates = 4096;
-
-// CandidateCountFor scales top_k into a candidate budget.
-//
-// The multiply is done in 64-bit on purpose (M3 of docs/参考/code-review-2026-09-24.md):
-// top_k is an int32 straight off the wire, so `top_k * 8` overflows for anything
-// past INT_MAX/8 — signed overflow, i.e. undefined behaviour, and whatever the
-// clamp below then compares is a wrapped value (a large top_k could land on a
-// NEGATIVE candidate count and be read as "use the server default").
-int CandidateCountFor(int top_k) {
-  const int64_t scaled = static_cast<int64_t>(top_k) * kCandidateMultiplier;
-  if (scaled < kMinCandidates) {
-    return kMinCandidates;
-  }
-  if (scaled > kMaxCandidates) {
-    return kMaxCandidates;
-  }
-  return static_cast<int>(scaled);
-}
-
 // ClampTopK bounds the result count, keeping 0 as "no results" rather than
 // promoting it to 1.
 int ClampTopK(int32_t top_k) {
@@ -185,17 +114,6 @@ int ClampTopK(int32_t top_k) {
     return 0;
   }
   return top_k > kMaxCandidates ? kMaxCandidates : static_cast<int>(top_k);
-}
-
-// ClampCandidateN bounds a caller-supplied coarse-pass budget. candidate_n == 0
-// keeps its documented meaning ("use the server default"); anything above the
-// ceiling is clamped rather than refused, because the caller's intent — search
-// widely — is satisfiable, just not at the size it named.
-int ClampCandidateN(int32_t candidate_n) {
-  if (candidate_n <= 0) {
-    return 0;
-  }
-  return candidate_n > kMaxCandidates ? kMaxCandidates : static_cast<int>(candidate_n);
 }
 
 // Guard runs a handler body, turning an escaping C++ exception into an INTERNAL
@@ -258,6 +176,29 @@ grpc::Status ChunkStorageServiceImpl::Read(grpc::ServerContext* context,
     }
     return grpc::Status::OK;
   });
+}
+
+grpc::Status ChunkStorageServiceImpl::ReadEncoded(grpc::ServerContext* context,
+                                                  const ::vecstore::ReadChunkRequest* req,
+                                                  ::vecstore::EncodedVector* resp) {
+  if (context->IsCancelled())
+    return CancelledOnEntry("ReadEncoded");
+  return Guard("ReadEncoded", [&] {
+    auto value = storage_->ReadEncoded(req->key());
+    if (!value.ok())
+      return ToGrpcStatus(value.status());
+    resp->set_value(std::move(*value));
+    return grpc::Status::OK;
+  });
+}
+
+grpc::Status ChunkStorageServiceImpl::WriteEncoded(grpc::ServerContext* context,
+                                                   const ::vecstore::WriteEncodedRequest* req,
+                                                   ::vecstore::WriteChunkResponse*) {
+  if (context->IsCancelled())
+    return CancelledOnEntry("WriteEncoded");
+  return Guard("WriteEncoded",
+               [&] { return ToGrpcStatus(storage_->WriteEncoded(req->key(), req->value())); });
 }
 
 grpc::Status ChunkStorageServiceImpl::Exists(grpc::ServerContext* context,
@@ -446,8 +387,20 @@ grpc::Status VectorIndexServiceImpl::Build(grpc::ServerContext* context,
     }
 
     IndexKey key{request->kb_id(), request->version_id()};
-    QuantizerConfig config =
-        FromProtoQuantizer(request->quantizer(), request->pq_m(), request->pq_nbits());
+    QuantizerConfig config;
+    switch (request->quantizer()) {
+      case ::vecstore::QUANTIZER_FP16:
+        config.type = QuantizerType::kFP16;
+        break;
+      case ::vecstore::QUANTIZER_SQ8:
+        config.type = QuantizerType::kSQ8;
+        break;
+      default:
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "unsupported quantizer");
+    }
+    config.graph_free = request->graph_free();
+    if (config.graph_free && request->ivf_hnsw())
+      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "IVF requires a centroid graph");
     config.ivf_hnsw = request->ivf_hnsw();
     config.expected_total = request->expected_total();
     config.nlist = request->nlist();
@@ -510,7 +463,7 @@ grpc::Status VectorIndexServiceImpl::Search(grpc::ServerContext* context,
     IndexKey key{request->kb_id(), request->version_id()};
 
     // IndexFor copies the instance's shared_ptr out from under mu_ and releases
-    // the lock; the search below (including the rerank's chunk-store reads) runs
+    // the lock. Faiss runs
     // with the lock released, which is the point of the shared_ptr (see
     // grpc_service.h).
     std::shared_ptr<VectorIndex> index = IndexFor(key);
@@ -521,29 +474,9 @@ grpc::Status VectorIndexServiceImpl::Search(grpc::ServerContext* context,
     }
 
     std::vector<float> query(request->vector().begin(), request->vector().end());
-    // Two-stage search: full-precision indexes resolve exactly in memory
-    // (no disk reads); quantized indexes coarse-search candidate_n
-    // candidates, read their full-precision vectors back from the chunk
-    // store, and re-rank (SearchWithRerank). candidate_n == 0 falls back to
-    // the server-side default.
-    //
-    // Both numbers size allocations downstream (candidate_n the rerank's
-    // distance/label buffers, top_k the result set) and both arrive from the wire, so
-    // both are clamped here (M3 of docs/参考/code-review-2026-09-24.md). Before this, a
-    // candidate_n of 2^31-1 was taken at face value: ~8 GB of floats plus as much
-    // again in labels, allocated in a handler whose bad_alloc escapes to
-    // std::terminate — a remote kill from one request.
-    const int top_k = ClampTopK(request->top_k());
-    const int requested_candidates = ClampCandidateN(request->candidate_n());
-    const int candidate_n =
-        requested_candidates > 0 ? requested_candidates : CandidateCountFor(top_k);
-    // The cancellation check travels INTO the two-stage search: the rerank reads up
-    // to candidate_n full-precision vectors back from the chunk store, and a caller
-    // that has gone away should not be paying for that (see CancelCheck in
-    // vector_index.h). The handler's own check above only covers "already gone
-    // before we started"; this one covers going away while the search runs.
-    auto result = index->SearchWithRerank(storage_, request->kb_id(), query, top_k, candidate_n,
-                                          [context]() -> bool { return context->IsCancelled(); });
+    auto result = index->Search(query, ClampTopK(request->top_k()));
+    if (context->IsCancelled())
+      return grpc::Status(grpc::StatusCode::CANCELLED, "search cancelled");
     if (!result.ok()) {
       return ToGrpcStatus(result.status());
     }
@@ -847,8 +780,8 @@ VecstoreGrpcServer::VecstoreGrpcServer(std::unique_ptr<ChunkStorage> storage,
                                        const std::vector<std::string>& excluded_dirs)
     : storage_(std::move(storage)),
       chunk_service_(std::make_unique<ChunkStorageServiceImpl>(storage_.get())),
-      index_service_(std::make_unique<VectorIndexServiceImpl>(
-          storage_.get(), NormalizeIndexDirs(index_dirs), NormalizeIndexDirs(excluded_dirs))),
+      index_service_(std::make_unique<VectorIndexServiceImpl>(NormalizeIndexDirs(index_dirs),
+                                                              NormalizeIndexDirs(excluded_dirs))),
       keepalive_(keepalive) {}
 
 VecstoreGrpcServer::~VecstoreGrpcServer() {

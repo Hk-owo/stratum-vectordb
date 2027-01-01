@@ -1,7 +1,6 @@
 // key_codec_test.cpp — pins the C++ (kb_id, chunk_id) → chunk-store key
 // encoding to the Go-side rule in internal/chunkstore/grpc_client.go
-// (encodeKey / encodeKBPrefix), so the two-stage search's rerank reads
-// the exact keys the Go write path used. Expected bytes below are derived
+// (encodeKey / encodeKBPrefix). Expected bytes below are derived
 // by hand from that rule: a 4-byte big-endian kb_id length prefix followed
 // by kb_id's raw bytes, then chunk_id's raw bytes.
 #include "vecstore/include/key_codec.h"

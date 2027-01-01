@@ -2,14 +2,14 @@ package sync
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"math"
 	"sort"
 
 	"github.com/cockroachdb/pebble"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"google.golang.org/grpc"
+
+	"stratum/internal/chunkstore"
 
 	pb "stratum/api/proto/stratum"
 	vecstorepb "stratum/api/proto/vecstore"
@@ -34,13 +34,17 @@ type entrySink interface {
 	Send(*pb.SyncEntry) error
 }
 
+type encodedVectorReader interface {
+	ReadEncoded(context.Context, *vecstorepb.ReadChunkRequest, ...grpc.CallOption) (*vecstorepb.EncodedVector, error)
+}
+
 type LeaderHandler struct {
 	pb.UnimplementedDataSyncServiceServer
 
 	docstoreDB   *pebble.DB
 	chunkdocDB   *pebble.DB
 	versiondocDB *pebble.DB
-	vecstore     vecstorepb.ChunkStorageServiceClient
+	vecstore     encodedVectorReader
 }
 
 // NewLeaderHandler constructs a LeaderHandler. The caller retains
@@ -48,7 +52,7 @@ type LeaderHandler struct {
 // does not close them.
 func NewLeaderHandler(
 	docstoreDB, chunkdocDB, versiondocDB *pebble.DB,
-	vecstoreClient vecstorepb.ChunkStorageServiceClient,
+	vecstoreClient encodedVectorReader,
 ) *LeaderHandler {
 	return &LeaderHandler{
 		docstoreDB:   docstoreDB,
@@ -60,8 +64,8 @@ func NewLeaderHandler(
 
 // PullVersionData streams all storage-layer data for (kbID, versionID)
 // to the follower via server-side streaming. The stream covers, in
-// order: VersionDocList, DocStore, ChunkDocMapper (forward),
-// ChunkDocMapper (reverse), ChunkStore vectors.
+// order: VersionDocList, DocStore, ChunkDocMapper (reverse),
+// ChunkDocMapper (forward), ChunkStore vectors.
 func (h *LeaderHandler) PullVersionData(
 	req *pb.PullVersionDataRequest,
 	stream pb.DataSyncService_PullVersionDataServer,
@@ -392,27 +396,25 @@ func (h *LeaderHandler) streamChunkVectors(
 	kbID string, chunkIDs []string,
 	stream entrySink,
 ) error {
+	ctx := context.Background()
+	if contextual, ok := stream.(interface{ Context() context.Context }); ok {
+		ctx = contextual.Context()
+	}
 	for _, chunkID := range chunkIDs {
-		ctx := context.Background()
-		if contextual, ok := stream.(interface{ Context() context.Context }); ok {
-			ctx = contextual.Context()
-		}
-		resp, err := h.vecstore.Read(ctx, &vecstorepb.ReadChunkRequest{
-			Key: encodeVecstoreKey(kbID, chunkID),
+		resp, err := h.vecstore.ReadEncoded(ctx, &vecstorepb.ReadChunkRequest{
+			Key: chunkstore.EncodeKey(kbID, chunkID),
 		})
 		if err != nil {
-			if s, ok := status.FromError(err); ok && s.Code() == codes.NotFound {
-				continue // chunk might have been GC'd on leader
-			}
-			return fmt.Errorf("vecstore Read(%s, %s): %w", kbID, chunkID, err)
+			return fmt.Errorf("vecstore ReadEncoded(%s, %s): %w", kbID, chunkID, err)
 		}
 
-		// Serialize []float32 as raw bytes (little-endian).
-		vector := resp.GetVector()
-		payload := float32sToBytes(vector)
+		payload := resp.GetValue()
+		if _, err := chunkstore.ValidateSF16(payload); err != nil {
+			return fmt.Errorf("sync: export chunk %s: %w", chunkID, err)
+		}
 
 		if err := stream.Send(&pb.SyncEntry{
-			EntryType: pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR,
+			EntryType: pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_VECTOR_FP16,
 			KbId:      kbID,
 			ChunkId:   chunkID,
 			Payload:   payload,
@@ -421,18 +423,6 @@ func (h *LeaderHandler) streamChunkVectors(
 		}
 	}
 	return nil
-}
-
-// Vecstore key encoding mirrors chunkstore.encodeKey. Must stay in sync.
-func encodeVecstoreKey(kbID, chunkID string) string {
-	b := make([]byte, 4+len(kbID))
-	n := len(kbID)
-	b[0] = byte(n >> 24)
-	b[1] = byte(n >> 16)
-	b[2] = byte(n >> 8)
-	b[3] = byte(n)
-	copy(b[4:], kbID)
-	return string(b) + chunkID
 }
 
 // docstore value tags, mirroring internal/docstore's private
@@ -444,25 +434,6 @@ const (
 	tagTombstone byte = 0x00
 	tagContent   byte = 0x01
 )
-
-// float32sToBytes serializes []float32 as raw IEEE-754 bytes
-// (little-endian bit patterns, one float32 per 4 bytes).
-func float32sToBytes(v []float32) []byte {
-	b := make([]byte, 4*len(v))
-	for i, f := range v {
-		binary.LittleEndian.PutUint32(b[i*4:], math.Float32bits(f))
-	}
-	return b
-}
-
-// bytesToFloat32s deserializes raw bytes back to []float32.
-func bytesToFloat32s(b []byte) []float32 {
-	v := make([]float32, len(b)/4)
-	for i := range v {
-		v[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
-	}
-	return v
-}
 
 // Compile-time check.
 var _ pb.DataSyncServiceServer = (*LeaderHandler)(nil)

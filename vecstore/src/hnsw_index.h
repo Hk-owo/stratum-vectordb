@@ -1,17 +1,8 @@
-// HNSWVectorIndex is the real VectorIndex implementation, backed by a
-// Faiss HNSW index whose vector storage is selected by QuantizerConfig:
-//   - kOff:  faiss::IndexHNSWFlat (float32 payloads) — the historical
-//            behavior, exact single-stage search;
-//   - SQ/PQ: faiss::IndexHNSWSQ / IndexHNSWPQ (quantized codes inside the
-//            HNSW structure) — approximate coarse retrievers whose
-//            results must be re-ranked against full-precision vectors via
-//            SearchWithRerank (docs/参考/历史/Stratum_设计文档v12.md "两段式检索设计").
+// HNSW, graph-free and IVF indexes use FP16 or SQ8 scalar codes.
 //
 // Concurrency model (docs/参考/历史/Stratum_设计文档v12.md 2.6): every instance carries an
 // explicit LifecycleState and a per-instance std::shared_mutex. Read
-// operations (Search / SearchCandidates / SearchWithRerank /
-// EstimatedMemoryBytes) hold the shared lock for their whole body —
-// including the rerank disk reads — and are only admitted in READY;
+// operations hold the shared lock throughout the search.
 // write operations (Build / AddChunks / Save / Load / Reset) hold the
 // exclusive lock and perform the state transitions. This makes
 // "quantizer writes (build/load/delete) vs reads (search)" mutually
@@ -76,9 +67,6 @@ enum class LifecycleState {
 //     convention holds across all three metrics.
 class HNSWVectorIndex : public VectorIndex {
  public:
-  // Default constructor keeps the historical full-precision (kOff)
-  // behavior. Pass an explicit QuantizerConfig to build quantized
-  // coarse-retriever indexes.
   HNSWVectorIndex();
   explicit HNSWVectorIndex(QuantizerConfig config);
   ~HNSWVectorIndex() override = default;
@@ -90,14 +78,6 @@ class HNSWVectorIndex : public VectorIndex {
   absl::Status AddChunks(const std::vector<ChunkVector>& chunks) override;
   absl::StatusOr<std::vector<SearchResult>> Search(const std::vector<float>& vector,
                                                    int top_k) override;
-  absl::StatusOr<std::vector<SearchResult>> SearchCandidates(const std::vector<float>& vector,
-                                                             int top_n) override;
-  // The default argument is repeated here (not just on the interface) because the
-  // tests and the benchmarks call this through an HNSWVectorIndex*, where the
-  // base declaration's default is not in scope.
-  absl::StatusOr<std::vector<SearchResult>> SearchWithRerank(
-      ChunkStorage* storage, const std::string& kb_id, const std::vector<float>& vector, int top_k,
-      int candidate_n, const CancelCheck& cancelled = {}) override;
   absl::Status Save(const std::string& path) override;
   absl::Status Load(const std::string& path,
                     std::optional<MetricType> expected = std::nullopt) override;
@@ -107,9 +87,7 @@ class HNSWVectorIndex : public VectorIndex {
 
   // EstimatedMemoryBytes reports the index's in-memory footprint estimate
   // (bytes) to the Go IndexManager's LRU byte accounting via the
-  // Build/AddChunks RPC responses (docs/参考/历史/Stratum_设计文档v12.md 3.3, coarse-
-  // retriever basis: graph edges + quantized codes for SQ/PQ, float32
-  // payload otherwise). Approximate is fine; monotone in ntotal required.
+  // Build/AddChunks RPC responses.
   int64_t EstimatedMemoryBytes() const override;
 
   // MatchesConfig reports whether this index was built with config; a
@@ -162,7 +140,7 @@ class HNSWVectorIndex : public VectorIndex {
 
  private:
   // Lock-free implementations. Callers must already hold state_mu_
-  // (exclusive for *Locked; shared for SearchTopN / ExactScore).
+  // (exclusive for *Locked; shared for SearchTopN).
   void ResetLocked();
   absl::Status TrainIVF(int hint = 0);
   absl::Status TrainIVFLocked(int hint);
@@ -187,17 +165,9 @@ class HNSWVectorIndex : public VectorIndex {
   // must hold state_mu_.
   bool IsGraphFreeLocked() const;
 
-  // SearchTopN is the shared coarse search: top_n candidates from the
-  // in-memory Faiss index. Exact on a full-precision index, approximate
-  // on a quantized one (used by both Search and SearchWithRerank).
+  // SearchTopN returns Faiss scores in descending similarity order.
   // Requires the caller to hold the shared lock.
   absl::StatusOr<std::vector<SearchResult>> SearchTopN(const std::vector<float>& vector, int top_n);
-
-  // ExactScore computes the full-precision similarity between the raw
-  // query vector and one stored vector under metric_, on the
-  // "higher = more similar" scale used by the public API. Requires the
-  // caller to hold the shared lock (reads metric_).
-  float ExactScore(const std::vector<float>& query, const std::vector<float>& stored) const;
 
   mutable std::shared_mutex state_mu_;
   LifecycleState state_ = LifecycleState::kEmpty;
@@ -215,10 +185,6 @@ class HNSWVectorIndex : public VectorIndex {
   MetricType metric_ = MetricType::COSINE;
   int dim_ = 0;
   QuantizerConfig config_;
-  // Whether index_ stores quantized codes (SQ/PQ). True only after a
-  // quantized Build/AddChunks or a Load of a quantized file; Reset clears
-  // it. Full-precision (Flat) indexes always have quantized_ == false.
-  bool quantized_ = false;
 
   // 码本基线（docs/已实施/codebook-refresh-plan.md §3）。它回答"当前码本是在多大的
   // 语料上训出来的、之后被追加复用了多少次"，是 Go 侧判断"要不要放弃追加复用、

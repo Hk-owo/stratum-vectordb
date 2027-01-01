@@ -175,7 +175,6 @@ func startGRPCServer(d grpcDeps) (*grpc.Server, net.Listener, error) {
 			// version and whether any of them actually has it.
 			service.WithPresenceProbe(stratumsync.NewPresenceChecker(stratumsync.PresenceCheckerConfig{Pool: d.peerPool}), replicaAddrsForProbe),
 			service.WithVersionWatcher(raftNode),
-			service.WithDefaultQuantizer(cfg.IndexDefaultQuantizer),
 		)
 		pb.RegisterKnowledgeBaseServiceServer(grpcServer, kbSvc)
 	}
