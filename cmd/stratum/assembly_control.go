@@ -189,14 +189,21 @@ func (a *nodeAssembly) wireNodeComponents() {
 		peerPool:          a.peerPool,
 	}.config())
 
+	var gcVersionViews coordinator.VersionViewReclaimer
+	if vv := stor.versionViewsIfNonNil(); vv != nil {
+		gcVersionViews = vv
+	}
 	gcImpl := coordinator.NewChunkGarbageCollectorImpl(coordinator.ChunkGarbageCollectorConfig{
 		SweepIntervalSec:     cfg.GCSweepIntervalSec,
 		Locks:                kbLocks,
+		Barrier:              h.gcBarrier,
 		RaftNode:             rn,
 		ChunkDocMapper:       h.chunkDocMapper,
 		DocStore:             h.docStore,
 		ChunkStore:           h.chunkStore,
 		VersionDocList:       h.versionDocList,
+		VersionViews:         gcVersionViews,
+		IndexRetention:       h.indexMgr,
 		ServiceLease:         stor.serviceLeaseIfNonNil(),
 		StorageMutationGuard: stor.storageMutationGuard(cfg, rn),
 		Logger:               logger.Named("gc"),
@@ -223,6 +230,7 @@ func (a *nodeAssembly) wireNodeComponents() {
 		VersionDocList:              h.versionDocList,
 		IndexManager:                h.indexMgr,
 		ChunkReclaimer:              gcImpl,
+		GCBarrier:                   h.gcBarrier,
 		Dispatch: func(ctx context.Context, kbID string, versionID, parentVersionID int64, changes []types.DocChange) error {
 			if a.dispatchVersionWrite == nil {
 				return fmt.Errorf("stratum: write dispatch is not wired")

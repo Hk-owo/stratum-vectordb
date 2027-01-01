@@ -31,6 +31,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
 
+	"stratum/internal/coordinator"
 	"stratum/service"
 )
 
@@ -49,6 +50,9 @@ type nodeMetricsSource struct {
 	// RPCMetrics is the per-method traffic the gRPC server counted. Nil means
 	// the server was assembled without it, and then no series appear.
 	RPCMetrics *service.RPCMetrics
+	// GCMetrics reports cumulative tri-color GC counters and last-cycle phase
+	// durations. Nil on control-only nodes without local storage GC.
+	GCMetrics func() coordinator.GCMetricsSnapshot
 }
 
 // metricsRegistry builds what /metrics serves: the standard Go runtime and
@@ -86,6 +90,42 @@ func metricsRegistry(src nodeMetricsSource) *prometheus.Registry {
 			}
 			return float64(n)
 		}))
+	}
+	if src.GCMetrics != nil {
+		reg.MustRegister(
+			prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "stratum_gc_cycles_total",
+				Help: "Completed tri-color GC cycles on this node.",
+			}, func() float64 { return float64(src.GCMetrics().CyclesTotal) }),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "stratum_gc_cycles_failed_total",
+				Help: "Failed tri-color GC cycles on this node.",
+			}, func() float64 { return float64(src.GCMetrics().CyclesFailedTotal) }),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "stratum_gc_reclaimed_chunks_total",
+				Help: "Orphan chunk vectors reclaimed by tri-color GC on this node.",
+			}, func() float64 { return float64(src.GCMetrics().ReclaimedChunksTotal) }),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "stratum_gc_resurrected_chunks_total",
+				Help: "White chunks spared during sweep because a concurrent writer resurrected them.",
+			}, func() float64 { return float64(src.GCMetrics().ResurrectedChunksTotal) }),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "stratum_gc_reclaimed_derived_files_total",
+				Help: "Orphan L1 derived files (.vview) reclaimed during Stage 3a.",
+			}, func() float64 { return float64(src.GCMetrics().ReclaimedDerivedFilesTotal) }),
+			prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+				Name: "stratum_gc_last_mark_seconds",
+				Help: "Duration of the most recent tri-color GC mark phase in seconds.",
+			}, func() float64 { return src.GCMetrics().LastMarkDurationSec }),
+			prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+				Name: "stratum_gc_last_quiesce_seconds",
+				Help: "Duration of the most recent tri-color GC quiesce phase in seconds.",
+			}, func() float64 { return src.GCMetrics().LastQuiesceDurationSec }),
+			prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+				Name: "stratum_gc_last_sweep_seconds",
+				Help: "Duration of the most recent tri-color GC sweep phase in seconds.",
+			}, func() float64 { return src.GCMetrics().LastSweepDurationSec }),
+		)
 	}
 	return reg
 }

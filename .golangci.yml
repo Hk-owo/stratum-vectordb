@@ -75,6 +75,7 @@ linters:
             - "**/internal/authmeta/**"
             - "**/internal/nodestate/**"
             - "**/internal/owner/**"
+            - "**/internal/gcbarrier/**"
           deny:
             - pkg: stratum/internal
               desc: "基础底层包禁止依赖其他 internal/ 模块，防止耦合与循环依赖"

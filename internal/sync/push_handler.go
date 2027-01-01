@@ -357,6 +357,15 @@ func (h *PushHandler) PushVersionData(stream pb.DataSyncService_PushVersionDataS
 			if err != nil {
 				return stratumerrors.ToGRPCStatus(err)
 			}
+			if h.follower.gcBarrier != nil {
+				tok := h.follower.gcBarrier.EnterWrite(kbID)
+				h.follower.gcBarrier.MarkVersion(kbID, versionID)
+				prevRelease := releaseMutation
+				releaseMutation = func() {
+					h.follower.gcBarrier.LeaveWrite(tok)
+					prevRelease()
+				}
+			}
 		}
 	}
 	for {
@@ -377,6 +386,14 @@ func (h *PushHandler) PushVersionData(stream pb.DataSyncService_PushVersionDataS
 			ctx, releaseMutation, guardErr = h.enterMutation(ctx, kbID)
 			if guardErr != nil {
 				return stratumerrors.ToGRPCStatus(guardErr)
+			}
+			if h.follower.gcBarrier != nil {
+				tok := h.follower.gcBarrier.EnterWrite(kbID)
+				prevRelease := releaseMutation
+				releaseMutation = func() {
+					h.follower.gcBarrier.LeaveWrite(tok)
+					prevRelease()
+				}
 			}
 		} else if kbID != streamKB {
 			return status.Error(codes.InvalidArgument, "sync: a push cannot span knowledge bases")

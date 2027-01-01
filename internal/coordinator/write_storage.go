@@ -124,6 +124,10 @@ func (c *WriteCoordinatorImpl) WriteVersionStorage(ctx context.Context, kbID str
 // every write is idempotent, so re-running it for an already-partially-
 // written version is always safe. Returns the version's sorted docIDs.
 func (c *WriteCoordinatorImpl) writeVersionStorage(ctx context.Context, kbID string, parentVersionID, versionID int64, changes []types.DocChange, kbMeta types.KnowledgeBaseMeta, st *writeStorageStages) ([]string, error) {
+	writeTok := c.cfg.GCBarrier.EnterWrite(kbID)
+	defer c.cfg.GCBarrier.LeaveWrite(writeTok)
+	c.cfg.GCBarrier.MarkVersion(kbID, versionID)
+
 	// Step 3: Per changed document: split -> embed -> per chunk: bloom
 	// test -> exists confirm -> write -> chunk-doc map -> doc store.
 	stepStart := time.Now()
@@ -308,6 +312,11 @@ func (c *WriteCoordinatorImpl) writeDocument(ctx context.Context, kbID string, v
 	pending := make([]types.Chunk, 0, len(chunks))
 	alreadyPresent := 0
 	for _, chunk := range chunks {
+		// Shade the chunk black in the GC write barrier BEFORE checking
+		// ChunkStore.Exists so a concurrent tri-color GC sweep cannot delete
+		// a reused content-addressed vector between Exists()==true and mapping write.
+		c.cfg.GCBarrier.MarkChunk(kbID, chunk.ChunkID)
+
 		chunkCheckStart := time.Now()
 		present, err := c.chunkPresent(ctx, kbID, chunk.ChunkID, presence)
 		if st != nil {

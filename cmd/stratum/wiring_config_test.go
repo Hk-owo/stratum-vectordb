@@ -24,6 +24,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pb "stratum/api/proto/stratum"
+	"stratum/internal/coordinator"
 	"stratum/service"
 )
 
@@ -206,6 +207,53 @@ func TestMetricsEndpoint_ReportsRPCTrafficSeries(t *testing.T) {
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("/metrics does not carry %q", want)
+		}
+	}
+}
+
+func TestMetricsEndpoint_ReportsTriColorGCMetrics(t *testing.T) {
+	src := nodeMetricsSource{
+		GCMetrics: func() coordinator.GCMetricsSnapshot {
+			return coordinator.GCMetricsSnapshot{
+				CyclesTotal:                4,
+				CyclesFailedTotal:          1,
+				ReclaimedChunksTotal:       12,
+				ResurrectedChunksTotal:     2,
+				ReclaimedDerivedFilesTotal: 3,
+				LastMarkDurationSec:        0.05,
+				LastQuiesceDurationSec:     0.01,
+				LastSweepDurationSec:       0.08,
+			}
+		},
+	}
+	srv, err := startMetricsServer("127.0.0.1:0", zap.NewNop(), src)
+	if err != nil {
+		t.Fatalf("startMetricsServer: %v", err)
+	}
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+
+	resp, err := http.Get("http://" + srv.Addr + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	text := string(body)
+	for _, want := range []string{
+		"stratum_gc_cycles_total 4",
+		"stratum_gc_cycles_failed_total 1",
+		"stratum_gc_reclaimed_chunks_total 12",
+		"stratum_gc_resurrected_chunks_total 2",
+		"stratum_gc_reclaimed_derived_files_total 3",
+		"stratum_gc_last_mark_seconds 0.05",
+		"stratum_gc_last_quiesce_seconds 0.01",
+		"stratum_gc_last_sweep_seconds 0.08",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("/metrics missing %q", want)
 		}
 	}
 }

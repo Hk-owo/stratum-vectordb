@@ -3,16 +3,78 @@ package coordinator
 
 import (
 	"context"
+	"errors"
+	"time"
 
 	"go.uber.org/zap"
 
 	"stratum/internal/chunkdoc"
 	"stratum/internal/chunkstore"
 	"stratum/internal/docstore"
+	"stratum/internal/gcbarrier"
 	"stratum/internal/raft"
 	"stratum/internal/storage"
 	"stratum/internal/versiondoc"
 )
+
+// ErrCheckmarkViolation is returned when CheckmarkMode (Stratum's equivalent of
+// Go's GODEBUG=gccheckmark=1) detects a live chunk that was missed by the
+// concurrent tri-color mark pass and write barrier.
+var ErrCheckmarkViolation = errors.New("chunk-gc: checkmark violation: live chunk missing from mark set")
+
+// GCCycleHooks provides deterministic pause/observation points inside a
+// tri-color GC cycle for concurrency and crash-recovery tests. All fields are
+// optional; nil hooks are skipped.
+type GCCycleHooks struct {
+	OnAfterPhase0      func(kbID string, epoch uint64)
+	OnMidMark          func(kbID string, epoch uint64)
+	OnBeforeQuiesce    func(kbID string, epoch uint64)
+	OnBeforeSweepChunk func(kbID, chunkID string)
+}
+
+// VersionViewReclaimer is the narrow L1 read-view interface used by Stage 3a
+// of tri-color GC to sweep orphaned .vview files and L0 entries.
+// *versionview.Store satisfies it.
+type VersionViewReclaimer interface {
+	ListVersionIDs(kbID string) ([]int64, error)
+	DeleteVersion(kbID string, versionID int64) error
+}
+
+// DiskRetentionEnforcer is the narrow L1 index-retention interface used by
+// Stage 3a of tri-color GC to reclaim expired on-disk .index files while
+// preserving active/protected/recently-queried (.used) versions.
+// index.IndexManager satisfies it.
+type DiskRetentionEnforcer interface {
+	EnforceDiskRetention(ctx context.Context, kbID string, protectedIDs []int64) error
+}
+
+// CycleStats summarizes one completed tri-color GC cycle for a knowledge base.
+type CycleStats struct {
+	KBID                  string
+	Epoch                 uint64
+	LiveVersions          int
+	MarkedDocs            int
+	MarkedChunks          int
+	ReclaimedChunks       int
+	ResurrectedChunks     int
+	ReclaimedDerivedFiles int
+	MarkDuration          time.Duration
+	QuiesceDuration       time.Duration
+	SweepDuration         time.Duration
+}
+
+// GCMetricsSnapshot holds cumulative tri-color GC counters and last-cycle
+// phase durations exported on the node's /metrics endpoint.
+type GCMetricsSnapshot struct {
+	CyclesTotal                uint64
+	CyclesFailedTotal          uint64
+	ReclaimedChunksTotal       uint64
+	ResurrectedChunksTotal     uint64
+	ReclaimedDerivedFilesTotal uint64
+	LastMarkDurationSec        float64
+	LastQuiesceDurationSec     float64
+	LastSweepDurationSec       float64
+}
 
 // ChunkGarbageCollectorConfig bundles the dependencies of the orphan-chunk
 // garbage collector.
@@ -43,6 +105,36 @@ type ChunkGarbageCollectorConfig struct {
 	// concurrent writes; production wiring MUST inject the same set as
 	// WriteCoordinatorConfig.Locks.
 	Locks *KBLockSet
+
+	// Barrier enables the tri-color phased GC engine (ADR-0035): concurrent
+	// lock-free marking, epoch-based writer quiescence, and 256-way sharded
+	// chunk delete guards instead of per-KB exclusive write locks. When nil
+	// (or when VersionDocList is nil), the collector falls back to the legacy
+	// per-KB lock path.
+	Barrier *gcbarrier.Barrier
+
+	// GCTriggerRatio is the GOGC-style dirty ratio threshold (dirtyDocs /
+	// max(lastLiveDocs, 1)) that schedules a background GC cycle for a KB.
+	// <= 0 defaults to DefaultGCTriggerRatio (0.2).
+	GCTriggerRatio float64
+
+	// GCDirtyVersionThreshold is the number of deleted versions on a KB that
+	// schedules a background GC cycle even if dirtyDocs is below ratio.
+	// <= 0 defaults to DefaultGCDirtyVersionThreshold (5).
+	GCDirtyVersionThreshold int
+
+	// CheckmarkMode enables Go-style GODEBUG=gccheckmark=1 dual-mark
+	// verification before Phase 3 Sweep. Intended for tests and audits.
+	CheckmarkMode bool
+
+	// CycleHooks injects deterministic test callbacks at GC phase boundaries.
+	CycleHooks *GCCycleHooks
+
+	// VersionViews and IndexRetention optionally wire L1 derived-file sweep
+	// into Stage 3a of tri-color GC (orphaned .vview cleanup and on-disk index
+	// retention respecting .used shields).
+	VersionViews   VersionViewReclaimer
+	IndexRetention DiskRetentionEnforcer
 
 	// Optional storage authorization and mutation guard wired at assembly time.
 	ServiceLease         *storage.ServiceLease
