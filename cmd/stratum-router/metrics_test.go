@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
 
 	"stratum/internal/router"
@@ -107,5 +109,46 @@ func TestStartRouterMetricsServer(t *testing.T) {
 	}
 	if _, err := io.ReadAll(resp.Body); err != nil {
 		t.Fatalf("read body: %v", err)
+	}
+}
+
+type fakeSnapshotter struct {
+	snap router.StatusSnapshot
+}
+
+func (f fakeSnapshotter) StatusSnapshot() router.StatusSnapshot { return f.snap }
+
+func TestRouterBreakerCollectorAllThreeStates(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(newRouterBreakerCollector(fakeSnapshotter{
+		snap: router.StatusSnapshot{
+			ControlNodes: []router.UpstreamNodeStatus{
+				{Addr: "ctrl-closed", Layer: "control", BreakerState: "closed", Inflight: 1},
+				{Addr: "ctrl-half", Layer: "control", BreakerState: "half-open", Inflight: 2},
+			},
+			StorageNodes: []router.UpstreamNodeStatus{
+				{Addr: "stor-open", Layer: "storage", BreakerState: "open", Inflight: 0},
+			},
+			OpenBreakers: 1,
+		},
+	}))
+
+	rec := httptest.NewRecorder()
+	promhttp.HandlerFor(reg, promhttp.HandlerOpts{}).ServeHTTP(
+		rec, httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody),
+	)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`stratum_router_breaker_open{addr="ctrl-closed",layer="control"} 0`,
+		`stratum_router_breaker_open{addr="ctrl-half",layer="control"} 0.5`,
+		`stratum_router_breaker_open{addr="stor-open",layer="storage"} 1`,
+		`stratum_router_inflight_requests{addr="ctrl-half",layer="control"} 2`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output missing %q:\n%s", want, body)
+		}
 	}
 }

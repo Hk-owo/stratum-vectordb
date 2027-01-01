@@ -17,15 +17,19 @@ import (
 	"stratum/service"
 )
 
+type statusSnapshotter interface {
+	StatusSnapshot() router.StatusSnapshot
+}
+
 // routerBreakerCollector exports the station's per-upstream breaker state and
 // in-flight load on every Prometheus scrape.
 type routerBreakerCollector struct {
-	rt          *router.Router
+	rt          statusSnapshotter
 	breakerOpen *prometheus.Desc
 	inflight    *prometheus.Desc
 }
 
-func newRouterBreakerCollector(rt *router.Router) *routerBreakerCollector {
+func newRouterBreakerCollector(rt statusSnapshotter) *routerBreakerCollector {
 	return &routerBreakerCollector{
 		rt: rt,
 		breakerOpen: prometheus.NewDesc(

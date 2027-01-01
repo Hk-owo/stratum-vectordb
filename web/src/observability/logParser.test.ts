@@ -153,5 +153,25 @@ describe('logParser', () => {
     expect(insights.buckets.length).toBeLessThanOrEqual(24)
     const totalInBuckets = insights.buckets.reduce((acc, b) => acc + b.total, 0)
     expect(totalInBuckets).toBe(2)
+    for (const b of insights.buckets) {
+      expect(b.endMs).toBeGreaterThan(b.bucketMs)
+    }
+  })
+
+  it('rejects out-of-range timestamps like 5e19 without hanging and keeps the log entry', () => {
+    const insights = analyzeLogs([
+      {
+        source: 'node 1 · stratum',
+        lines: [
+          JSON.stringify({ level: 'info', ts: 5e19, msg: 'corrupt future timestamp' }),
+          JSON.stringify({ level: 'warn', ts: -100, msg: 'negative timestamp' }),
+          JSON.stringify({ level: 'error', ts: 'not-a-date', msg: 'invalid date string' }),
+        ],
+      },
+    ])
+
+    expect(insights.entries).toHaveLength(3)
+    expect(insights.entries.every((e) => e.tsMs === null)).toBe(true)
+    expect(insights.buckets).toHaveLength(0)
   })
 })

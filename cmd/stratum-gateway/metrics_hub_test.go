@@ -233,10 +233,8 @@ func TestMetricsHubEdgeCasesAndStartAndOpsHandler(t *testing.T) {
 	defer errSrv.Close()
 
 	hub := newMetricsHub([]MetricTarget{{ID: "bad-node", Addr: errSrv.URL}}, errSrv.URL)
-	ctx, cancel := context.WithCancel(context.Background())
-	hub.Start(ctx, 20*time.Millisecond)
-	time.Sleep(50 * time.Millisecond)
-	cancel()
+	// Synchronous ScrapeOnce avoids timing-dependent flakes for HTTP 500 / malformed JSON assertions.
+	hub.ScrapeOnce(context.Background())
 
 	snap := hub.Snapshot()
 	if len(snap.Nodes) != 1 || snap.Nodes[0].Online || !strings.Contains(snap.Nodes[0].Error, "500") {
@@ -244,6 +242,19 @@ func TestMetricsHubEdgeCasesAndStartAndOpsHandler(t *testing.T) {
 	}
 	if snap.Router.Online || snap.Router.Error == "" {
 		t.Fatalf("expected offline router with error, got %+v", snap.Router)
+	}
+
+	// Deterministic wait for Start() background loop using a deadline rather than fixed sleep.
+	startHub := newMetricsHub([]MetricTarget{{ID: "bad-node", Addr: errSrv.URL}}, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	startHub.Start(ctx, 10*time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for startHub.Snapshot().CollectedAt == "" && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	if startHub.Snapshot().CollectedAt == "" {
+		t.Fatal("Start() did not complete a scrape before deadline")
 	}
 
 	// Unconfigured hub Start/ScrapeOnce are no-ops.
@@ -264,5 +275,76 @@ func TestMetricsHubEdgeCasesAndStartAndOpsHandler(t *testing.T) {
 	mgr.handleMetrics(recSet, httptest.NewRequest(http.MethodGet, "/ops/metrics", http.NoBody))
 	if recSet.Code != http.StatusOK {
 		t.Fatalf("set hub /ops/metrics = %d, want 200", recSet.Code)
+	}
+}
+
+// TestEstimateQuantileMsTable follows Prometheus promql quantile table-driven
+// testing patterns to verify bucket interpolation accuracy across edge cases.
+func TestEstimateQuantileMsTable(t *testing.T) {
+	cases := []struct {
+		name    string
+		buckets map[float64]float64
+		q       float64
+		wantMin float64
+		wantMax float64
+	}{
+		{
+			name:    "linear interpolation inside middle bucket",
+			buckets: map[float64]float64{0.01: 50, 0.05: 100, math.Inf(1): 100},
+			q:       0.75, // halfway between 50 and 100 -> 0.03s = 30ms
+			wantMin: 29.9,
+			wantMax: 30.1,
+		},
+		{
+			name:    "all observations in first bucket",
+			buckets: map[float64]float64{0.005: 20, 0.01: 20, math.Inf(1): 20},
+			q:       0.95, // 19/20 * 5ms = 4.75ms
+			wantMin: 4.7,
+			wantMax: 4.8,
+		},
+		{
+			name:    "quantile falls into +Inf bucket clamps to highest finite le",
+			buckets: map[float64]float64{0.01: 10, 0.1: 50, math.Inf(1): 100},
+			q:       0.95,
+			wantMin: 99.9,
+			wantMax: 100.1,
+		},
+		{
+			name:    "no +Inf bucket still uses largest bucket as total",
+			buckets: map[float64]float64{0.02: 10, 0.04: 20},
+			q:       0.5,
+			wantMin: 19.9,
+			wantMax: 20.1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := estimateQuantileMs(tc.buckets, tc.q)
+			if got < tc.wantMin || got > tc.wantMax {
+				t.Fatalf("estimateQuantileMs = %v, want in [%v, %v]", got, tc.wantMin, tc.wantMax)
+			}
+		})
+	}
+}
+
+func TestParsePromTextScientificAndMultiLabel(t *testing.T) {
+	raw := strings.NewReader(`
+# TYPE stratum_grpc_requests_total counter
+stratum_grpc_requests_total{code="OK",method="Query",service="QueryService"} 1.5e+03 1798806568472
+stratum_grpc_requests_total{method="CreateVersion",service="KBService",code="Internal"} 25
+stratum_chunk_store_bytes 2.5e+06
+go_memstats_alloc_bytes 4.194304e+06
+go_goroutines 33
+`)
+	st, err := parsePromText(raw, time.Now())
+	if err != nil {
+		t.Fatalf("parsePromText: %v", err)
+	}
+	if st.totalReqs != 1525 || st.errorReqs != 25 {
+		t.Fatalf("reqs = (%v, %v), want (1525, 25)", st.totalReqs, st.errorReqs)
+	}
+	if st.chunkStoreBytes != 2500000 || st.memAllocBytes != 4194304 || st.goroutines != 33 {
+		t.Fatalf("gauges unexpected: %+v", st)
 	}
 }

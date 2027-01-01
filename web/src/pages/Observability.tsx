@@ -10,7 +10,12 @@ import {
   type ServiceId,
   type ServiceLogs,
 } from '../api/ops'
-import { LevelTimelineChart, StageTimingBar, type TimingSegment } from '../components/Charts'
+import {
+  LevelTimelineChart,
+  StageTimingBar,
+  type BucketRange,
+  type TimingSegment,
+} from '../components/Charts'
 import {
   analyzeLogs,
   formatDurationUs,
@@ -100,7 +105,7 @@ function LogInsightsPanel() {
   const [linesLimit, setLinesLimit] = useState<number>(500)
   const [pollMs, setPollMs] = useState<number>(0)
   const [eventFilter, setEventFilter] = useState<EventFilter>('all')
-  const [selectedBucketMs, setSelectedBucketMs] = useState<number | null>(null)
+  const [selectedBucket, setSelectedBucket] = useState<BucketRange | null>(null)
   const [logKeyword, setLogKeyword] = useState('')
 
   const nodesQuery = useOpsNodes()
@@ -185,36 +190,30 @@ function LogInsightsPanel() {
 
   const insights = useMemo(() => analyzeLogs(logSources), [logSources])
 
-  const bucketStepMs = useMemo(() => {
-    if (insights.buckets.length >= 2) {
-      return insights.buckets[1].bucketMs - insights.buckets[0].bucketMs
-    }
-    return 60_000
-  }, [insights.buckets])
-
   const filteredEvents = useMemo(() => {
     return insights.events.filter((ev) => {
       if (eventFilter !== 'all' && ev.category !== eventFilter) return false
-      if (selectedBucketMs !== null && ev.tsMs !== null) {
-        if (ev.tsMs < selectedBucketMs || ev.tsMs >= selectedBucketMs + bucketStepMs) {
+      if (selectedBucket !== null) {
+        if (ev.tsMs === null) return false
+        if (ev.tsMs < selectedBucket.startMs || ev.tsMs >= selectedBucket.endMs) {
           return false
         }
       }
       return true
     })
-  }, [insights.events, eventFilter, selectedBucketMs, bucketStepMs])
+  }, [insights.events, eventFilter, selectedBucket])
 
   const filteredEntries = useMemo(() => {
     return insights.entries.filter((e) => {
-      if (selectedBucketMs !== null) {
+      if (selectedBucket !== null) {
         if (e.tsMs === null) return false
-        if (e.tsMs < selectedBucketMs || e.tsMs >= selectedBucketMs + bucketStepMs) {
+        if (e.tsMs < selectedBucket.startMs || e.tsMs >= selectedBucket.endMs) {
           return false
         }
       }
       return true
     })
-  }, [insights.entries, selectedBucketMs, bucketStepMs])
+  }, [insights.entries, selectedBucket])
 
   const recentQueryTimings = useMemo(
     () => insights.queryTimings.slice(-12).reverse(),
@@ -245,7 +244,7 @@ function LogInsightsPanel() {
               aria-selected={sourceMode === 'process'}
               onClick={() => {
                 setSourceMode('process')
-                setSelectedBucketMs(null)
+                setSelectedBucket(null)
               }}
             >
               本地/集群进程日志 ({onlineNodes.length})
@@ -257,7 +256,7 @@ function LogInsightsPanel() {
               aria-selected={sourceMode === 'docker'}
               onClick={() => {
                 setSourceMode('docker')
-                setSelectedBucketMs(null)
+                setSelectedBucket(null)
               }}
             >
               Docker 集群日志 ({dockerNodes.length})
@@ -271,7 +270,7 @@ function LogInsightsPanel() {
                 value={service}
                 onChange={(e) => {
                   setService(e.target.value as ServiceId)
-                  setSelectedBucketMs(null)
+                  setSelectedBucket(null)
                 }}
               >
                 <option value="stratum">stratum</option>
@@ -382,8 +381,8 @@ function LogInsightsPanel() {
         </div>
         <LevelTimelineChart
           buckets={insights.buckets}
-          selectedBucketMs={selectedBucketMs}
-          onSelectBucket={setSelectedBucketMs}
+          selectedBucket={selectedBucket}
+          onSelectBucket={setSelectedBucket}
         />
       </div>
 

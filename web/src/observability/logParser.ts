@@ -28,6 +28,7 @@ export interface ParsedLogEntry {
 
 export interface LevelBucket {
   bucketMs: number
+  endMs: number
   label: string
   debug: number
   info: number
@@ -136,16 +137,27 @@ function normalizeLevel(raw: unknown): LogLevel {
   }
 }
 
+// ECMAScript Date 有效时间范围：±8.64e15 ms；同时限定在合理正时间戳内（1970-01-01 ~ 9999-12-31），
+// 防止 5e19 这类异常数值突破安全整数精度导致分桶死循环。
+const MAX_VALID_TS_MS = 253_402_300_799_999 // 9999-12-31T23:59:59.999Z
+
 function parseTimestampMs(raw: unknown): number | null {
   if (typeof raw === 'number' && Number.isFinite(raw)) {
     // zap NewProduction 默认输出秒级浮点数（如 1735732800.123）；> 1e12 视为毫秒
-    if (raw > 1e12) return Math.round(raw)
-    if (raw > 1e9) return Math.round(raw * 1000)
+    let ms: number | null = null
+    if (raw > 1e12) {
+      ms = Math.round(raw)
+    } else if (raw > 1e9) {
+      ms = Math.round(raw * 1000)
+    }
+    if (ms !== null && Number.isSafeInteger(ms) && ms >= 0 && ms <= MAX_VALID_TS_MS) {
+      return ms
+    }
     return null
   }
   if (typeof raw === 'string' && raw.trim() !== '') {
     const parsed = Date.parse(raw)
-    if (Number.isFinite(parsed)) return parsed
+    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= MAX_VALID_TS_MS) return parsed
   }
   return null
 }
@@ -314,13 +326,14 @@ function buildBuckets(entries: readonly ParsedLogEntry[], maxBuckets = 24): Leve
   }
 
   const startIdx = Math.floor(minMs / stepMs)
-  const endIdx = Math.floor(maxMs / stepMs)
+  const bucketCount = Math.min(safeMax, Math.max(1, alignedBucketCount(minMs, maxMs, stepMs)))
   const map = new Map<number, LevelBucket>()
 
-  for (let idx = startIdx; idx <= endIdx; idx++) {
-    const b = idx * stepMs
+  for (let offset = 0; offset < bucketCount; offset++) {
+    const b = (startIdx + offset) * stepMs
     map.set(b, {
       bucketMs: b,
+      endMs: b + stepMs,
       label: formatBucketLabel(b, spanMs),
       debug: 0,
       info: 0,

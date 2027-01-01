@@ -5,17 +5,33 @@ import type { LevelBucket } from '../observability/logParser'
 
 // ---------------------------------------------------------------- 日志级别时间分桶柱状图
 
+export interface BucketRange {
+  startMs: number
+  endMs: number
+}
+
 export function LevelTimelineChart({
   buckets,
-  selectedBucketMs,
+  selectedBucket,
   onSelectBucket,
 }: {
   buckets: readonly LevelBucket[]
-  selectedBucketMs: number | null
-  onSelectBucket?: (bucketMs: number | null) => void
+  selectedBucket: BucketRange | null
+  onSelectBucket?: (bucket: BucketRange | null) => void
 }) {
   if (buckets.length === 0) {
-    return <p className="muted small">暂无带时间戳的日志，无法绘制时间分布。</p>
+    return (
+      <div className="chart-wrap">
+        <p className="muted small">暂无带时间戳的日志，无法绘制时间分布。</p>
+        {selectedBucket !== null && onSelectBucket !== undefined && (
+          <div>
+            <button type="button" className="btn-sm" onClick={() => onSelectBucket(null)}>
+              清除时间桶筛选
+            </button>
+          </div>
+        )}
+      </div>
+    )
   }
 
   const maxTotal = buckets.reduce((m, b) => (b.total > m ? b.total : m), 1)
@@ -65,7 +81,10 @@ export function LevelTimelineChart({
         {/* 堆叠柱：底部 error -> warn -> info -> debug/unknown */}
         {buckets.map((b, i) => {
           const x = padLeft + i * slotW + (slotW - barW) / 2
-          const selected = selectedBucketMs === b.bucketMs
+          const selected =
+            selectedBucket !== null &&
+            selectedBucket.startMs === b.bucketMs &&
+            selectedBucket.endMs === b.endMs
           const segments: Array<{ count: number; color: string }> = [
             { count: b.error, color: 'var(--bad)' },
             { count: b.warn, color: 'var(--warn)' },
@@ -80,7 +99,7 @@ export function LevelTimelineChart({
               className={onSelectBucket !== undefined ? 'chart-bar-clickable' : undefined}
               onClick={() => {
                 if (onSelectBucket !== undefined) {
-                  onSelectBucket(selected ? null : b.bucketMs)
+                  onSelectBucket(selected ? null : { startMs: b.bucketMs, endMs: b.endMs })
                 }
               }}
             >
@@ -147,7 +166,7 @@ export function LevelTimelineChart({
           <i className="legend-dot" style={{ background: 'var(--border-strong)' }} />
           DEBUG / 其他
         </span>
-        {selectedBucketMs !== null && onSelectBucket !== undefined && (
+        {selectedBucket !== null && onSelectBucket !== undefined && (
           <button
             type="button"
             className="btn-sm"
