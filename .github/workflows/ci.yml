@@ -235,6 +235,28 @@ jobs:
           fi
           exit $status
 
+      - name: 收集 T4 持久化超时版本的节点错误
+        if: failure()
+        run: |
+          [[ -f t4.log ]] || exit 0
+          # 后续用例可能继续跑几分钟，按 KB 和版本筛选，避免只看到最后一次故障注入。
+          sed -nE 's/.*AwaitVersion\(DATA_DURABLE\) for (kb-[a-f0-9]+) v([0-9]+) on .*/\1 \2/p' t4.log |
+          sort -u | while read -r kb version; do
+            for node in stratum-node-{control,storage}{1,2,3}; do
+              echo "::group::$node $kb v$version"
+              docker logs "$node" 2>&1 |
+                jq -Rrc --arg kb "$kb" --argjson version "$version" '
+                  fromjson? | objects
+                  | select(.kb_id == $kb)
+                  | select(.version_id == $version or (.version_id == 0 and .entry_type != null))
+                  | select(.level == "warn" or .level == "error")
+                  | {ts, caller, msg, version_id, entry_type, candidate, replica, error}
+                ' | head -c 16384 || true
+              echo
+              echo "::endgroup::"
+            done
+          done
+
       - name: 清理集群
         if: always()
         run: scripts/cluster.sh --topology two-tier down

@@ -143,7 +143,9 @@ func awaitDataDurable(t *testing.T, ctx context.Context, addr, kbID string, vers
 	// plain "not yet".
 	waitCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	deadline := time.Now().Add(timeout)
+	deadline, _ := waitCtx.Deadline()
+	lastStage := "no response"
+	var dataMissing bool
 	for {
 		// A short window per call, re-asked in a loop: AwaitVersion's contract is
 		// that running out of window is an ANSWER, not an error ("not yet" is not a
@@ -170,8 +172,9 @@ func awaitDataDurable(t *testing.T, ctx context.Context, addr, kbID string, vers
 				time.Sleep(200 * time.Millisecond)
 				continue
 			}
-			t.Fatalf("AwaitVersion(DATA_DURABLE) for %s v%d on %s: %v", kbID, versionID, addr, err)
+			t.Fatalf("AwaitVersion(DATA_DURABLE) for %s v%d on %s: %v (last stage %s, data_missing=%t)", kbID, versionID, addr, err, lastStage, dataMissing)
 		}
+		lastStage, dataMissing = resp.GetStage(), resp.GetDataMissing()
 		switch resp.GetStage() {
 		case service.StageDataDurable, service.StageIndexReady:
 			return
@@ -179,8 +182,8 @@ func awaitDataDurable(t *testing.T, ctx context.Context, addr, kbID string, vers
 			t.Fatalf("version %d entered terminal stage %s before reaching DATA_DURABLE", versionID, resp.GetStage())
 		}
 		if !time.Now().Before(deadline) {
-			t.Fatalf("version %d never settled its data within %s (last stage %s) before its index was requested",
-				versionID, timeout, resp.GetStage())
+			t.Fatalf("AwaitVersion(DATA_DURABLE) for %s v%d on %s: timed out after %s (last stage %s, data_missing=%t)",
+				kbID, versionID, addr, timeout, lastStage, dataMissing)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
