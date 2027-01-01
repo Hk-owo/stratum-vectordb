@@ -215,19 +215,11 @@ type appConfig struct {
 	// IndexManager's default, 1.0 disables the check.
 	IndexAppendMaxDeadRatio float64
 
-	// IndexGCRatioThreshold is the dead-vector share above which a §8.6(d)
-	// SCANNER reports an active version as a collection candidate
-	// (index_manager.gc_ratio_threshold); <= 0 means the IndexManager's default.
-	//
-	// Separate knob from IndexAppendMaxDeadRatio on purpose — one decides whether a
-	// BUILD may start from an artifact, the other whether a SEALED artifact is worth
-	// reopening (which takes the version out of service here for a moment). Their
-	// defaults happen to be equal today, and that is a known wart rather than a
-	// decision: with both at the same value §8.6(c) rebuilds exactly when §8.6(d)
-	// starts caring, so (d) never observes a candidate. Exposing the knob is what
-	// lets a deployment separate them without a code change; the value itself waits
-	// for deployment data (docs/未实施/known-gaps.md §G).
-	IndexGCRatioThreshold float64
+	// IndexCompactRatioThreshold is the dead-vector share above which the §8.6(d)
+	// compactor reports an active version as a compaction candidate
+	// (index_manager.compact_ratio_threshold, legacy alias gc_ratio_threshold);
+	// <= 0 means the IndexManager's default.
+	IndexCompactRatioThreshold float64
 
 	// IndexMaxCodebookDriftRatio / IndexMaxCodebookAppends are §3's two triggers
 	// for retiring a stale quantizer codebook
@@ -243,13 +235,12 @@ type appConfig struct {
 	// the IndexManager's default, NEGATIVE removes the floor.
 	IndexMinCodebookBaselineVectors int64
 
-	// IndexGCEnabled turns on §8.6(d) collection (index_manager.gc_enabled). ON by
-	// default since 2026-10: the scanner always runs and only reports, and the
-	// collection itself is gated by serving_replica_min (other replicas must be
-	// serving that version, so the version stays answerable while this node steps
-	// out) and by gc_ratio_threshold (how much dead weight is enough). Set
-	// `gc_enabled: false` to go back to report-only.
-	IndexGCEnabled bool
+	// IndexCompactEnabled turns on §8.6(d) compaction (index_manager.compact_enabled,
+	// legacy alias gc_enabled). ON by default since 2026-10: the scanner always runs
+	// and only reports, and compaction itself is gated by serving_replica_min and
+	// compact_ratio_threshold. Set `compact_enabled: false` (or `gc_enabled: false`)
+	// to go back to report-only.
+	IndexCompactEnabled bool
 
 	// ReconcileDeletedVersions reclaims this node's leftovers of DELETED versions
 	// (reconcile.deleted_versions) — the half of docs/未实施/known-gaps.md §B that the
@@ -313,11 +304,11 @@ type appConfig struct {
 	// (index_manager.serving_replica_min); <= 0 means the IndexManager's default.
 	IndexServingReplicaMin int
 
-	// IndexGCGraphRebuildRatio is the dead-share bar for rebuilding a graphed
+	// IndexCompactGraphRebuildRatio is the dead-share bar for rebuilding a graphed
 	// artifact (index_manager.graph_rebuild_ratio); <= 0 means the IndexManager's
 	// default. Much higher than IndexAppendMaxDeadRatio on purpose: a rebuild
 	// costs the whole graph.
-	IndexGCGraphRebuildRatio float64
+	IndexCompactGraphRebuildRatio float64
 
 	// LagCatchup configures the background catch-up that turns the chain tail the
 	// control leader reports into an occasional recovery
@@ -333,12 +324,11 @@ type appConfig struct {
 	LagCatchupJitterMS         int
 	LagCatchupMaxConcurrentKBs int
 
-	// IndexGCSweepInterval is how often the §8.6(d) scanner re-estimates the dead
-	// share (index_manager.gc_sweep_interval_ms); <= 0 means the IndexManager's
-	// default, negative disables the scanner. Shortening it is cheap — a scan only
-	// reads local state — but collection candidates are only ever produced by a
-	// scan, so disabling the scanner disables collection too.
-	IndexGCSweepInterval time.Duration
+	// IndexCompactSweepInterval is how often the §8.6(d) compactor re-estimates the
+	// dead share (index_manager.compact_sweep_interval_ms, legacy alias
+	// gc_sweep_interval_ms); <= 0 means the IndexManager's default, negative disables
+	// the compactor scanner.
+	IndexCompactSweepInterval time.Duration
 
 	// IndexBuildConcurrency is how many index builds may run at once
 	// (index_manager.build_concurrency); <= 0 means the IndexManager's default (the
@@ -647,9 +637,11 @@ type fileConfig struct {
 		// the default (30 minutes); negative disables the sweeper.
 		BuildAbandonTimeoutMS int     `yaml:"build_abandon_timeout_ms"`
 		AppendMaxDeadRatio    float64 `yaml:"append_max_dead_ratio"`
-		// §8.6(d) scanner threshold. 0 = unset, which leaves the IndexManager's
-		// own default in place (the same reading as append_max_dead_ratio above).
-		GCRatioThreshold float64 `yaml:"gc_ratio_threshold"`
+		// §8.6(d) compactor threshold. 0 = unset, which leaves the IndexManager's
+		// own default in place. compact_ratio_threshold is canonical; gc_ratio_threshold
+		// is kept as a backward-compatible alias.
+		CompactRatioThreshold float64 `yaml:"compact_ratio_threshold"`
+		GCRatioThreshold      float64 `yaml:"gc_ratio_threshold"`
 		// §3 codebook refresh. Either trigger fires and the build rebuilds from
 		// scratch instead of appending, which is the only way to retrain the
 		// SQ8 ranges or IVF centroids.
@@ -658,26 +650,23 @@ type fileConfig struct {
 		// MinBaselineVectors is the baseline size below which the drift ratio is
 		// ignored, so a tiny KB does not rebuild on every version.
 		MinBaselineVectors int64 `yaml:"min_codebook_baseline_vectors"`
-		// §8.6(d) collection. The scanner always runs (it only reads); GCEnabled
-		// additionally lets it rewrite a SERVING artifact.
-		//
-		// A pointer so "absent" and "false" are distinguishable: absent takes the
-		// default, which is ON since 2026-10 (collection is gated by
-		// serving_replica_min and only fires when the dead share clears
-		// gc_ratio_threshold — see DefaultGCRatioThreshold). Write `false`
-		// explicitly for the pre-2026-10 report-only behaviour.
-		GCEnabled *bool `yaml:"gc_enabled"`
+		// §8.6(d) compaction. compact_enabled is canonical; gc_enabled is kept as a
+		// backward-compatible alias. Both are pointers so absent keeps the default (ON)
+		// while explicit `false` restores report-only behaviour.
+		CompactEnabled *bool `yaml:"compact_enabled"`
+		GCEnabled      *bool `yaml:"gc_enabled"`
 		// ServingReplicaMin is how many other replicas must be serving before this
-		// node steps out to collect (§8.6(d)). <= 0 takes the default (2).
+		// node steps out to compact (§8.6(d)). <= 0 takes the default.
 		ServingReplicaMin int `yaml:"serving_replica_min"`
 		// GraphRebuildRatio is the dead-share bar for rebuilding a graphed
 		// artifact, which costs the whole graph. <= 0 takes the default (0.5),
 		// deliberately far above append_max_dead_ratio.
 		GraphRebuildRatio float64 `yaml:"graph_rebuild_ratio"`
-		// GCSweepIntervalMS is how often the scanner re-estimates. <= 0 takes the
-		// default (10 minutes); negative disables the scanner (and with it
-		// collection — nothing would ever produce a candidate).
-		GCSweepIntervalMS int `yaml:"gc_sweep_interval_ms"`
+		// CompactSweepIntervalMS is how often the compactor scanner re-estimates.
+		// <= 0 takes the default (10 minutes); negative disables the scanner.
+		// gc_sweep_interval_ms is kept as a backward-compatible alias.
+		CompactSweepIntervalMS int `yaml:"compact_sweep_interval_ms"`
+		GCSweepIntervalMS      int `yaml:"gc_sweep_interval_ms"`
 		// BuildConcurrency is how many index builds may run at once. <= 0 takes the
 		// IndexManager's default (the CPU count).
 		//
@@ -982,8 +971,10 @@ func loadConfig(path string) (appConfig, error) {
 	if fc.IndexManager.AppendMaxDeadRatio != 0 {
 		cfg.IndexAppendMaxDeadRatio = fc.IndexManager.AppendMaxDeadRatio
 	}
-	if fc.IndexManager.GCRatioThreshold != 0 {
-		cfg.IndexGCRatioThreshold = fc.IndexManager.GCRatioThreshold
+	if fc.IndexManager.CompactRatioThreshold != 0 {
+		cfg.IndexCompactRatioThreshold = fc.IndexManager.CompactRatioThreshold
+	} else if fc.IndexManager.GCRatioThreshold != 0 {
+		cfg.IndexCompactRatioThreshold = fc.IndexManager.GCRatioThreshold
 	}
 	// §3 codebook refresh. 0 means "unset" for both (neither default is 0), so
 	// the != 0 guard reads correctly here too.
@@ -1000,8 +991,10 @@ func loadConfig(path string) (appConfig, error) {
 	// 2026-10) while an explicit `false` still turns collection off. A plain bool
 	// cannot tell those two apart, and its zero value would silently disable the
 	// default for every config file that predates the change.
-	if fc.IndexManager.GCEnabled != nil {
-		cfg.IndexGCEnabled = *fc.IndexManager.GCEnabled
+	if fc.IndexManager.CompactEnabled != nil {
+		cfg.IndexCompactEnabled = *fc.IndexManager.CompactEnabled
+	} else if fc.IndexManager.GCEnabled != nil {
+		cfg.IndexCompactEnabled = *fc.IndexManager.GCEnabled
 	}
 	cfg.ReconcileDeletedVersions = fc.Reconcile.DeletedVersions
 	cfg.ReconcileDeletedVersionsPeriodic = fc.Reconcile.DeletedVersionsPeriodic
@@ -1017,12 +1010,14 @@ func loadConfig(path string) (appConfig, error) {
 		cfg.IndexServingReplicaMin = fc.IndexManager.ServingReplicaMin
 	}
 	if fc.IndexManager.GraphRebuildRatio != 0 {
-		cfg.IndexGCGraphRebuildRatio = fc.IndexManager.GraphRebuildRatio
+		cfg.IndexCompactGraphRebuildRatio = fc.IndexManager.GraphRebuildRatio
 	}
 	// Negative is meaningful here (disable the scanner), so this one is applied
-	// whenever it is set rather than guarded by != 0.
-	if fc.IndexManager.GCSweepIntervalMS != 0 {
-		cfg.IndexGCSweepInterval = time.Duration(fc.IndexManager.GCSweepIntervalMS) * time.Millisecond
+	// whenever it is set rather than guarded by > 0.
+	if fc.IndexManager.CompactSweepIntervalMS != 0 {
+		cfg.IndexCompactSweepInterval = time.Duration(fc.IndexManager.CompactSweepIntervalMS) * time.Millisecond
+	} else if fc.IndexManager.GCSweepIntervalMS != 0 {
+		cfg.IndexCompactSweepInterval = time.Duration(fc.IndexManager.GCSweepIntervalMS) * time.Millisecond
 	}
 	if fc.IndexManager.BuildConcurrency != 0 {
 		cfg.IndexBuildConcurrency = fc.IndexManager.BuildConcurrency
@@ -1226,7 +1221,7 @@ func defaultConfig() appConfig {
 		// bother. The scanner always runs and reports regardless, so a node that
 		// turns collection off still says when it would have been worth it. Write
 		// `gc_enabled: false` for the pre-2026-10 behaviour.
-		IndexGCEnabled:           true,
+		IndexCompactEnabled:      true,
 		ReconcileDeletedVersions: true,
 		// On by default too — see the field comments for why this pair differs from
 		// every other irreversibility switch in this file.
@@ -1235,8 +1230,8 @@ func defaultConfig() appConfig {
 		// 0 => the plane's default interval (5 minutes).
 		ReconcileDeletedVersionsIntervalS: 0,
 		IndexServingReplicaMin:            0,
-		IndexGCGraphRebuildRatio:          0,
-		IndexGCSweepInterval:              0,
+		IndexCompactGraphRebuildRatio:     0,
+		IndexCompactSweepInterval:         0,
 		IndexBuildConcurrency:             0,
 
 		WriteMaxRetries:   3,

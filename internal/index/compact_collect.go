@@ -33,12 +33,12 @@ type ReplicaCounter interface {
 	IndexReadyReplicaCount(ctx context.Context, kbID string, versionID int64, except int64) (int, error)
 }
 
-// WithGCReplicaCounter wires the serving-replica lookup and this node's identity.
+// WithCompactorReplicaCounter wires the serving-replica lookup and this node's identity.
 //
 // nodeID matters because the question is "how many OTHERS are serving": a node
 // about to step out must not count itself among the servers still up. A nil
 // counter or a zero nodeID leaves collection off.
-func WithGCReplicaCounter(counter ReplicaCounter, nodeID int64) IndexManagerOption {
+func WithCompactorReplicaCounter(counter ReplicaCounter, nodeID int64) IndexManagerOption {
 	return func(im *IndexManagerImpl) {
 		im.replicaCounter = counter
 		if nodeID != 0 {
@@ -70,9 +70,9 @@ func (im *IndexManagerImpl) setMaintenance(key indexKey, active bool) bool {
 	return true
 }
 
-// collectCandidates turns scan candidates into collections, one at a time, each
+// compactCandidates turns scan candidates into collections, one at a time, each
 // gated on the control layer's answer about remaining service capacity.
-func (im *IndexManagerImpl) collectCandidates(ctx context.Context, candidates []gcCandidate) {
+func (im *IndexManagerImpl) compactCandidates(ctx context.Context, candidates []compactCandidate) {
 	guarded, release, guardErr := im.serviceLease.Load().Enter(ctx)
 	if guardErr != nil {
 		return
@@ -80,7 +80,7 @@ func (im *IndexManagerImpl) collectCandidates(ctx context.Context, candidates []
 	defer release()
 	ctx = guarded
 
-	if !im.cfg.GCEnabled || len(candidates) == 0 {
+	if !im.cfg.CompactEnabled || len(candidates) == 0 {
 		return
 	}
 	im.mu.Lock()
@@ -121,8 +121,8 @@ func (im *IndexManagerImpl) collectCandidates(ctx context.Context, candidates []
 			// Recorded, not just logged (§8.6(d)): if every replica is needed, this
 			// condition never clears on its own, and "the dead weight is permanent
 			// because the deployment has no slack" is something an operator has to
-			// be able to see — see BlockedCollections → GetSystemStatus.
-			im.noteGCBlocked(indexKey{c.KBID, c.VersionID}, c.DeadShare, others, minimum)
+			// be able to see — see BlockedCompactions → GetSystemStatus.
+			im.noteCompactBlocked(indexKey{c.KBID, c.VersionID}, c.DeadShare, others, minimum)
 			continue
 		}
 
@@ -169,17 +169,17 @@ func (im *IndexManagerImpl) collectCandidates(ctx context.Context, candidates []
 		// Collected, so whatever blocked this version before no longer describes
 		// it. Clearing here (and only here, on success) is what makes the report
 		// mean "stuck now" rather than "was stuck once".
-		im.clearGCBlocked(indexKey{c.KBID, c.VersionID})
+		im.clearCompactBlocked(indexKey{c.KBID, c.VersionID})
 		im.notifyArtifactRewritten(c.KBID, c.VersionID, ctx)
 	}
 }
 
 // graphRebuildRatio is the dead-share bar for rebuilding a graphed artifact.
 func (im *IndexManagerImpl) graphRebuildRatio() float64 {
-	if im.cfg.GCGraphRebuildRatio > 0 {
-		return im.cfg.GCGraphRebuildRatio
+	if im.cfg.CompactGraphRebuildRatio > 0 {
+		return im.cfg.CompactGraphRebuildRatio
 	}
-	return DefaultGCGraphRebuildRatio
+	return DefaultCompactGraphRebuildRatio
 }
 
 // rebuildGraphed rebuilds a plain HNSW artifact from the current document set.
@@ -224,23 +224,23 @@ func (im *IndexManagerImpl) rebuildGraphed(ctx context.Context, kbID string, ver
 	return nil
 }
 
-// gcBlockedState is what this node remembers about a version whose collection is
+// compactBlockedState is what this node remembers about a version whose collection is
 // stuck behind the service-capacity check.
-type gcBlockedState struct {
+type compactBlockedState struct {
 	deadShare float64
 	others    int
 	minimum   int
 	since     time.Time
 }
 
-// GCPressure is one version whose §8.6(d) collection is blocked: its artifact
+// CompactPressure is one version whose §8.6(d) collection is blocked: its artifact
 // carries more dead weight than the ratio allows, and too few other replicas are
 // serving it for this node to step out and collect.
 //
 // Reported, never acted on. The condition is a configuration problem
 // (IndexServingReplicaMin leaves no slack), the data is intact, and the version is
 // queryable — the only thing wrong is that the dead weight cannot be reclaimed.
-type GCPressure struct {
+type CompactPressure struct {
 	KBID            string
 	VersionID       int64
 	DeadShare       float64
@@ -252,21 +252,21 @@ type GCPressure struct {
 	Since time.Time
 }
 
-// noteGCBlocked records that a version's collection is blocked.
+// noteCompactBlocked records that a version's collection is blocked.
 //
 // The first sighting is kept as `since`: refreshing it on every pass would make a
 // long-standing problem look perpetually new, which is the opposite of what this
 // signal is for.
-func (im *IndexManagerImpl) noteGCBlocked(key indexKey, deadShare float64, others, minimum int) {
+func (im *IndexManagerImpl) noteCompactBlocked(key indexKey, deadShare float64, others, minimum int) {
 	im.mu.Lock()
 	defer im.mu.Unlock()
-	if existing, ok := im.gcBlocked[key]; ok {
+	if existing, ok := im.compactBlocked[key]; ok {
 		existing.deadShare = deadShare
 		existing.others = others
 		existing.minimum = minimum
 		return
 	}
-	im.gcBlocked[key] = &gcBlockedState{
+	im.compactBlocked[key] = &compactBlockedState{
 		deadShare: deadShare,
 		others:    others,
 		minimum:   minimum,
@@ -274,28 +274,28 @@ func (im *IndexManagerImpl) noteGCBlocked(key indexKey, deadShare float64, other
 	}
 }
 
-// clearGCBlocked forgets a version's blocked state — called when a collection
+// clearCompactBlocked forgets a version's blocked state — called when a collection
 // actually succeeds, because the condition described by the record has ended.
-func (im *IndexManagerImpl) clearGCBlocked(key indexKey) {
+func (im *IndexManagerImpl) clearCompactBlocked(key indexKey) {
 	im.mu.Lock()
 	defer im.mu.Unlock()
-	delete(im.gcBlocked, key)
+	delete(im.compactBlocked, key)
 }
 
-// BlockedCollections reports the versions whose §8.6(d) collection is stuck.
+// BlockedCompactions reports the versions whose §8.6(d) collection is stuck.
 //
 // Sorted by (kb, version) so repeated status calls produce the same order: an
 // alerting surface that reshuffles itself between calls is harder to read than one
 // that does not. Nil when nothing is blocked, which is the normal state.
-func (im *IndexManagerImpl) BlockedCollections() []GCPressure {
+func (im *IndexManagerImpl) BlockedCompactions() []CompactPressure {
 	im.mu.Lock()
 	defer im.mu.Unlock()
-	if len(im.gcBlocked) == 0 {
+	if len(im.compactBlocked) == 0 {
 		return nil
 	}
-	out := make([]GCPressure, 0, len(im.gcBlocked))
-	for key, state := range im.gcBlocked {
-		out = append(out, GCPressure{
+	out := make([]CompactPressure, 0, len(im.compactBlocked))
+	for key, state := range im.compactBlocked {
+		out = append(out, CompactPressure{
 			KBID:            key.kbID,
 			VersionID:       key.versionID,
 			DeadShare:       state.deadShare,

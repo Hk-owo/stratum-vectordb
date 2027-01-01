@@ -95,7 +95,7 @@ func TestGCScan_ReportsAnActiveVersionCarryingDeadWeight(t *testing.T) {
 
 	im := newGCManager(t, dir, map[int64][]string{7: all[:5]}, map[string]int64{"kb-1": 7})
 
-	got := im.scanGCCandidates(context.Background())
+	got := im.scanCompactCandidates(context.Background())
 	if len(got) != 1 {
 		t.Fatalf("candidates = %v, want exactly one (kb-1 v7)", got)
 	}
@@ -120,7 +120,7 @@ func TestGCScan_LeavesVersionsAtOrBelowTheThreshold(t *testing.T) {
 	// 9 of 10 still live: 0.1 dead, below the default 0.2.
 	im := newGCManager(t, dir, map[int64][]string{7: all[:9]}, map[string]int64{"kb-1": 7})
 
-	if got := im.scanGCCandidates(context.Background()); len(got) != 0 {
+	if got := im.scanCompactCandidates(context.Background()); len(got) != 0 {
 		t.Fatalf("candidates = %v, want none (dead share is below the threshold)", got)
 	}
 }
@@ -143,7 +143,7 @@ func TestGCScan_CoversOnlyActiveVersions(t *testing.T) {
 		map[string]int64{"kb-1": 7},             // only v7 is active
 	)
 
-	got := im.scanGCCandidates(context.Background())
+	got := im.scanCompactCandidates(context.Background())
 	if len(got) != 1 || got[0].VersionID != 7 {
 		t.Fatalf("candidates = %v, want only the active version 7", got)
 	}
@@ -164,7 +164,7 @@ func TestGCScan_SkipsUnsealedArtifacts(t *testing.T) {
 
 	im := newGCManager(t, dir, map[int64][]string{7: nil}, map[string]int64{"kb-1": 7})
 
-	if got := im.scanGCCandidates(context.Background()); len(got) != 0 {
+	if got := im.scanCompactCandidates(context.Background()); len(got) != 0 {
 		t.Fatalf("candidates = %v, want none (an unsealed artifact is §8.8's business)", got)
 	}
 }
@@ -179,13 +179,13 @@ func TestGCScan_IsANoOpWithoutAProviderOrPersistence(t *testing.T) {
 
 	// No provider: nothing to scan, even though the artifact is right there.
 	noProvider := newGCManager(t, dir, map[int64][]string{7: nil}, nil)
-	if got := noProvider.scanGCCandidates(context.Background()); len(got) != 0 {
+	if got := noProvider.scanCompactCandidates(context.Background()); len(got) != 0 {
 		t.Fatalf("candidates = %v, want none without an active-version provider", got)
 	}
 
 	// No data dir: no artifact to look at.
 	noDir := newGCManager(t, "", map[int64][]string{7: nil}, map[string]int64{"kb-1": 7})
-	if got := noDir.scanGCCandidates(context.Background()); len(got) != 0 {
+	if got := noDir.scanCompactCandidates(context.Background()); len(got) != 0 {
 		t.Fatalf("candidates = %v, want none without persistence", got)
 	}
 }
@@ -197,37 +197,37 @@ func TestGCScan_StartStop(t *testing.T) {
 	im := newGCManager(t, dir, map[int64][]string{}, map[string]int64{})
 
 	disabled := NewIndexManager(IndexManagerConfig{
-		LRUCapacity:     4,
-		LoadWaitTimeout: time.Second,
-		IndexDataDir:    dir,
-		GCSweepInterval: -1,
+		LRUCapacity:          4,
+		LoadWaitTimeout:      time.Second,
+		IndexDataDir:         dir,
+		CompactSweepInterval: -1,
 	},
 		WithLogger(zap.NewNop()),
 		WithActiveVersionsProvider(func(context.Context) (map[string]int64, error) { return nil, nil }),
 	)
-	disabled.StartGCScanner()
+	disabled.StartCompactor()
 	disabled.mu.Lock()
-	running := disabled.gcCancel != nil
+	running := disabled.compactCancel != nil
 	disabled.mu.Unlock()
 	if running {
 		t.Error("a negative interval must leave the scanner off")
 	}
 	disabled.Close()
 
-	im.StartGCScanner()
-	im.StartGCScanner() // idempotent
+	im.StartCompactor()
+	im.StartCompactor() // idempotent
 	im.mu.Lock()
-	running = im.gcCancel != nil
+	running = im.compactCancel != nil
 	im.mu.Unlock()
 	if !running {
-		t.Fatal("the scanner must be running after StartGCScanner")
+		t.Fatal("the scanner must be running after StartCompactor")
 	}
-	im.StopGCScanner()
+	im.StopCompactor()
 	im.mu.Lock()
-	running = im.gcCancel != nil
+	running = im.compactCancel != nil
 	im.mu.Unlock()
 	if running {
-		t.Error("StopGCScanner must leave the scanner off")
+		t.Error("StopCompactor must leave the scanner off")
 	}
 	im.Close()
 }
@@ -278,7 +278,7 @@ func TestGCScan_ReportsAChainTailThatNothingServes(t *testing.T) {
 		}),
 	)
 
-	got := im.scanGCCandidates(context.Background())
+	got := im.scanCompactCandidates(context.Background())
 	if len(got) != 1 || got[0].VersionID != 7 {
 		t.Fatalf("candidates = %v, want exactly kb-1 v7 from the chain tail", got)
 	}
@@ -305,7 +305,7 @@ func TestGCScan_ExaminesAVersionNamedByBothSourcesOnce(t *testing.T) {
 		}),
 	)
 
-	got := im.scanGCCandidates(context.Background())
+	got := im.scanCompactCandidates(context.Background())
 	if len(got) != 1 {
 		t.Fatalf("candidates = %v, want one: the two sources named the same version", got)
 	}

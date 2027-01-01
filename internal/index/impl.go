@@ -180,21 +180,21 @@ type IndexManagerConfig struct {
 	// DefaultMinCodebookBaselineVectors; NEGATIVE removes the floor.
 	MinCodebookBaselineVectors int64
 
-	// GCRatioThreshold is the dead-vector share above which an ACTIVE version
+	// CompactRatioThreshold is the dead-vector share above which an ACTIVE version
 	// becomes a §8.6(d) cleanup candidate. It is a separate knob from
 	// AppendMaxDeadRatio on purpose: that one decides whether a BUILD may start
 	// from an artifact, while this one decides whether a SEALED artifact is
 	// worth reopening — a different trade, because reopening takes the version
 	// out of service on this node for a moment. <= 0 means
-	// DefaultGCRatioThreshold.
-	GCRatioThreshold float64
+	// DefaultCompactRatioThreshold.
+	CompactRatioThreshold float64
 
-	// GCSweepInterval is how often the §8.6(d) scanner re-estimates the dead
-	// share of the active versions. Zero means DefaultGCSweepInterval;
+	// CompactSweepInterval is how often the §8.6(d) scanner re-estimates the dead
+	// share of the active versions. Zero means DefaultCompactSweepInterval;
 	// negative disables the scanner.
-	GCSweepInterval time.Duration
+	CompactSweepInterval time.Duration
 
-	// GCEnabled turns the §8.6(d) scanner from a REPORT into an ACTOR: the
+	// CompactEnabled turns the §8.6(d) scanner from a REPORT into an ACTOR: the
 	// candidates it finds are then actually collected (reopen the sealed
 	// artifact, drop the dead vectors, reseal).
 	//
@@ -204,7 +204,7 @@ type IndexManagerConfig struct {
 	// while this node steps out), and gc_ratio_threshold requires enough dead
 	// weight to make the rewrite worth it. Deployments that want the pre-2026-10
 	// behaviour set `gc_enabled: false` in the config file.
-	GCEnabled bool
+	CompactEnabled bool
 
 	// IndexServingReplicaMin is how many OTHER replicas must be serving the
 	// version's index before this node may take itself out of service to collect
@@ -224,10 +224,10 @@ type IndexManagerConfig struct {
 	// would leave anyone behind.
 	NodeID int64
 
-	// GCGraphRebuildRatio is the dead-vector share at which a GRAPHED active
+	// CompactGraphRebuildRatio is the dead-vector share at which a GRAPHED active
 	// version is worth a full rebuild (§8.6(d)).
 	//
-	// Higher than GCRatioThreshold on purpose, because the two operations are not
+	// Higher than CompactRatioThreshold on purpose, because the two operations are not
 	// comparable in cost: a graph-free artifact is reopened and edited, while a
 	// graphed one has to be built from scratch — faiss cannot remove from HNSW, so
 	// the entire graph is thrown away and rebuilt from the current document set.
@@ -237,8 +237,8 @@ type IndexManagerConfig struct {
 	// weight has been edited (and served) for a while, and the dead share is
 	// unlikely to shrink; a version that just got a heavy deletion is better left
 	// alone, because the next version will replace it and start clean. <= 0 means
-	// DefaultGCGraphRebuildRatio.
-	GCGraphRebuildRatio float64
+	// DefaultCompactGraphRebuildRatio.
+	CompactGraphRebuildRatio float64
 
 	// BuildConcurrency is how many index builds may run at once. <= 0 means
 	// defaultBuildConcurrency() (the CPU count).
@@ -283,12 +283,12 @@ type IndexManagerConfig struct {
 // exactly that; raise it for a deployment that wants more slack while rotating.
 const DefaultIndexServingReplicaMin = 1
 
-// DefaultGCGraphRebuildRatio is the placeholder for GCGraphRebuildRatio (§8.6(d)):
+// DefaultCompactGraphRebuildRatio is the placeholder for CompactGraphRebuildRatio (§8.6(d)):
 // half the artifact's vectors are dead before it is worth rebuilding a graph from
-// scratch. Deliberately much higher than DefaultGCRatioThreshold — a rebuild costs
+// scratch. Deliberately much higher than DefaultCompactRatioThreshold — a rebuild costs
 // the whole graph, so it should only be spent on a version that is clearly not
 // about to be replaced.
-const DefaultGCGraphRebuildRatio = 0.5
+const DefaultCompactGraphRebuildRatio = 0.5
 
 // DefaultBuildAbandonTimeout is how long a half-built artifact may sit before
 // the sweeper reclaims it. The placeholder comes from §6.3: the known target is
@@ -463,10 +463,10 @@ type IndexManagerImpl struct {
 	// Optional: unwired means "active versions only", the pre-existing behaviour.
 	chainTailVersions func(ctx context.Context) (map[string]int64, error)
 
-	// gcCancel/gcWG govern the §8.6(d) background scanner. gcCancel is nil
+	// compactCancel/compactWG govern the §8.6(d) background scanner. compactCancel is nil
 	// while it is off.
-	gcCancel context.CancelFunc
-	gcWG     sync.WaitGroup
+	compactCancel context.CancelFunc
+	compactWG     sync.WaitGroup
 
 	// buildPool bounds how many index builds run at once and decides which one runs
 	// next (interactive before backfill). It replaces the previous
@@ -496,13 +496,13 @@ type IndexManagerImpl struct {
 	// whole point of the rolling scheme. Guarded by mu.
 	maintenance map[indexKey]bool
 
-	// gcBlocked holds the versions whose §8.6(d) collection is stuck behind the
+	// compactBlocked holds the versions whose §8.6(d) collection is stuck behind the
 	// service-capacity check: the artifact carries too much dead weight, and too
 	// few other replicas are serving it for this node to step out. It exists to
-	// be REPORTED (BlockedCollections → GetSystemStatus) rather than acted on —
+	// be REPORTED (BlockedCompactions → GetSystemStatus) rather than acted on —
 	// the condition is a configuration problem, and §8.6(d) is explicit that it
 	// must not be endured in silence. Guarded by mu.
-	gcBlocked map[indexKey]*gcBlockedState
+	compactBlocked map[indexKey]*compactBlockedState
 
 	// deletedKBs / deletedVersions are tombstones set by knowledge-base
 	// deletion (DeleteFilesByKB) and version deletion (Discard). They
@@ -633,7 +633,7 @@ func NewIndexManager(cfg IndexManagerConfig, opts ...IndexManagerOption) *IndexM
 		deletedKBs:      make(map[string]bool),
 		deletedVersions: make(map[indexKey]bool),
 		maintenance:     make(map[indexKey]bool),
-		gcBlocked:       make(map[indexKey]*gcBlockedState),
+		compactBlocked:  make(map[indexKey]*compactBlockedState),
 		logger:          zap.NewNop(),
 	}
 	im.cond = sync.NewCond(&im.mu)
@@ -686,7 +686,7 @@ func (im *IndexManagerImpl) buildLogger() *zap.Logger {
 // also stops the background sweeps this node runs.
 func (im *IndexManagerImpl) Close() error {
 	im.StopAbandonSweeper()
-	im.StopGCScanner()
+	im.StopCompactor()
 	// The build pool FIRST, and before the connection: a build holds the vecstore
 	// client for its whole Build → AddChunks → Save sequence, so closing the
 	// connection under it turns an orderly shutdown into a burst of failures — and
