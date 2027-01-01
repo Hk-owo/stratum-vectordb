@@ -33,14 +33,14 @@ import (
 // artifact hold, and how many does the current document set justify?
 
 const (
-	// DefaultGCSweepInterval is how often the scanner re-estimates. Slow on
+	// DefaultCompactSweepInterval is how often the scanner re-estimates. Slow on
 	// purpose: the thing it looks for only changes when documents are deleted,
 	// and the action it feeds (reopening an artifact) is expensive enough that
 	// acting on a stale estimate is worse than acting late. §8.6(d) explicitly
 	// allows this to be imprecise.
-	DefaultGCSweepInterval = 10 * time.Minute
+	DefaultCompactSweepInterval = 10 * time.Minute
 
-	// DefaultGCRatioThreshold is the dead share above which an active version is
+	// DefaultCompactRatioThreshold is the dead share above which an active version is
 	// reported as a cleanup candidate.
 	//
 	// Deliberately ABOVE DefaultAppendMaxDeadRatio (0.3 vs 0.2) as of 2026-10: at
@@ -50,7 +50,7 @@ const (
 	// different questions — may a build start from this artifact, vs is a SEALED
 	// artifact worth reopening — but the collection bar has to sit higher for the
 	// second question to ever be asked.
-	DefaultGCRatioThreshold = 0.3
+	DefaultCompactRatioThreshold = 0.3
 
 	// chunkIDLength is the length of a content-addressed chunk id: SHA-256 in
 	// hex (internal/splitter), which is what the index sidecar records.
@@ -84,15 +84,15 @@ func WithChainTailVersionsProvider(fn func(ctx context.Context) (map[string]int6
 	return func(im *IndexManagerImpl) { im.chainTailVersions = fn }
 }
 
-// StartGCScanner starts the background scan. Like the §8.8 artifact sweeper, it
+// StartCompactor starts the background scan. Like the §8.8 artifact sweeper, it
 // is local and passive: it reads this node's own disk
 // and reports, taking no part in consensus and talking to no peer.
 //
-// A negative GCSweepInterval disables it; <= 0 takes the default. It is a no-op
+// A negative CompactSweepInterval disables it; <= 0 takes the default. It is a no-op
 // when BOTH target providers are unwired (there is nothing to scan) or when
 // persistence is unconfigured (there is no artifact).
-func (im *IndexManagerImpl) StartGCScanner() {
-	if im.cfg.GCSweepInterval < 0 || im.cfg.IndexDataDir == "" {
+func (im *IndexManagerImpl) StartCompactor() {
+	if im.cfg.CompactSweepInterval < 0 || im.cfg.IndexDataDir == "" {
 		return
 	}
 	im.mu.Lock()
@@ -100,21 +100,21 @@ func (im *IndexManagerImpl) StartGCScanner() {
 		im.mu.Unlock()
 		return
 	}
-	if im.gcCancel != nil {
+	if im.compactCancel != nil {
 		im.mu.Unlock()
 		return // already running
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	im.gcCancel = cancel
+	im.compactCancel = cancel
 	im.mu.Unlock()
 
-	interval := im.cfg.GCSweepInterval
+	interval := im.cfg.CompactSweepInterval
 	if interval <= 0 {
-		interval = DefaultGCSweepInterval
+		interval = DefaultCompactSweepInterval
 	}
-	im.gcWG.Add(1)
+	im.compactWG.Add(1)
 	go func() {
-		defer im.gcWG.Done()
+		defer im.compactWG.Done()
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -127,30 +127,30 @@ func (im *IndexManagerImpl) StartGCScanner() {
 				// the collection is what acts — only when it is enabled and only
 				// after the control layer says enough replicas would remain serving
 				// (§8.6(d)).
-				im.collectCandidates(ctx, im.scanGCCandidates(ctx))
+				im.compactCandidates(ctx, im.scanCompactCandidates(ctx))
 			}
 		}
 	}()
 }
 
-// StopGCScanner stops the scanner and waits for the running scan to return.
+// StopCompactor stops the scanner and waits for the running scan to return.
 // Safe to call when it was never started.
-func (im *IndexManagerImpl) StopGCScanner() {
+func (im *IndexManagerImpl) StopCompactor() {
 	im.mu.Lock()
-	cancel := im.gcCancel
-	im.gcCancel = nil
+	cancel := im.compactCancel
+	im.compactCancel = nil
 	im.mu.Unlock()
 	if cancel != nil {
 		cancel()
-		im.gcWG.Wait()
+		im.compactWG.Wait()
 	}
 }
 
-// gcCandidate is one active version whose artifact carries more dead weight than
+// compactCandidate is one active version whose artifact carries more dead weight than
 // the threshold allows. Phase 1 (§8.6(d)) only reports these; the cleanup itself
 // is phase 2 (flat or IVF: reopen, remove, reseal) and phase 3 (plain HNSW: a full
 // rebuild), both of which need the rolling procedure the design describes.
-type gcCandidate struct {
+type compactCandidate struct {
 	KBID      string
 	VersionID int64
 	// DeadShare is the estimated share of the artifact's vectors the current
@@ -158,24 +158,24 @@ type gcCandidate struct {
 	DeadShare float64
 }
 
-// gcTarget is one (knowledge base, version) worth examining. A pair rather than two
+// compactTarget is one (knowledge base, version) worth examining. A pair rather than two
 // separate maps, so that a version named by both sources (the served version that is
 // also the tail — the ordinary case for a fresh write) is examined ONCE: examining it
 // twice would spend a second document scan and, worse, count it twice in the
 // rejection tallies that exist to explain an empty scan.
-type gcTarget struct {
+type compactTarget struct {
 	kbID      string
 	versionID int64
 }
 
-// scanGCCandidates reports the active versions whose artifacts carry more dead
+// scanCompactCandidates reports the active versions whose artifacts carry more dead
 // weight than the threshold.
 //
 // Nothing is reported to the control layer: the version's state there is about
 // data and index readiness, and "this node's artifact is carrying weight the
 // document set no longer justifies" is a local, disposable observation — the
 // same reason §7.13.5's health view stays inside the node.
-func (im *IndexManagerImpl) scanGCCandidates(ctx context.Context) []gcCandidate {
+func (im *IndexManagerImpl) scanCompactCandidates(ctx context.Context) []compactCandidate {
 	im.mu.Lock()
 	provider := im.activeVersions
 	tailProvider := im.chainTailVersions
@@ -183,13 +183,13 @@ func (im *IndexManagerImpl) scanGCCandidates(ctx context.Context) []gcCandidate 
 	if (provider == nil && tailProvider == nil) || im.listDocIDs == nil || im.listChunkIDsByDocs == nil || im.cfg.IndexDataDir == "" {
 		return nil
 	}
-	threshold := im.cfg.GCRatioThreshold
+	threshold := im.cfg.CompactRatioThreshold
 	if threshold <= 0 {
-		threshold = DefaultGCRatioThreshold
+		threshold = DefaultCompactRatioThreshold
 	}
 
-	// Two sources, one target set (see gcTarget for why the pair is the key).
-	targets := make(map[gcTarget]struct{})
+	// Two sources, one target set (see compactTarget for why the pair is the key).
+	targets := make(map[compactTarget]struct{})
 	var activeCount, tailCount int
 	if provider != nil {
 		active, err := provider(ctx)
@@ -203,7 +203,7 @@ func (im *IndexManagerImpl) scanGCCandidates(ctx context.Context) []gcCandidate 
 		activeCount = len(active)
 		for kbID, versionID := range active {
 			if versionID > 0 {
-				targets[gcTarget{kbID: kbID, versionID: versionID}] = struct{}{}
+				targets[compactTarget{kbID: kbID, versionID: versionID}] = struct{}{}
 			}
 		}
 	}
@@ -218,7 +218,7 @@ func (im *IndexManagerImpl) scanGCCandidates(ctx context.Context) []gcCandidate 
 			tailCount = len(tails)
 			for kbID, versionID := range tails {
 				if versionID > 0 {
-					targets[gcTarget{kbID: kbID, versionID: versionID}] = struct{}{}
+					targets[compactTarget{kbID: kbID, versionID: versionID}] = struct{}{}
 				}
 			}
 		}
@@ -243,7 +243,7 @@ func (im *IndexManagerImpl) scanGCCandidates(ctx context.Context) []gcCandidate 
 	// question worth answering is "why nothing".
 	var missingArtifact, missingSidecar, unestimable, belowThreshold int
 	var maxShare float64
-	var candidates []gcCandidate
+	var candidates []compactCandidate
 	for t := range targets {
 		kbID, versionID := t.kbID, t.versionID
 		// A SEALED artifact is the prerequisite: the unsealed remains of a dead
@@ -280,7 +280,7 @@ func (im *IndexManagerImpl) scanGCCandidates(ctx context.Context) []gcCandidate 
 				zap.Float64("threshold", threshold))
 			continue
 		}
-		candidates = append(candidates, gcCandidate{KBID: kbID, VersionID: versionID, DeadShare: est.Share})
+		candidates = append(candidates, compactCandidate{KBID: kbID, VersionID: versionID, DeadShare: est.Share})
 	}
 	im.logger.Info("index: gc scan result",
 		zap.Int("examined", len(targets)),

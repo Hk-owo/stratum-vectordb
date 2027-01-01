@@ -79,14 +79,14 @@ func TestIVFGCUsesInPlaceRemoval(t *testing.T) {
 	dir := t.TempDir()
 	ids := []string{gcChunkID(1), gcChunkID(2), gcChunkID(3)}
 	gcArtifact(t, dir, "kb", 1, append(gcHeader(), "shape ivf_hnsw", "trained 3 0"), ids)
-	im := newGCManager(t, dir, map[int64][]string{1: ids[:2]}, map[string]int64{"kb": 1}, WithGCReplicaCounter(&gcCountingCounter{others: 3}, 11))
+	im := newGCManager(t, dir, map[int64][]string{1: ids[:2]}, map[string]int64{"kb": 1}, WithCompactorReplicaCounter(&gcCountingCounter{others: 3}, 11))
 	defer im.Close()
-	im.cfg.GCEnabled = true
+	im.cfg.CompactEnabled = true
 	vc := newMockVectorIndexClient()
 	im.vectorIndexClient = vc
 	vc.sealedBytes = 123
 	ctx := context.Background()
-	im.collectCandidates(ctx, im.scanGCCandidates(ctx))
+	im.compactCandidates(ctx, im.scanCompactCandidates(ctx))
 	if vc.loadForAppendCalls != 1 || vc.removeChunksCalls != 1 || vc.buildCalls != 0 || len(vc.removedChunkIDs) != 1 || vc.removedChunkIDs[0] != ids[2] || im.inMaintenance(indexKey{"kb", 1}) || im.readSizeSidecar("kb", 1) != 123 {
 		t.Fatalf("load %d remove %v build %d", vc.loadForAppendCalls, vc.removedChunkIDs, vc.buildCalls)
 	}

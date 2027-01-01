@@ -130,7 +130,7 @@ func main() {
 		holdersCache: a.holdersCache,
 		nodeState:    nodeState,
 	})
-	stor.startGCScanner(chainTailsFn)
+	stor.startCompactor(chainTailsFn)
 
 	go stratumsync.NewHeartbeater(stratumsync.HeartbeaterConfig{
 		NodeID:        cfg.NodeID,

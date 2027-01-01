@@ -19,12 +19,12 @@ func newRebuildTestManager(t *testing.T, others int) *IndexManagerImpl {
 		LRUCapacity:            4,
 		LoadWaitTimeout:        time.Second,
 		IndexDataDir:           t.TempDir(),
-		GCEnabled:              true,
+		CompactEnabled:         true,
 		IndexServingReplicaMin: 2,
 		NodeID:                 1,
 	},
 		WithLogger(zap.NewNop()),
-		WithGCReplicaCounter(&gcCountingCounter{others: others}, 1),
+		WithCompactorReplicaCounter(&gcCountingCounter{others: others}, 1),
 	)
 	return im
 }
@@ -66,18 +66,18 @@ func TestRebuildGraphed_ReportsAMissingVecstoreClient(t *testing.T) {
 // graph-free artifact — and the difference is the design, not a detail.
 func TestGraphRebuildRatio_Defaults(t *testing.T) {
 	im := NewIndexManager(IndexManagerConfig{LRUCapacity: 4, LoadWaitTimeout: time.Second})
-	if got := im.graphRebuildRatio(); got != DefaultGCGraphRebuildRatio {
-		t.Fatalf("default ratio = %v, want %v", got, DefaultGCGraphRebuildRatio)
+	if got := im.graphRebuildRatio(); got != DefaultCompactGraphRebuildRatio {
+		t.Fatalf("default ratio = %v, want %v", got, DefaultCompactGraphRebuildRatio)
 	}
-	if DefaultGCGraphRebuildRatio <= DefaultGCRatioThreshold {
+	if DefaultCompactGraphRebuildRatio <= DefaultCompactRatioThreshold {
 		t.Fatalf("the rebuild bar (%v) must be higher than the edit bar (%v)",
-			DefaultGCGraphRebuildRatio, DefaultGCRatioThreshold)
+			DefaultCompactGraphRebuildRatio, DefaultCompactRatioThreshold)
 	}
 
 	configured := NewIndexManager(IndexManagerConfig{
-		LRUCapacity:         4,
-		LoadWaitTimeout:     time.Second,
-		GCGraphRebuildRatio: 0.8,
+		LRUCapacity:              4,
+		LoadWaitTimeout:          time.Second,
+		CompactGraphRebuildRatio: 0.8,
 	})
 	if got := configured.graphRebuildRatio(); got != 0.8 {
 		t.Fatalf("configured ratio = %v, want 0.8", got)
@@ -92,14 +92,14 @@ func TestCollectCandidates_SkipsAGraphedVersionThatIsNotDeadEnough(t *testing.T)
 	im := newRebuildTestManager(t, 5)
 	im.builtGraphFree[indexKey{"kb-1", 7}] = false // graphed
 
-	// 0.3 clears GCRatioThreshold (a graph-free artifact would be edited) but not
+	// 0.3 clears CompactRatioThreshold (a graph-free artifact would be edited) but not
 	// the rebuild bar.
-	im.collectCandidates(context.Background(), []gcCandidate{{KBID: "kb-1", VersionID: 7, DeadShare: 0.3}})
+	im.compactCandidates(context.Background(), []compactCandidate{{KBID: "kb-1", VersionID: 7, DeadShare: 0.3}})
 
 	if im.inMaintenance(indexKey{"kb-1", 7}) {
 		t.Fatal("a graphed version below the rebuild bar must be left serving")
 	}
-	if got := im.BlockedCollections(); got != nil {
+	if got := im.BlockedCompactions(); got != nil {
 		t.Fatalf("'not dead enough to rebuild' is not a blocked collection: %+v", got)
 	}
 }
@@ -111,12 +111,12 @@ func TestCollectCandidates_SkipsAGraphedVersionThatIsNotDeadEnough(t *testing.T)
 func TestCollectCandidates_LeavesAGraphedVersionAloneWhenTheShapeIsUnknown(t *testing.T) {
 	im := newRebuildTestManager(t, 5)
 
-	im.collectCandidates(context.Background(), []gcCandidate{{KBID: "kb-1", VersionID: 7, DeadShare: 0.9}})
+	im.compactCandidates(context.Background(), []compactCandidate{{KBID: "kb-1", VersionID: 7, DeadShare: 0.9}})
 
 	if im.inMaintenance(indexKey{"kb-1", 7}) {
 		t.Fatal("an unknown shape must not take the version out of service")
 	}
-	if got := im.BlockedCollections(); got != nil {
+	if got := im.BlockedCompactions(); got != nil {
 		t.Fatalf("nothing was attempted, so nothing is blocked: %+v", got)
 	}
 }

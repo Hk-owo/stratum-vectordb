@@ -48,10 +48,10 @@ type AdminServiceImpl struct {
 	kbReplicas KBReplicaResolver
 	presence   PresenceChecker
 
-	// gcPressure reports versions whose §8.6(d) dead-weight collection is blocked
-	// because too few replicas would remain serving. Optional: a control node
+	// compactPressure reports versions whose §8.6(d) dead-weight compaction is
+	// blocked because too few replicas would remain serving. Optional: a control node
 	// keeps no index manager and has nothing to report.
-	gcPressure GCPressureReporter
+	compactPressure CompactPressureReporter
 
 	// storageGate answers whether the storage layer can still meet a write's
 	// durability contract (docs/已实施/storage-degradation-signal-plan.md §4.5).
@@ -109,19 +109,19 @@ func WithNodeStateSource(src NodeStateSource) AdminOption {
 	return func(s *AdminServiceImpl) { s.nodeState = src }
 }
 
-// GCPressureReporter reports the versions whose §8.6(d) dead-weight collection is
+// CompactPressureReporter reports the versions whose §8.6(d) dead-weight compaction is
 // blocked behind the service-capacity check.
 //
 // Declared here, by the consumer, for the same reason PresenceChecker is: the
 // service layer should depend on the one method it uses rather than on the whole
 // index manager. *index.IndexManagerImpl satisfies it.
-type GCPressureReporter interface {
-	BlockedCollections() []index.GCPressure
+type CompactPressureReporter interface {
+	BlockedCompactions() []index.CompactPressure
 }
 
-// WithGCPressureReporter wires the §8.6(d) blocked-collection report.
-func WithGCPressureReporter(r GCPressureReporter) AdminOption {
-	return func(s *AdminServiceImpl) { s.gcPressure = r }
+// WithCompactPressureReporter wires the §8.6(d) blocked-compaction report.
+func WithCompactPressureReporter(r CompactPressureReporter) AdminOption {
+	return func(s *AdminServiceImpl) { s.compactPressure = r }
 }
 
 // ReclaimBlockedReplica names one replica that kept a knowledge base's §7.5 reclaim
@@ -510,10 +510,10 @@ func reclaimBlockedKB(kbID string, blockers []ReclaimBlockedReplica) *pb.Reclaim
 // both are normal: a control node keeps no index manager, and a deployment with
 // slack never blocks.
 func (s *AdminServiceImpl) gcBlockedVersions() []*pb.GCBlockedVersion {
-	if s.gcPressure == nil {
+	if s.compactPressure == nil {
 		return nil
 	}
-	blocked := s.gcPressure.BlockedCollections()
+	blocked := s.compactPressure.BlockedCompactions()
 	if len(blocked) == 0 {
 		return nil
 	}

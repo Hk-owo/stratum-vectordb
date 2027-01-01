@@ -200,7 +200,7 @@ func startGRPCServer(d grpcDeps) (*grpc.Server, net.Listener, error) {
 		)
 		adminOpts := []service.AdminOption{
 			service.WithAdminKBReplicaResolver(kbReplicaAddrs),
-			service.WithGCPressureReporter(indexMgr),
+			service.WithCompactPressureReporter(indexMgr),
 			service.WithAdminLogger(logger),
 			service.WithDeleteVersionCoordinator(deleteVersionCoord),
 			service.WithAdminStorageDegradationSource(storageGateSource{controlPlane}),

@@ -7,13 +7,13 @@ import (
 	"stratum/internal/index"
 )
 
-// stubGCPressure is a GCPressureReporter with a fixed answer.
-type stubGCPressure struct {
-	blocked []index.GCPressure
+// stubCompactPressure is a CompactPressureReporter with a fixed answer.
+type stubCompactPressure struct {
+	blocked []index.CompactPressure
 	asked   int
 }
 
-func (s *stubGCPressure) BlockedCollections() []index.GCPressure {
+func (s *stubCompactPressure) BlockedCompactions() []index.CompactPressure {
 	s.asked++
 	return s.blocked
 }
@@ -24,7 +24,7 @@ func (s *stubGCPressure) BlockedCollections() []index.GCPressure {
 // separates a moment from a deployment that needs its replica count raised.
 func TestGcBlockedVersions_MapsTheReport(t *testing.T) {
 	since := time.Unix(1_700_000_000, 0)
-	reporter := &stubGCPressure{blocked: []index.GCPressure{{
+	reporter := &stubCompactPressure{blocked: []index.CompactPressure{{
 		KBID:            "kb-1",
 		VersionID:       7,
 		DeadShare:       0.42,
@@ -32,7 +32,7 @@ func TestGcBlockedVersions_MapsTheReport(t *testing.T) {
 		MinimumRequired: 2,
 		Since:           since,
 	}}}
-	s := NewAdminService(1, nil, nil, nil, nil, nil, nil, nil, WithGCPressureReporter(reporter))
+	s := NewAdminService(1, nil, nil, nil, nil, nil, nil, nil, WithCompactPressureReporter(reporter))
 
 	got := s.gcBlockedVersions()
 	if len(got) != 1 {
@@ -68,7 +68,7 @@ func TestGcBlockedVersions_IsEmptyWithoutAReporterOrWithoutBlockedWork(t *testin
 	}
 
 	// A reporter with nothing blocked: the normal state of a deployment with slack.
-	sWithReporter := NewAdminService(1, nil, nil, nil, nil, nil, nil, nil, WithGCPressureReporter(&stubGCPressure{}))
+	sWithReporter := NewAdminService(1, nil, nil, nil, nil, nil, nil, nil, WithCompactPressureReporter(&stubCompactPressure{}))
 	if got := sWithReporter.gcBlockedVersions(); got != nil {
 		t.Fatalf("nothing blocked must mean no entries, got %+v", got)
 	}

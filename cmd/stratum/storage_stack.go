@@ -202,15 +202,15 @@ func buildStorageStack(
 		IVFLists:                   cfg.IVFLists,
 		IVFProbes:                  cfg.IVFProbes,
 		AppendMaxDeadRatio:         cfg.IndexAppendMaxDeadRatio,
-		GCRatioThreshold:           cfg.IndexGCRatioThreshold,
+		CompactRatioThreshold:      cfg.IndexCompactRatioThreshold,
 		MaxCodebookDriftRatio:      cfg.IndexMaxCodebookDriftRatio,
 		MaxCodebookAppends:         cfg.IndexMaxCodebookAppends,
 		MinCodebookBaselineVectors: cfg.IndexMinCodebookBaselineVectors,
 		BuildAbandonTimeout:        cfg.IndexBuildAbandonTimeout,
-		GCEnabled:                  cfg.IndexGCEnabled,
+		CompactEnabled:             cfg.IndexCompactEnabled,
 		IndexServingReplicaMin:     cfg.IndexServingReplicaMin,
-		GCGraphRebuildRatio:        cfg.IndexGCGraphRebuildRatio,
-		GCSweepInterval:            cfg.IndexGCSweepInterval,
+		CompactGraphRebuildRatio:   cfg.IndexCompactGraphRebuildRatio,
+		CompactSweepInterval:       cfg.IndexCompactSweepInterval,
 		BuildConcurrency:           cfg.IndexBuildConcurrency,
 		BruteForceMaxChunks:        cfg.IndexBruteForceMaxChunks,
 		BuildAbandonSweepInterval:  cfg.IndexBuildAbandonSweepInterval,
@@ -226,7 +226,7 @@ func buildStorageStack(
 		index.WithVecstoreConn(vecstoreConn),
 		index.WithLogger(logger.Named("index")),
 		index.WithServiceLease(serviceLease),
-		index.WithGCReplicaCounter(replicaCounter, cfg.NodeID),
+		index.WithCompactorReplicaCounter(replicaCounter, cfg.NodeID),
 		index.WithActiveVersionsProvider(func(ctx context.Context) (map[string]int64, error) {
 			kbs, err := rn.ListKnowledgeBases(ctx)
 			if err != nil {

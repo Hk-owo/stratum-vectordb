@@ -11,9 +11,9 @@ import "testing"
 // docs/参考/stress-test-report.md §C.5). The two constants are easy to "tidy up" back
 // into equality, so the RELATION is asserted rather than the numbers.
 func TestGCThresholdsStaySeparated(t *testing.T) {
-	if DefaultGCRatioThreshold <= DefaultAppendMaxDeadRatio {
-		t.Fatalf("DefaultGCRatioThreshold (%v) must stay above DefaultAppendMaxDeadRatio (%v): "+
+	if DefaultCompactRatioThreshold <= DefaultAppendMaxDeadRatio {
+		t.Fatalf("DefaultCompactRatioThreshold (%v) must stay above DefaultAppendMaxDeadRatio (%v): "+
 			"at equal or lower values the append-reuse rebuild wins the race and §8.6(d) never sees a candidate",
-			DefaultGCRatioThreshold, DefaultAppendMaxDeadRatio)
+			DefaultCompactRatioThreshold, DefaultAppendMaxDeadRatio)
 	}
 }

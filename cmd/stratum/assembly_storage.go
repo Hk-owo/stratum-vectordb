@@ -252,14 +252,14 @@ func (s *storageAssembly) wireControlCallbacks(controlPlane *plane.LocalControlP
 	})
 }
 
-// startGCScanner binds the chain-tails source from LagCatchup and starts the
-// background index GC scanner so the goroutine observes a fully wired provider.
-func (s *storageAssembly) startGCScanner(chainTails func() map[string]int64) {
+// startCompactor binds the chain-tails source from LagCatchup and starts the
+// background index compactor so the goroutine observes a fully wired provider.
+func (s *storageAssembly) startCompactor(chainTails func() map[string]int64) {
 	if s == nil || s.indexMgr == nil {
 		return
 	}
 	s.chainTailsSource = chainTails
-	s.indexMgr.StartGCScanner()
+	s.indexMgr.StartCompactor()
 }
 
 func (s *storageAssembly) localKBDroppers() coordinator.KBStorageDroppers {

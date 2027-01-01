@@ -57,12 +57,12 @@ func TestCollectCandidates_SkipsWhenTooFewReplicasWouldServe(t *testing.T) {
 		LRUCapacity:            4,
 		LoadWaitTimeout:        time.Second,
 		IndexDataDir:           t.TempDir(),
-		GCEnabled:              true,
+		CompactEnabled:         true,
 		IndexServingReplicaMin: 2,
 		NodeID:                 1,
-	}, WithGCReplicaCounter(counter, 1))
+	}, WithCompactorReplicaCounter(counter, 1))
 
-	im.collectCandidates(context.Background(), []gcCandidate{{KBID: "kb-1", VersionID: 7, DeadShare: 0.5}})
+	im.compactCandidates(context.Background(), []compactCandidate{{KBID: "kb-1", VersionID: 7, DeadShare: 0.5}})
 
 	if len(counter.asked) != 1 || counter.asked[0] != 1 {
 		t.Fatalf("the control layer was asked to exclude %v, want [1] — the node asking must not count itself",
@@ -81,9 +81,9 @@ func TestCollectCandidates_DoesNothingWhenDisabled(t *testing.T) {
 		LRUCapacity:     4,
 		LoadWaitTimeout: time.Second,
 		NodeID:          1,
-	}, WithGCReplicaCounter(counter, 1))
+	}, WithCompactorReplicaCounter(counter, 1))
 
-	im.collectCandidates(context.Background(), []gcCandidate{{KBID: "kb-1", VersionID: 7, DeadShare: 0.5}})
+	im.compactCandidates(context.Background(), []compactCandidate{{KBID: "kb-1", VersionID: 7, DeadShare: 0.5}})
 
 	if len(counter.asked) != 0 {
 		t.Fatalf("the control layer must not be asked when collection is off: %v", counter.asked)
@@ -98,12 +98,12 @@ func TestCollectCandidates_RefusesWithoutATopology(t *testing.T) {
 	im := newGCCollectManager(t, IndexManagerConfig{
 		LRUCapacity:            4,
 		LoadWaitTimeout:        time.Second,
-		GCEnabled:              true,
+		CompactEnabled:         true,
 		IndexServingReplicaMin: 2,
 		// NodeID deliberately left 0.
-	}, WithGCReplicaCounter(counter, 0))
+	}, WithCompactorReplicaCounter(counter, 0))
 
-	im.collectCandidates(context.Background(), []gcCandidate{{KBID: "kb-1", VersionID: 7, DeadShare: 0.5}})
+	im.compactCandidates(context.Background(), []compactCandidate{{KBID: "kb-1", VersionID: 7, DeadShare: 0.5}})
 
 	if len(counter.asked) != 0 {
 		t.Fatalf("without a node identity there is no safe question to ask, got %v", counter.asked)
