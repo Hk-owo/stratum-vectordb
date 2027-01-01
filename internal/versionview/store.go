@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 
 	"stratum/internal/chunkdoc"
@@ -439,6 +441,54 @@ func (s *Store) kbDir(kbID string) string {
 
 func (s *Store) viewPath(kbID string, versionID int64) string {
 	return filepath.Join(s.kbDir(kbID), fmt.Sprintf("%d.vview", versionID))
+}
+
+// ListVersionIDs returns all version IDs that currently have a cached L0 entry
+// or L1 .vview file on disk for kbID, sorted ascending.
+func (s *Store) ListVersionIDs(kbID string) ([]int64, error) {
+	if err := fsutil.ValidatePathSegment(kbID); err != nil {
+		return nil, err
+	}
+	seen := make(map[int64]struct{})
+
+	s.mu.Lock()
+	for k := range s.items {
+		if k.kbID == kbID {
+			seen[k.versionID] = struct{}{}
+		}
+	}
+	s.mu.Unlock()
+
+	if s.dataDir != "" {
+		entries, err := os.ReadDir(s.kbDir(kbID))
+		if err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if !strings.HasSuffix(name, ".vview") {
+				continue
+			}
+			idStr := strings.TrimSuffix(name, ".vview")
+			vid, err := strconv.ParseInt(idStr, 10, 64)
+			if err == nil && vid > 0 {
+				seen[vid] = struct{}{}
+			}
+		}
+	}
+
+	if len(seen) == 0 {
+		return nil, nil
+	}
+	out := make([]int64, 0, len(seen))
+	for v := range seen {
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out, nil
 }
 
 func (s *Store) shardFor(kbID string, versionID int64) *sync.Mutex {

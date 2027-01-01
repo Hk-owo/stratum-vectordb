@@ -121,6 +121,60 @@ func (p *gcPacer) clearQueued(kbID string) {
 	p.mu.Unlock()
 }
 
+// gcMetrics tracks cumulative tri-color GC counters and last-cycle durations.
+type gcMetrics struct {
+	mu                     sync.Mutex
+	cyclesTotal            uint64
+	cyclesFailedTotal      uint64
+	reclaimedChunksTotal   uint64
+	resurrectedChunksTotal uint64
+	reclaimedDerivedTotal  uint64
+	lastMarkDurationSec    float64
+	lastQuiesceDurationSec float64
+	lastSweepDurationSec   float64
+}
+
+func (m *gcMetrics) recordSuccess(st CycleStats) {
+	m.mu.Lock()
+	m.cyclesTotal++
+	m.reclaimedChunksTotal += uint64(st.ReclaimedChunks)
+	m.resurrectedChunksTotal += uint64(st.ResurrectedChunks)
+	m.reclaimedDerivedTotal += uint64(st.ReclaimedDerivedFiles)
+	m.lastMarkDurationSec = st.MarkDuration.Seconds()
+	m.lastQuiesceDurationSec = st.QuiesceDuration.Seconds()
+	m.lastSweepDurationSec = st.SweepDuration.Seconds()
+	m.mu.Unlock()
+}
+
+func (m *gcMetrics) recordFailure() {
+	m.mu.Lock()
+	m.cyclesFailedTotal++
+	m.mu.Unlock()
+}
+
+func (m *gcMetrics) snapshot() GCMetricsSnapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return GCMetricsSnapshot{
+		CyclesTotal:                m.cyclesTotal,
+		CyclesFailedTotal:          m.cyclesFailedTotal,
+		ReclaimedChunksTotal:       m.reclaimedChunksTotal,
+		ResurrectedChunksTotal:     m.resurrectedChunksTotal,
+		ReclaimedDerivedFilesTotal: m.reclaimedDerivedTotal,
+		LastMarkDurationSec:        m.lastMarkDurationSec,
+		LastQuiesceDurationSec:     m.lastQuiesceDurationSec,
+		LastSweepDurationSec:       m.lastSweepDurationSec,
+	}
+}
+
+// MetricsSnapshot returns cumulative tri-color GC counters and phase durations.
+func (g *ChunkGarbageCollectorImpl) MetricsSnapshot() GCMetricsSnapshot {
+	if g == nil {
+		return GCMetricsSnapshot{}
+	}
+	return g.metrics.snapshot()
+}
+
 // NotifyDirty records deleted versions/docs for kbID and schedules a background
 // tri-color GC cycle when the GOGC-style threshold is met.
 func (g *ChunkGarbageCollectorImpl) NotifyDirty(kbID string, deletedVersions, deletedDocs int) bool {
@@ -160,8 +214,13 @@ func (g *ChunkGarbageCollectorImpl) RunCycle(ctx context.Context, kbID string) (
 //   - Phase 3 (Phased Sweep): scan ChunkDocMapper, skip black chunks, and
 //     reclaim white chunks under 1/256 sharded WithChunkDeleteGuard (mappings
 //     first, vector second, batched FlushWAL).
-func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID string, exceptVersionID int64) (CycleStats, error) {
-	stats := CycleStats{KBID: kbID}
+func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID string, exceptVersionID int64) (stats CycleStats, retErr error) {
+	stats = CycleStats{KBID: kbID}
+	defer func() {
+		if retErr != nil {
+			g.metrics.recordFailure()
+		}
+	}()
 
 	mutationCtx, leaveMutation, mutationErr := g.enterMutation(ctx, kbID)
 	if mutationErr != nil {
@@ -208,6 +267,10 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 	markStart := time.Now()
 	visitedDocs := make(map[string]struct{})
 	blackChunks := make(map[gcbarrier.ChunkKey]struct{})
+	blackVersions := make(map[int64]struct{}, len(liveVersions))
+	for _, v := range liveVersions {
+		blackVersions[v] = struct{}{}
+	}
 
 	if err := g.markVersions(ctx, kbID, liveVersions, visitedDocs, blackChunks); err != nil {
 		return stats, err
@@ -246,14 +309,20 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 		if len(freshLive) == 0 {
 			return stats, nil
 		}
+		for _, v := range freshLive {
+			blackVersions[v] = struct{}{}
+		}
 		if err := g.markVersions(ctx, kbID, freshLive, visitedDocs, blackChunks); err != nil {
 			return stats, err
 		}
 	}
 
-	barrierChunks, _, _ := g.cfg.Barrier.BeginSweep(kbID)
+	barrierChunks, barrierVersions, barrierArtifacts := g.cfg.Barrier.BeginSweep(kbID)
 	for k := range barrierChunks {
 		blackChunks[k] = struct{}{}
+	}
+	for v := range barrierVersions {
+		blackVersions[v] = struct{}{}
 	}
 	stats.QuiesceDuration = time.Since(quiesceStart)
 	stats.MarkedDocs = len(visitedDocs)
@@ -266,8 +335,16 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 		}
 	}
 
-	// Phase 3: Phased Sweep (L2 mappings first, vectors second, batched flush).
+	// Phase 3: Phased Sweep.
+	// Stage 3a: L1 derived files (.vview orphans + on-disk .index retention).
 	sweepStart := time.Now()
+	derivedReclaimed, err := g.sweepDerivedFiles(ctx, kbID, tail, blackVersions, barrierArtifacts)
+	if err != nil {
+		return stats, err
+	}
+	stats.ReclaimedDerivedFiles = derivedReclaimed
+
+	// Stage 3b/3c: L2 mappings first, vectors second, batched flush.
 	allChunks, err := g.cfg.ChunkDocMapper.ListChunkIDs(ctx, kbID)
 	if err != nil {
 		return stats, fmt.Errorf("chunk-gc: phase3 ListChunkIDs(%s): %w", kbID, err)
@@ -337,11 +414,12 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 		}
 	}
 	stats.SweepDuration = time.Since(sweepStart)
+	g.metrics.recordSuccess(stats)
 
 	if g.pacer != nil {
 		g.pacer.recordCycleDone(kbID, stats.MarkedDocs)
 	}
-	if g.logger != nil && stats.ReclaimedChunks > 0 {
+	if g.logger != nil && (stats.ReclaimedChunks > 0 || stats.ReclaimedDerivedFiles > 0) {
 		g.logger.Info("chunk GC tri-color cycle completed",
 			zap.String("kb_id", kbID),
 			zap.Uint64("epoch", stats.Epoch),
@@ -350,11 +428,71 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 			zap.Int("marked_chunks", stats.MarkedChunks),
 			zap.Int("reclaimed_chunks", stats.ReclaimedChunks),
 			zap.Int("resurrected_chunks", stats.ResurrectedChunks),
+			zap.Int("reclaimed_derived_files", stats.ReclaimedDerivedFiles),
 			zap.Duration("mark_dur", stats.MarkDuration),
 			zap.Duration("quiesce_dur", stats.QuiesceDuration),
 			zap.Duration("sweep_dur", stats.SweepDuration))
 	}
 	return stats, nil
+}
+
+// sweepDerivedFiles implements Stage 3a of tri-color GC:
+//  1. Removes orphaned L0/L1 .vview entries whose version is not in
+//     blackVersions and not shaded black by the active write barrier.
+//  2. Applies on-disk .index retention (EnforceDiskRetention) while protecting
+//     the KB's active version, chain tail, and barrier-marked artifacts.
+func (g *ChunkGarbageCollectorImpl) sweepDerivedFiles(
+	ctx context.Context,
+	kbID string,
+	tailVersion int64,
+	blackVersions map[int64]struct{},
+	barrierArtifacts map[int64]struct{},
+) (int, error) {
+	reclaimed := 0
+	if g.cfg.VersionViews != nil {
+		vids, err := g.cfg.VersionViews.ListVersionIDs(kbID)
+		if err != nil {
+			return reclaimed, fmt.Errorf("chunk-gc: stage3a ListVersionIDs(%s): %w", kbID, err)
+		}
+		for _, v := range vids {
+			if err := ctx.Err(); err != nil {
+				return reclaimed, err
+			}
+			if _, alive := blackVersions[v]; alive {
+				continue
+			}
+			if g.cfg.Barrier.IsVersionMarked(kbID, v) {
+				continue
+			}
+			if err := g.cfg.VersionViews.DeleteVersion(kbID, v); err != nil {
+				return reclaimed, fmt.Errorf("chunk-gc: stage3a DeleteVersion(%s v%d): %w", kbID, v, err)
+			}
+			reclaimed++
+		}
+	}
+
+	if g.cfg.IndexRetention != nil {
+		protectedSet := make(map[int64]struct{}, len(barrierArtifacts)+2)
+		if tailVersion > 0 {
+			protectedSet[tailVersion] = struct{}{}
+		}
+		if kbMeta, err := g.cfg.RaftNode.GetKB(ctx, kbID); err == nil && kbMeta.ActiveVersionID > 0 {
+			protectedSet[kbMeta.ActiveVersionID] = struct{}{}
+		}
+		for v := range barrierArtifacts {
+			if v > 0 {
+				protectedSet[v] = struct{}{}
+			}
+		}
+		protected := make([]int64, 0, len(protectedSet))
+		for v := range protectedSet {
+			protected = append(protected, v)
+		}
+		if err := g.cfg.IndexRetention.EnforceDiskRetention(ctx, kbID, protected); err != nil {
+			return reclaimed, fmt.Errorf("chunk-gc: stage3a EnforceDiskRetention(%s): %w", kbID, err)
+		}
+	}
+	return reclaimed, nil
 }
 
 // markVersions walks versions from newest to oldest, deduplicating docIDs in

@@ -32,18 +32,48 @@ type GCCycleHooks struct {
 	OnBeforeSweepChunk func(kbID, chunkID string)
 }
 
+// VersionViewReclaimer is the narrow L1 read-view interface used by Stage 3a
+// of tri-color GC to sweep orphaned .vview files and L0 entries.
+// *versionview.Store satisfies it.
+type VersionViewReclaimer interface {
+	ListVersionIDs(kbID string) ([]int64, error)
+	DeleteVersion(kbID string, versionID int64) error
+}
+
+// DiskRetentionEnforcer is the narrow L1 index-retention interface used by
+// Stage 3a of tri-color GC to reclaim expired on-disk .index files while
+// preserving active/protected/recently-queried (.used) versions.
+// index.IndexManager satisfies it.
+type DiskRetentionEnforcer interface {
+	EnforceDiskRetention(ctx context.Context, kbID string, protectedIDs []int64) error
+}
+
 // CycleStats summarizes one completed tri-color GC cycle for a knowledge base.
 type CycleStats struct {
-	KBID              string
-	Epoch             uint64
-	LiveVersions      int
-	MarkedDocs        int
-	MarkedChunks      int
-	ReclaimedChunks   int
-	ResurrectedChunks int
-	MarkDuration      time.Duration
-	QuiesceDuration   time.Duration
-	SweepDuration     time.Duration
+	KBID                  string
+	Epoch                 uint64
+	LiveVersions          int
+	MarkedDocs            int
+	MarkedChunks          int
+	ReclaimedChunks       int
+	ResurrectedChunks     int
+	ReclaimedDerivedFiles int
+	MarkDuration          time.Duration
+	QuiesceDuration       time.Duration
+	SweepDuration         time.Duration
+}
+
+// GCMetricsSnapshot holds cumulative tri-color GC counters and last-cycle
+// phase durations exported on the node's /metrics endpoint.
+type GCMetricsSnapshot struct {
+	CyclesTotal                uint64
+	CyclesFailedTotal          uint64
+	ReclaimedChunksTotal       uint64
+	ResurrectedChunksTotal     uint64
+	ReclaimedDerivedFilesTotal uint64
+	LastMarkDurationSec        float64
+	LastQuiesceDurationSec     float64
+	LastSweepDurationSec       float64
 }
 
 // ChunkGarbageCollectorConfig bundles the dependencies of the orphan-chunk
@@ -99,6 +129,12 @@ type ChunkGarbageCollectorConfig struct {
 
 	// CycleHooks injects deterministic test callbacks at GC phase boundaries.
 	CycleHooks *GCCycleHooks
+
+	// VersionViews and IndexRetention optionally wire L1 derived-file sweep
+	// into Stage 3a of tri-color GC (orphaned .vview cleanup and on-disk index
+	// retention respecting .used shields).
+	VersionViews   VersionViewReclaimer
+	IndexRetention DiskRetentionEnforcer
 
 	// Optional storage authorization and mutation guard wired at assembly time.
 	ServiceLease         *storage.ServiceLease

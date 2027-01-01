@@ -189,6 +189,10 @@ func (a *nodeAssembly) wireNodeComponents() {
 		peerPool:          a.peerPool,
 	}.config())
 
+	var gcVersionViews coordinator.VersionViewReclaimer
+	if vv := stor.versionViewsIfNonNil(); vv != nil {
+		gcVersionViews = vv
+	}
 	gcImpl := coordinator.NewChunkGarbageCollectorImpl(coordinator.ChunkGarbageCollectorConfig{
 		SweepIntervalSec:     cfg.GCSweepIntervalSec,
 		Locks:                kbLocks,
@@ -198,6 +202,8 @@ func (a *nodeAssembly) wireNodeComponents() {
 		DocStore:             h.docStore,
 		ChunkStore:           h.chunkStore,
 		VersionDocList:       h.versionDocList,
+		VersionViews:         gcVersionViews,
+		IndexRetention:       h.indexMgr,
 		ServiceLease:         stor.serviceLeaseIfNonNil(),
 		StorageMutationGuard: stor.storageMutationGuard(cfg, rn),
 		Logger:               logger.Named("gc"),

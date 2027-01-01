@@ -561,3 +561,102 @@ func TestTriColorGC_ConcurrentMutatorCollector_RaceStress(t *testing.T) {
 		}
 	}
 }
+
+type stubVersionViews struct {
+	mu       sync.Mutex
+	versions map[int64]bool
+}
+
+func (s *stubVersionViews) ListVersionIDs(string) ([]int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]int64, 0, len(s.versions))
+	for v := range s.versions {
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+func (s *stubVersionViews) DeleteVersion(_ string, versionID int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.versions, versionID)
+	return nil
+}
+
+type stubDiskRetention struct {
+	mu          sync.Mutex
+	calls       int
+	lastKB      string
+	lastProtect []int64
+}
+
+func (s *stubDiskRetention) EnforceDiskRetention(_ context.Context, kbID string, protectedIDs []int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	s.lastKB = kbID
+	s.lastProtect = append([]int64(nil), protectedIDs...)
+	return nil
+}
+
+// TestTriColorGC_Stage3a_DerivedFilesAndMetrics verifies Stage 3a sweeps
+// orphaned .vview entries while keeping live and barrier-marked versions,
+// invokes EnforceDiskRetention with protected IDs, and updates MetricsSnapshot.
+func TestTriColorGC_Stage3a_DerivedFilesAndMetrics(t *testing.T) {
+	ctx := context.Background()
+	vv := &stubVersionViews{versions: map[int64]bool{
+		1:  true, // orphan
+		2:  true, // live
+		99: true, // resurrected via barrier during Mark
+	}}
+	ret := &stubDiskRetention{}
+
+	var h *triColorHarness
+	hooks := &GCCycleHooks{
+		OnMidMark: func(kbID string, _ uint64) {
+			h.barrier.MarkVersion(kbID, 99)
+			h.barrier.MarkArtifact(kbID, 99)
+		},
+	}
+	h = newTriColorHarness(t, "kb-stage3a", true, hooks)
+	h.gc.cfg.VersionViews = vv
+	h.gc.cfg.IndexRetention = ret
+
+	h.seedVersion(t, 2, map[string][]string{"doc-2": {"chunk-2"}})
+	_ = h.cs.Write(ctx, h.kbID, "chunk-dead", []float32{1})
+	_ = h.cdm.Write(ctx, h.kbID, "chunk-dead", "doc-dead")
+
+	stats, err := h.gc.RunCycle(ctx, h.kbID)
+	if err != nil {
+		t.Fatalf("RunCycle: %v", err)
+	}
+	if stats.ReclaimedDerivedFiles != 1 {
+		t.Fatalf("ReclaimedDerivedFiles = %d, want 1 (only v1 orphan)", stats.ReclaimedDerivedFiles)
+	}
+	if stats.ReclaimedChunks != 1 {
+		t.Fatalf("ReclaimedChunks = %d, want 1", stats.ReclaimedChunks)
+	}
+	if vv.versions[1] {
+		t.Fatal("orphan v1 .vview should have been deleted")
+	}
+	if !vv.versions[2] || !vv.versions[99] {
+		t.Fatalf("live v2 and barrier-marked v99 .vview must survive, got %v", vv.versions)
+	}
+	if ret.calls != 1 || ret.lastKB != h.kbID {
+		t.Fatalf("EnforceDiskRetention calls=%d kb=%q, want 1 %q", ret.calls, ret.lastKB, h.kbID)
+	}
+	protectedSet := make(map[int64]bool)
+	for _, id := range ret.lastProtect {
+		protectedSet[id] = true
+	}
+	if !protectedSet[2] || !protectedSet[99] {
+		t.Fatalf("protectedIDs = %v, want both tail(2) and barrier artifact(99)", ret.lastProtect)
+	}
+
+	snap := h.gc.MetricsSnapshot()
+	if snap.CyclesTotal != 1 || snap.CyclesFailedTotal != 0 ||
+		snap.ReclaimedChunksTotal != 1 || snap.ReclaimedDerivedFilesTotal != 1 {
+		t.Fatalf("MetricsSnapshot = %+v, unexpected counters", snap)
+	}
+}

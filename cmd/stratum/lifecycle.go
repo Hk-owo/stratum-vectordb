@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc"
 
 	"stratum/internal/chunkstore"
+	"stratum/internal/coordinator"
 	"stratum/internal/index"
 	"stratum/internal/nodestate"
 	"stratum/internal/plane"
@@ -31,6 +32,8 @@ type shutdownDeps struct {
 	chunkStore *chunkstore.VecstoreChunkStore
 	// rpcMetrics is the same counter set the gRPC server increments.
 	rpcMetrics *service.RPCMetrics
+	// gcMetrics samples cumulative tri-color GC stats when local GC is wired.
+	gcMetrics func() coordinator.GCMetricsSnapshot
 }
 
 // startShutdownWatcher turns SIGINT/SIGTERM into an orderly stop: declare
@@ -48,7 +51,10 @@ func startShutdownWatcher(d shutdownDeps) {
 	// one. Started before the signal handler so the handler can close it, and a
 	// listen failure is only a warning — losing metrics must not keep the node
 	// from serving.
-	metricsSource := nodeMetricsSource{RPCMetrics: d.rpcMetrics}
+	metricsSource := nodeMetricsSource{
+		RPCMetrics: d.rpcMetrics,
+		GCMetrics:  d.gcMetrics,
+	}
 	if indexMgr != nil {
 		metricsSource.LoadedIndexes = indexMgr.LoadedCount
 	}

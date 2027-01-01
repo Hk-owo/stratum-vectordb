@@ -35,6 +35,7 @@ type ChunkGarbageCollectorImpl struct {
 	serviceLease  atomic.Pointer[storage.ServiceLease]
 	cfg           ChunkGarbageCollectorConfig
 	pacer         *gcPacer
+	metrics       gcMetrics
 	logger        *zap.Logger
 }
 

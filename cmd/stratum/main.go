@@ -17,6 +17,7 @@ import (
 	"go.uber.org/zap"
 
 	"stratum/internal/authmeta"
+	"stratum/internal/coordinator"
 	"stratum/internal/nodestate"
 	"stratum/internal/plane"
 	"stratum/internal/raft"
@@ -112,6 +113,10 @@ func main() {
 		logger.Fatal("failed to listen", zap.String("addr", cfg.GRPCAddr), zap.Error(err))
 	}
 
+	var gcMetricsFn func() coordinator.GCMetricsSnapshot
+	if stor != nil && a.gcImpl != nil {
+		gcMetricsFn = a.gcImpl.MetricsSnapshot
+	}
 	startShutdownWatcher(shutdownDeps{
 		cfg:        cfg,
 		logger:     logger,
@@ -120,6 +125,7 @@ func main() {
 		indexMgr:   h.concreteIndexMgr,
 		chunkStore: h.concreteChunk,
 		rpcMetrics: rpcMetrics,
+		gcMetrics:  gcMetricsFn,
 	})
 
 	chainTails, chainTailsFn := newLagCatchup(lagCatchupDeps{
