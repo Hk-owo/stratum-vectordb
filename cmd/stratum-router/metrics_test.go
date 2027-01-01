@@ -140,15 +140,18 @@ func TestRouterBreakerCollectorAllThreeStates(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	body := rec.Body.String()
+	lines := make(map[string]bool)
+	for _, line := range strings.Split(rec.Body.String(), "\n") {
+		lines[strings.TrimSpace(line)] = true
+	}
 	for _, want := range []string{
 		`stratum_router_breaker_open{addr="ctrl-closed",layer="control"} 0`,
 		`stratum_router_breaker_open{addr="ctrl-half",layer="control"} 0.5`,
 		`stratum_router_breaker_open{addr="stor-open",layer="storage"} 1`,
 		`stratum_router_inflight_requests{addr="ctrl-half",layer="control"} 2`,
 	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("metrics output missing %q:\n%s", want, body)
+		if !lines[want] {
+			t.Fatalf("metrics output missing exact line %q:\n%s", want, rec.Body.String())
 		}
 	}
 }

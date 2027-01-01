@@ -93,19 +93,35 @@ export function LevelTimelineChart({
           ]
           let cursorY = padTop + plotH
 
+          const toggleBucket = () => {
+            if (onSelectBucket !== undefined) {
+              onSelectBucket(selected ? null : { startMs: b.bucketMs, endMs: b.endMs })
+            }
+          }
+          const interactive = onSelectBucket !== undefined
+          const bucketSummary = `${b.label} · 共 ${b.total} 条（ERROR ${b.error} / WARN ${b.warn} / INFO ${b.info} / DEBUG ${b.debug}）`
+
           return (
             <g
               key={b.bucketMs}
-              className={onSelectBucket !== undefined ? 'chart-bar-clickable' : undefined}
-              onClick={() => {
-                if (onSelectBucket !== undefined) {
-                  onSelectBucket(selected ? null : { startMs: b.bucketMs, endMs: b.endMs })
-                }
-              }}
+              className={interactive ? 'chart-bar-clickable' : undefined}
+              role={interactive ? 'button' : undefined}
+              tabIndex={interactive ? 0 : undefined}
+              aria-pressed={interactive ? selected : undefined}
+              aria-label={interactive ? `筛选时间桶 ${bucketSummary}` : undefined}
+              onClick={interactive ? toggleBucket : undefined}
+              onKeyDown={
+                interactive
+                  ? (e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        toggleBucket()
+                      }
+                    }
+                  : undefined
+              }
             >
-              <title>
-                {`${b.label} · 共 ${b.total} 条（ERROR ${b.error} / WARN ${b.warn} / INFO ${b.info} / DEBUG ${b.debug}）`}
-              </title>
+              <title>{bucketSummary}</title>
               {selected && (
                 <rect
                   x={x - 2}
