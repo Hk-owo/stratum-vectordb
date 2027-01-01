@@ -31,6 +31,8 @@ type opsManager struct {
 	// this mux with the prefix stripped.
 	opsMux *http.ServeMux
 
+	metrics *metricsHub
+
 	client *http.Client // for cross-node forwarding + liveness probes
 }
 
@@ -142,6 +144,7 @@ func (m *opsManager) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /ops/config", m.handleGetConfig)
 	mux.HandleFunc("PUT /ops/config", m.handlePutConfig)
 	mux.HandleFunc("GET /ops/logs/{service}", m.handleLogs)
+	mux.HandleFunc("GET /ops/metrics", m.handleMetrics)
 
 	// --- docker 集群管理（集群级统一参数，转调 scripts/cluster.sh） ---
 	mux.HandleFunc("GET /ops/docker/status", m.handleDockerStatus)
@@ -249,6 +252,20 @@ func (m *opsManager) handleStartStop(action string) http.HandlerFunc {
 		}
 		writeOpsJSON(w, http.StatusOK, map[string]any{"ok": true, "results": results})
 	}
+}
+
+func (m *opsManager) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	m.mu.Lock()
+	hub := m.metrics
+	m.mu.Unlock()
+	if hub == nil {
+		writeOpsJSON(w, http.StatusOK, ClusterMetricsSnapshot{
+			Nodes:  []NodeMetricsSnapshot{},
+			Router: RouterMetricsSnapshot{History: []MetricsSample{}},
+		})
+		return
+	}
+	writeOpsJSON(w, http.StatusOK, hub.Snapshot())
 }
 
 // handleLogs tails the local service log file.

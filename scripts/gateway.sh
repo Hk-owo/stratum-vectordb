@@ -56,6 +56,8 @@ GATEWAY_PID_FILE="$ROOT/run/.gateway.pid"
 HTTP_ADDR="${STRATUM_HTTP_ADDR:-127.0.0.1:8081}"
 HTTP_PORT="${HTTP_ADDR##*:}"
 ROUTER_ADDR="${STRATUM_ROUTER_ADDR:-127.0.0.1:7009}"
+ROUTER_METRICS_ADDR="${STRATUM_ROUTER_METRICS_ADDR:-127.0.0.1:9099}"
+NODE_METRICS_ADDRS="${STRATUM_NODE_METRICS_ADDRS:-}"
 
 # ---------- 服务站凭据与信任标记（H3/H4） ----------
 # 与 scripts/cluster.sh 同一套约定，同一个 run/ 目录：run/station-secret 是节点与
@@ -263,6 +265,14 @@ resolve_addrs() {
     for ((i = 0; i < storage_count; i++)); do STORAGE_ADDRS+="localhost:$((storage_base + i)),"; done
     STORAGE_ADDRS="${STORAGE_ADDRS%,}"
   fi
+  # 与 scripts/cluster.sh 对齐共享密钥路径：两层在 run/docker-both/，单层在 run/docker/。
+  if [[ -z "${STRATUM_STATION_SECRET:-}" ]]; then
+    if [[ -n "$STORAGE_ADDRS" && -s "$ROOT/run/docker-both/station-secret" ]]; then
+      STATION_SECRET_FILE="$ROOT/run/docker-both/station-secret"
+    elif [[ -z "$STORAGE_ADDRS" && -s "$ROOT/run/docker/station-secret" ]]; then
+      STATION_SECRET_FILE="$ROOT/run/docker/station-secret"
+    fi
+  fi
   log "集群形态：节点 $CLUSTER_ADDRS${STORAGE_ADDRS:+｜存储组 $STORAGE_ADDRS}"
 }
 
@@ -299,6 +309,9 @@ ensure_station() {
     auth+=(-tokens "$STATION_TOKENS")
   else
     warn "没有凭据表（$STATION_TOKENS）：服务站不校验调用方凭据"
+  fi
+  if [[ -n "$ROUTER_METRICS_ADDR" ]]; then
+    auth+=(-metrics-addr "$ROUTER_METRICS_ADDR")
   fi
   if [[ -n "$STORAGE_ADDRS" ]]; then
     nohup "$STATION_BIN" -listen "$ROUTER_ADDR" -nodes "$CLUSTER_ADDRS" -storage-nodes "$STORAGE_ADDRS" \
@@ -387,6 +400,12 @@ start_gateway_host() {
   # 复用已有的 run/console-token；不存在就生成（与 ensure_station 用的是同一段逻辑）。
   ensure_station_credentials
   local args=(-grpc-addr "$ROUTER_ADDR" -http-addr "$HTTP_ADDR" -static "$STATIC" -ops-config "$OPS_CONFIG")
+  if [[ -n "$ROUTER_METRICS_ADDR" ]]; then
+    args+=(-router-metrics-addr "$ROUTER_METRICS_ADDR")
+  fi
+  if [[ -n "$NODE_METRICS_ADDRS" ]]; then
+    args+=(-node-metrics-addrs "$NODE_METRICS_ADDRS")
+  fi
   if [[ -s "$CONSOLE_TOKEN_FILE" ]]; then
     args+=(-station-token "$(<"$CONSOLE_TOKEN_FILE")")
   else

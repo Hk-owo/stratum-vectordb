@@ -205,6 +205,61 @@ export interface DockerNodeLogs {
   log: string
 }
 
+/** GET /ops/metrics：单次时序采样点（metrics_hub.go 的 MetricsSample）。 */
+export interface MetricsSample {
+  ts_ms: number
+  qps: number
+  error_rate: number
+  p95_ms: number
+  avg_ms: number
+  loaded_indexes: number
+  chunk_store_bytes: number
+  mem_alloc_bytes: number
+  goroutines: number
+}
+
+export interface NodeMetricsSnapshot {
+  id: string
+  addr: string
+  online: boolean
+  error?: string
+  current?: MetricsSample
+  history: MetricsSample[]
+}
+
+export interface RouterUpstreamNode {
+  addr: string
+  layer: string
+  breaker_state: 'closed' | 'open' | 'half_open' | string
+  window_failures: number
+  window_total: number
+  inflight: number
+}
+
+export interface RouterStatusSnapshot {
+  timestamp: string
+  control_nodes: RouterUpstreamNode[]
+  storage_nodes: RouterUpstreamNode[]
+  open_breakers: number
+}
+
+export interface RouterMetricsSnapshot {
+  configured: boolean
+  addr?: string
+  online: boolean
+  error?: string
+  current?: MetricsSample
+  history: MetricsSample[]
+  status?: RouterStatusSnapshot
+}
+
+export interface ClusterMetricsSnapshot {
+  collected_at: string
+  configured: boolean
+  nodes: NodeMetricsSnapshot[]
+  router: RouterMetricsSnapshot
+}
+
 // ---------------------------------------------------------------- 路径
 
 /**
@@ -301,6 +356,7 @@ export const opsQk = {
   dockerStatus: ['ops', 'docker', 'status'] as const,
   dockerConfig: ['ops', 'docker', 'config'] as const,
   dockerLogs: (id: number, lines: number) => ['ops', 'docker', 'logs', id, lines] as const,
+  metrics: ['ops', 'metrics'] as const,
 }
 
 // ---------------------------------------------------------------- 读
@@ -392,6 +448,16 @@ export function useDockerNodeLogs(
     queryFn: () => api.get<DockerNodeLogs>(`/ops/docker/logs/${nodeId as number}?lines=${lines}`),
     enabled: nodeId !== null,
     refetchInterval: refetchIntervalMs,
+    retry: false,
+  })
+}
+
+export function useClusterMetrics(refetchIntervalMs = 5000, enabled = true) {
+  return useQuery({
+    queryKey: opsQk.metrics,
+    queryFn: () => api.get<ClusterMetricsSnapshot>('/ops/metrics'),
+    enabled,
+    refetchInterval: refetchIntervalMs > 0 ? refetchIntervalMs : false,
     retry: false,
   })
 }

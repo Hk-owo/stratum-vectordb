@@ -114,6 +114,10 @@ func main() {
 	stationToken := flag.String("station-token", "",
 		"credential this gateway presents to the service station when the incoming request has none "+
 			"(the console's own credential); empty means requests without an Authorization header are sent unauthenticated")
+	routerMetricsAddr := flag.String("router-metrics-addr", "",
+		"optional HTTP address of stratum-router /metrics and /router/status endpoint (overrides console.yaml)")
+	nodeMetricsAddrs := flag.String("node-metrics-addrs", "",
+		"optional comma-separated node metrics endpoints (e.g. node1=127.0.0.1:9091,node2=127.0.0.1:9092)")
 	flag.Parse()
 
 	// Non-blocking dial: the gateway starts even if the backend is down,
@@ -153,6 +157,33 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to init ops console: %v", err)
 	}
+
+	// Build metrics hub from CLI flags + console.yaml endpoints.
+	targets := parseNodeMetricsFlag(*nodeMetricsAddrs)
+	opsMgr.mu.Lock()
+	cfgRouterMetrics := opsMgr.cfg.RouterMetricsAddr
+	if len(targets) == 0 {
+		for _, cn := range opsMgr.cfg.Cluster {
+			if strings.TrimSpace(cn.MetricsAddr) != "" {
+				targets = append(targets, MetricTarget{
+					ID:   "node-" + strconv.Itoa(cn.ID),
+					Addr: cn.MetricsAddr,
+				})
+			}
+		}
+	}
+	opsMgr.mu.Unlock()
+	rMetricsAddr := strings.TrimSpace(*routerMetricsAddr)
+	if rMetricsAddr == "" {
+		rMetricsAddr = strings.TrimSpace(cfgRouterMetrics)
+	}
+	metricsCtx, cancelMetrics := context.WithCancel(context.Background())
+	defer cancelMetrics()
+	hub := newMetricsHub(targets, rMetricsAddr)
+	opsMgr.mu.Lock()
+	opsMgr.metrics = hub
+	opsMgr.mu.Unlock()
+	hub.Start(metricsCtx, 5*time.Second)
 
 	mux := http.NewServeMux()
 	g.registerRoutes(mux)
