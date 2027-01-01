@@ -98,10 +98,18 @@ func TestBarrier_WaitQuiesceDrainsOnlyPreFenceWriters(t *testing.T) {
 		done <- hadPre
 	}()
 
+	// Wait deterministically until WaitQuiesce has entered PhaseQuiescing.
+	deadline := time.Now().Add(2 * time.Second)
+	for b.Phase(kb) != PhaseQuiescing {
+		if time.Now().After(deadline) {
+			t.Fatal("WaitQuiesce never transitioned to PhaseQuiescing")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	select {
 	case <-done:
 		t.Fatal("WaitQuiesce returned while pre-fence writer was still active")
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
 
 	// Release only the pre-fence writer; postTok is still active!
@@ -116,6 +124,126 @@ func TestBarrier_WaitQuiesceDrainsOnlyPreFenceWriters(t *testing.T) {
 		t.Fatal("WaitQuiesce blocked on post-fence writer")
 	}
 	b.EndCycle(kb)
+}
+
+func TestBarrier_PreFenceExitBeforeWaitQuiesceStillReported(t *testing.T) {
+	b := New()
+	const kb = "kb-early-exit"
+
+	preTok := b.EnterWrite(kb)
+	ep, ok := b.BeginMark(kb)
+	if !ok {
+		t.Fatal("BeginMark failed")
+	}
+	// Pre-fence writer exits during Phase 1 (before WaitQuiesce is called).
+	b.LeaveWrite(preTok)
+
+	hadPre, err := b.WaitQuiesce(context.Background(), kb, ep)
+	if err != nil {
+		t.Fatalf("WaitQuiesce: %v", err)
+	}
+	if !hadPre {
+		t.Fatal("expected hadPreFence=true even when pre-fence writer exited before WaitQuiesce")
+	}
+	b.EndCycle(kb)
+}
+
+func TestBarrier_BeginMarkWaitAndContextCancel(t *testing.T) {
+	b := New()
+	const kb = "kb-wait"
+
+	ep1, ok := b.BeginMark(kb)
+	if !ok || ep1 != 1 {
+		t.Fatalf("BeginMark = (%d, %v), want (1, true)", ep1, ok)
+	}
+
+	// Context cancellation while waiting for idle returns ctx.Err().
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := b.BeginMarkWait(cancelCtx, kb); err == nil {
+		t.Fatal("expected context.Canceled from BeginMarkWait")
+	}
+
+	// Wait for cycle 1 to end, then acquire cycle 2.
+	ep2Ch := make(chan uint64, 1)
+	go func() {
+		ep2, err := b.BeginMarkWait(context.Background(), kb)
+		if err != nil {
+			t.Errorf("BeginMarkWait: %v", err)
+			return
+		}
+		ep2Ch <- ep2
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	b.EndCycle(kb)
+
+	select {
+	case ep2 := <-ep2Ch:
+		if ep2 != 2 {
+			t.Fatalf("ep2 = %d, want 2", ep2)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("BeginMarkWait did not wake after EndCycle")
+	}
+
+	// WaitQuiesce context cancel when a pre-fence writer is active.
+	b.EndCycle(kb)
+	preTok := b.EnterWrite(kb)
+	ep3, _ := b.BeginMark(kb)
+	qCtx, qCancel := context.WithCancel(context.Background())
+	qCancel()
+	if hadPre, err := b.WaitQuiesce(qCtx, kb, ep3); err == nil || !hadPre {
+		t.Fatalf("WaitQuiesce(canceled) = (%v, %v), want (true, canceled)", hadPre, err)
+	}
+	b.LeaveWrite(preTok)
+	b.EndCycle(kb)
+}
+
+func TestBarrier_NilAndPhaseStrings(t *testing.T) {
+	var nilB *Barrier
+	tok := nilB.EnterWrite("kb")
+	nilB.LeaveWrite(tok)
+	nilB.MarkChunk("kb", "c1")
+	nilB.MarkVersion("kb", 1)
+	nilB.MarkArtifact("kb", 1)
+	if nilB.Phase("kb") != PhaseIdle {
+		t.Fatal("nil barrier phase must be idle")
+	}
+	if nilB.IsVersionMarked("kb", 1) || nilB.IsArtifactMarked("kb", 1) {
+		t.Fatal("nil barrier must report unmarked")
+	}
+	if had, err := nilB.WaitQuiesce(context.Background(), "kb", 1); had || err != nil {
+		t.Fatalf("nil WaitQuiesce = (%v, %v)", had, err)
+	}
+	c, v, a := nilB.BeginSweep("kb")
+	if c != nil || v != nil || a != nil {
+		t.Fatal("nil BeginSweep must return nils")
+	}
+	if err := nilB.WithChunkDeleteGuard("kb", "c1", func(res bool) error {
+		if res {
+			t.Fatal("nil guard must report resurrected=false")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("nil WithChunkDeleteGuard: %v", err)
+	}
+	nilB.EndCycle("kb")
+
+	for _, tc := range []struct {
+		p    Phase
+		want string
+	}{
+		{PhaseIdle, "idle"},
+		{PhaseMarking, "marking"},
+		{PhaseQuiescing, "quiescing"},
+		{PhaseSweeping, "sweeping"},
+		{Phase(99), "unknown"},
+	} {
+		if got := tc.p.String(); got != tc.want {
+			t.Errorf("Phase(%d).String() = %q, want %q", tc.p, got, tc.want)
+		}
+	}
 }
 
 func TestBarrier_ConcurrentMarkAndDeleteGuard_RaceFree(t *testing.T) {

@@ -518,3 +518,46 @@ func TestStore_MaxBytesLRUEviction(t *testing.T) {
 		t.Fatalf("after 2nd view stats = %+v (budget=%d), want entries=1 evictions=1 mem<=budget", st, budget)
 	}
 }
+
+func TestStore_ListVersionIDs(t *testing.T) {
+	dir := t.TempDir()
+	store := versionview.NewStore(versionview.Config{DataDir: dir, MaxEntries: 4})
+
+	// Empty KB returns nil without error.
+	if got, err := store.ListVersionIDs("kb-empty"); err != nil || len(got) != 0 {
+		t.Fatalf("empty KB ListVersionIDs = (%v, %v), want (nil, nil)", got, err)
+	}
+	// Invalid KB path segment is rejected.
+	if _, err := store.ListVersionIDs("../escape"); err == nil {
+		t.Fatal("expected error for invalid kbID")
+	}
+
+	// Warm v1 (both L0 + L1) and v2 (both L0 + L1), then create an L1-only v5
+	// plus a non-.vview temp file and subdirectory that should be ignored.
+	store.Warm("kb-list", 1, []string{"d1"}, map[string][]uint32{"c1": {0}})
+	store.Warm("kb-list", 2, []string{"d2"}, map[string][]uint32{"c2": {0}})
+	kbDir := filepath.Join(dir, "version-view", "kb-list")
+	if err := os.WriteFile(filepath.Join(kbDir, "5.vview"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kbDir, "7.vview.tmp"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(kbDir, "subdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := store.ListVersionIDs("kb-list")
+	if err != nil {
+		t.Fatalf("ListVersionIDs: %v", err)
+	}
+	want := []int64{1, 2, 5}
+	if len(got) != len(want) {
+		t.Fatalf("ListVersionIDs = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ListVersionIDs[%d] = %d, want %d (full=%v)", i, got[i], want[i], got)
+		}
+	}
+}

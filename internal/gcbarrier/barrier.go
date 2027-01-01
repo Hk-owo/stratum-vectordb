@@ -84,12 +84,14 @@ type kbBarrier struct {
 
 	// Lock ordering: mu -> shards[i].mu. Mutators and delete guards only ever
 	// acquire a single shard mutex (never mu), so deadlock is impossible.
-	mu              sync.Mutex
-	epoch           uint64
-	activeWriters   map[uint64]int
-	quiesceCh       chan struct{}
-	markedVersions  map[int64]struct{}
-	markedArtifacts map[int64]struct{}
+	mu                 sync.Mutex
+	epoch              uint64
+	activeWriters      map[uint64]int
+	hadPreFenceWriters bool
+	quiesceCh          chan struct{}
+	idleCh             chan struct{}
+	markedVersions     map[int64]struct{}
+	markedArtifacts    map[int64]struct{}
 
 	shards [numShards]chunkShard
 }
@@ -130,6 +132,7 @@ func (b *Barrier) getOrCreateKB(kbID string) *kbBarrier {
 		kb = &kbBarrier{
 			activeWriters: make(map[uint64]int),
 			quiesceCh:     make(chan struct{}),
+			idleCh:        make(chan struct{}),
 		}
 		b.kbs[kbID] = kb
 	}
@@ -241,7 +244,43 @@ func (b *Barrier) BeginMark(kbID string) (uint64, bool) {
 	if Phase(kb.phase.Load()) != PhaseIdle {
 		return 0, false
 	}
+	return b.startMarkLocked(kb), true
+}
+
+// BeginMarkWait waits until kbID is in PhaseIdle (respecting ctx) and then
+// transitions it to PhaseMarking. Used by synchronous version reclamation
+// (ReclaimVersionChunks) so an overlapping background cycle never causes
+// per-version reclamation to be silently skipped.
+func (b *Barrier) BeginMarkWait(ctx context.Context, kbID string) (uint64, error) {
+	kb := b.getOrCreateKB(kbID)
+	kb.mu.Lock()
+	for Phase(kb.phase.Load()) != PhaseIdle {
+		ch := kb.idleCh
+		kb.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-ch:
+		}
+		kb.mu.Lock()
+	}
+	ep := b.startMarkLocked(kb)
+	kb.mu.Unlock()
+	return ep, nil
+}
+
+func (b *Barrier) startMarkLocked(kb *kbBarrier) uint64 {
 	kb.epoch++
+	// Record whether ANY pre-fence writer was already active at Phase 0 so
+	// WaitQuiesce reports hadPreFence=true even if that writer exits during
+	// Phase 1 before WaitQuiesce is called.
+	kb.hadPreFenceWriters = false
+	for ep, count := range kb.activeWriters {
+		if ep < kb.epoch && count > 0 {
+			kb.hadPreFenceWriters = true
+			break
+		}
+	}
 	kb.markedVersions = make(map[int64]struct{})
 	kb.markedArtifacts = make(map[int64]struct{})
 	for i := range kb.shards {
@@ -251,7 +290,7 @@ func (b *Barrier) BeginMark(kbID string) (uint64, bool) {
 		sh.mu.Unlock()
 	}
 	kb.phase.Store(uint32(PhaseMarking))
-	return kb.epoch, true
+	return kb.epoch
 }
 
 // WaitQuiesce transitions kbID to PhaseQuiescing and waits until all writers
@@ -259,14 +298,15 @@ func (b *Barrier) BeginMark(kbID string) (uint64, bool) {
 // at or after fenceEpoch are NOT blocked because they are already covered by
 // the active write barrier.
 //
-// Returns hadPreFence=true if at least one pre-fence writer was active when
-// WaitQuiesce started.
+// Returns hadPreFence=true if at least one pre-fence writer was active at
+// BeginMark or when WaitQuiesce started.
 func (b *Barrier) WaitQuiesce(ctx context.Context, kbID string, fenceEpoch uint64) (hadPreFence bool, err error) {
 	kb := b.getKB(kbID)
 	if kb == nil {
 		return false, nil
 	}
 	kb.mu.Lock()
+	hadPreFence = kb.hadPreFenceWriters
 	if Phase(kb.phase.Load()) == PhaseMarking {
 		kb.phase.Store(uint32(PhaseQuiescing))
 	}
@@ -383,6 +423,7 @@ func (b *Barrier) EndCycle(kbID string) {
 	kb.mu.Lock()
 	defer kb.mu.Unlock()
 	kb.phase.Store(uint32(PhaseIdle))
+	kb.hadPreFenceWriters = false
 	kb.markedVersions = nil
 	kb.markedArtifacts = nil
 	for i := range kb.shards {
@@ -391,4 +432,6 @@ func (b *Barrier) EndCycle(kbID string) {
 		sh.marked = nil
 		sh.mu.Unlock()
 	}
+	close(kb.idleCh)
+	kb.idleCh = make(chan struct{})
 }

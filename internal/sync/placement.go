@@ -40,26 +40,13 @@ func (h *PushHandler) enterMutation(ctx context.Context, kbID string) (context.C
 	if err != nil {
 		return ctx, func() {}, err
 	}
-	var release func()
 	if snap, ok := storage.Bound(ctx, kbID); ok {
-		ctx, release, err = storage.EnterMutation(ctx, h.executionGate, snap)
-		if err != nil {
-			return ctx, func() {}, err
-		}
-	} else if h.executionGate != nil {
+		return storage.EnterMutation(ctx, h.executionGate, snap)
+	}
+	if h.executionGate != nil {
 		return ctx, func() {}, serrors.ErrPlacementUnknown
-	} else {
-		release = func() {}
 	}
-	if h.follower != nil && h.follower.gcBarrier != nil {
-		tok := h.follower.gcBarrier.EnterWrite(kbID)
-		prevRelease := release
-		release = func() {
-			h.follower.gcBarrier.LeaveWrite(tok)
-			prevRelease()
-		}
-	}
-	return ctx, release, nil
+	return ctx, func() {}, nil
 }
 
 func (h *PushHandler) bindPlacement(ctx context.Context, kbID string) (context.Context, error) {

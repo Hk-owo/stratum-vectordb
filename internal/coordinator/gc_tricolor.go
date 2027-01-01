@@ -237,10 +237,23 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 	ctx = c
 
 	// Phase 0: Root Freeze & Barrier On.
-	epoch, ok := g.cfg.Barrier.BeginMark(kbID)
-	if !ok {
-		// Another cycle is already running on this KB.
-		return stats, nil
+	// When reclaiming a specific deleted version (exceptVersionID > 0), wait
+	// for any overlapping background cycle to finish so we never silently skip
+	// reclamation before LocalVersionDropper removes VersionDocList.
+	var epoch uint64
+	if exceptVersionID > 0 {
+		var waitErr error
+		epoch, waitErr = g.cfg.Barrier.BeginMarkWait(ctx, kbID)
+		if waitErr != nil {
+			return stats, fmt.Errorf("chunk-gc: phase0 BeginMarkWait(%s): %w", kbID, waitErr)
+		}
+	} else {
+		var ok bool
+		epoch, ok = g.cfg.Barrier.BeginMark(kbID)
+		if !ok {
+			// Another cycle is already running on this KB.
+			return stats, nil
+		}
 	}
 	defer g.cfg.Barrier.EndCycle(kbID)
 	stats.Epoch = epoch
@@ -250,9 +263,11 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 		return stats, fmt.Errorf("chunk-gc: phase0 ListVersions(%s): %w", kbID, err)
 	}
 	stats.LiveVersions = len(liveVersions)
-	if len(liveVersions) == 0 {
-		// Empty KB or every version is Deleting: leave cleanup to the delete
-		// flow itself (matching ADR-0016).
+	if len(liveVersions) == 0 && exceptVersionID == 0 {
+		// Background sweep on an empty KB or a KB whose every version is
+		// Deleting: leave cleanup to the delete flow itself (ADR-0016).
+		// When exceptVersionID > 0, proceed so the deleted sole version's
+		// chunks are actually reclaimed.
 		if g.pacer != nil {
 			g.pacer.recordCycleDone(kbID, 0)
 		}
@@ -293,27 +308,36 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 	}
 
 	// If pre-fence writers finished after Phase 0 or a newer version committed,
-	// incrementally mark any newly landed VersionDocList entries.
+	// re-mark live versions using a fresh doc deduplication set so updates to
+	// previously visited docIDs pick up newly added chunk mappings.
 	tail, err := g.cfg.RaftNode.LastVersionID(ctx, kbID)
 	if err != nil {
 		return stats, fmt.Errorf("chunk-gc: phase2 LastVersionID(%s): %w", kbID, err)
 	}
-	if tail == 0 {
+	if tail == 0 && exceptVersionID == 0 {
 		return stats, nil
 	}
-	if hadPreFence || tail != liveVersions[len(liveVersions)-1] {
+	var prevTail int64
+	if len(liveVersions) > 0 {
+		prevTail = liveVersions[len(liveVersions)-1]
+	}
+	if hadPreFence || (tail != 0 && tail != prevTail) {
 		freshLive, err := g.liveVersionIDs(ctx, kbID, exceptVersionID)
 		if err != nil {
 			return stats, fmt.Errorf("chunk-gc: phase2 re-read ListVersions(%s): %w", kbID, err)
 		}
-		if len(freshLive) == 0 {
+		if len(freshLive) == 0 && exceptVersionID == 0 {
 			return stats, nil
 		}
 		for _, v := range freshLive {
 			blackVersions[v] = struct{}{}
 		}
-		if err := g.markVersions(ctx, kbID, freshLive, visitedDocs, blackChunks); err != nil {
+		remarkDocs := make(map[string]struct{})
+		if err := g.markVersions(ctx, kbID, freshLive, remarkDocs, blackChunks); err != nil {
 			return stats, err
+		}
+		for d := range remarkDocs {
+			visitedDocs[d] = struct{}{}
 		}
 	}
 
@@ -472,11 +496,22 @@ func (g *ChunkGarbageCollectorImpl) sweepDerivedFiles(
 	}
 
 	if g.cfg.IndexRetention != nil {
+		kbMeta, err := g.cfg.RaftNode.GetKB(ctx, kbID)
+		if err != nil {
+			// Skip disk retention when the active version cannot be read,
+			// avoiding deleting the active version's on-disk index under an
+			// incomplete protection set.
+			if g.logger != nil {
+				g.logger.Warn("chunk-gc: stage3a GetKB failed; skipping index retention",
+					zap.String("kb_id", kbID), zap.Error(err))
+			}
+			return reclaimed, nil
+		}
 		protectedSet := make(map[int64]struct{}, len(barrierArtifacts)+2)
 		if tailVersion > 0 {
 			protectedSet[tailVersion] = struct{}{}
 		}
-		if kbMeta, err := g.cfg.RaftNode.GetKB(ctx, kbID); err == nil && kbMeta.ActiveVersionID > 0 {
+		if kbMeta.ActiveVersionID > 0 {
 			protectedSet[kbMeta.ActiveVersionID] = struct{}{}
 		}
 		for v := range barrierArtifacts {
