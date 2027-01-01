@@ -68,6 +68,7 @@ func main() {
 	ownerActiveOverflowInflight := flag.Int("index-owner-active-overflow-inflight", router.DefaultActiveOverflowInflight,
 		"rank-0 inflight threshold for Strategy B overflow to rank-1 (<= 0 = disabled)")
 	logLevel := flag.String("log-level", "info", "log level; debug enables the per-stage write timings")
+	metricsAddr := flag.String("metrics-addr", "", "optional HTTP listen address for /metrics and /router/status (disabled when empty)")
 	flag.Parse()
 
 	split := func(v string) []string {
@@ -144,6 +145,16 @@ func main() {
 	defer stopRoutes()
 	rt.Start(routeCtx)
 
+	var rpcMetrics *service.RPCMetrics
+	if *metricsAddr != "" {
+		rpcMetrics = service.NewRPCMetrics()
+	}
+
+	metricsSrv, err := startRouterMetricsServer(*metricsAddr, logger, rt, rpcMetrics)
+	if err != nil {
+		logger.Warn("router metrics endpoint not started", zap.Error(err))
+	}
+
 	gs := grpc.NewServer(
 		// The station forwards to nodes, but it also runs handlers of its own
 		// (translating and grading calls, reading its route table), and it is the
@@ -155,8 +166,16 @@ func main() {
 		// and without it they cross this boundary as `code = Unknown` with no reason —
 		// a transient election then looks permanent to every caller that decides on the
 		// reason (internal/router/wire_errors.go).
-		grpc.ChainUnaryInterceptor(service.RecoveryUnary(logger.Sugar().Errorf), router.WireErrorsUnary()),
-		grpc.ChainStreamInterceptor(service.RecoveryStream(logger.Sugar().Errorf), router.WireErrorsStream()),
+		grpc.ChainUnaryInterceptor(
+			service.RecoveryUnary(logger.Sugar().Errorf),
+			rpcMetrics.UnaryInterceptor(),
+			router.WireErrorsUnary(),
+		),
+		grpc.ChainStreamInterceptor(
+			service.RecoveryStream(logger.Sugar().Errorf),
+			rpcMetrics.StreamInterceptor(),
+			router.WireErrorsStream(),
+		),
 	)
 	pb.RegisterKnowledgeBaseServiceServer(gs, router.NewKBServer(rt))
 	pb.RegisterQueryServiceServer(gs, router.NewQueryServer(rt))
@@ -179,6 +198,11 @@ func main() {
 	go func() {
 		<-sigCh
 		log.Printf("received signal, shutting down")
+		if metricsSrv != nil {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = metricsSrv.Shutdown(shutdownCtx)
+			cancel()
+		}
 		gs.GracefulStop()
 	}()
 	if err := gs.Serve(lis); err != nil {

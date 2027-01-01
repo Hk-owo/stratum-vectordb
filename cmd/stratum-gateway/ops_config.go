@@ -34,6 +34,10 @@ type OpsConfig struct {
 	// 启用后控制台通过转调编排脚本 scripts/cluster.sh 管理节点生命周期。
 	Docker DockerClusterConfig `yaml:"docker" json:"docker"`
 
+	// RouterMetricsAddr is the optional HTTP address of stratum-router's
+	// /metrics and /router/status server (e.g. "http://127.0.0.1:9099").
+	RouterMetricsAddr string `yaml:"router_metrics_addr,omitempty" json:"router_metrics_addr,omitempty"`
+
 	Services ServiceConfigs `yaml:"services" json:"services"`
 }
 
@@ -71,6 +75,7 @@ const TopologyTwoTier = "two-tier"
 type ClusterNode struct {
 	ID          int    `yaml:"id" json:"id"`
 	GatewayAddr string `yaml:"gateway_addr" json:"gateway_addr"`
+	MetricsAddr string `yaml:"metrics_addr,omitempty" json:"metrics_addr,omitempty"`
 }
 
 // ServiceConfigs holds the startup parameters of the three managed local

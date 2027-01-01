@@ -10,13 +10,14 @@ import { SettingsDialog } from './components/SettingsDialog'
 import { ExitGuard } from './exit/ExitGuard'
 import { Documents } from './pages/Documents'
 import { History } from './pages/History'
+import { Observability } from './pages/Observability'
 import { Ops } from './pages/Ops'
 import { Search } from './pages/Search'
 import { SystemStatus } from './pages/SystemStatus'
 import { Versions } from './pages/Versions'
 import { loadPrefs, savePrefs } from './settings/store'
 
-type PageId = 'search' | 'documents' | 'versions' | 'history' | 'status' | 'ops'
+type PageId = 'search' | 'documents' | 'versions' | 'history' | 'status' | 'observability' | 'ops'
 
 const WORKSPACE_PAGES: ReadonlyArray<{ id: PageId; label: string }> = [
   { id: 'search', label: '检索' },
@@ -27,6 +28,7 @@ const WORKSPACE_PAGES: ReadonlyArray<{ id: PageId; label: string }> = [
 
 const ADMIN_PAGES: ReadonlyArray<{ id: PageId; label: string }> = [
   { id: 'status', label: '系统状态' },
+  { id: 'observability', label: '监控洞察' },
   { id: 'ops', label: '运维' },
 ]
 
@@ -220,6 +222,7 @@ export default function App() {
           )}
           {page === 'history' && <History />}
           {page === 'status' && <SystemStatus />}
+          {page === 'observability' && <Observability />}
           {page === 'ops' && <Ops />}
         </div>
       </main>
