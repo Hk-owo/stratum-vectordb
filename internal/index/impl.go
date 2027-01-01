@@ -515,8 +515,14 @@ type IndexManagerImpl struct {
 	deletedKBs      map[string]bool
 	deletedVersions map[indexKey]bool
 
+	// buildFailures tracks local per-(kbID, versionID) index build circuit
+	// breaker state in memory (never replicated to Raft). Guarded by mu.
+	buildFailures  map[indexKey]*buildFailureEntry
+	buildsOKTotal  uint64
+	buildsErrTotal uint64
+
 	callbacks        []BuildCompleteCallback
-	contextCallbacks []func(context.Context, string, int64, types.IndexStatus) error
+	contextCallbacks []func(context.Context, string, int64) error
 
 	logger *zap.Logger
 }

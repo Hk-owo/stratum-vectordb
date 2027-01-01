@@ -11,7 +11,6 @@ import (
 
 	vecstorepb "stratum/api/proto/vecstore"
 	stratumerrors "stratum/internal/errors"
-	"stratum/internal/types"
 )
 
 // §8.6(d) phase 2: collect the dead vectors out of a sealed flat or IVF artifact.
@@ -397,7 +396,7 @@ func (im *IndexManagerImpl) notifyArtifactRewritten(kbID string, versionID int64
 		if cb == nil {
 			continue
 		}
-		if err := cb(kbID, versionID, types.IndexStatusReady); err != nil {
+		if err := cb(kbID, versionID); err != nil {
 			im.logger.Warn("index: gc: artifact-changed notification failed; replicas keep the previous artifact",
 				zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(err))
 		}

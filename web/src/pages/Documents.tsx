@@ -180,7 +180,7 @@ export function Documents({
         kbId,
         parentVersionId: tail.kind === 'ok' ? tail.versionId : null,
         items: ready,
-        target: durableOnly ? 'DATA_DURABLE' : 'INDEX_READY',
+        target: 'DATA_DURABLE',
         onItem: patch,
       })
 

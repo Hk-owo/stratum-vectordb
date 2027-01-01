@@ -8,7 +8,6 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
-	"stratum/internal/types"
 	"stratum/testutil"
 )
 
@@ -40,9 +39,9 @@ func TestIndexManager_ReportsBuildStageTimings(t *testing.T) {
 	)
 	im.vectorIndexClient = vc
 
-	done := make(chan types.IndexStatus, 1)
-	im.RegisterBuildCallback(func(_ string, _ int64, status types.IndexStatus) error {
-		done <- status
+	done := make(chan struct{}, 1)
+	im.RegisterBuildCallback(func(_ string, _ int64) error {
+		done <- struct{}{}
 		return nil
 	})
 
@@ -50,10 +49,7 @@ func TestIndexManager_ReportsBuildStageTimings(t *testing.T) {
 		t.Fatalf("TriggerBuild: %v", err)
 	}
 	select {
-	case status := <-done:
-		if status != types.IndexStatusReady {
-			t.Fatalf("build status = %v, want READY", status)
-		}
+	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the build never completed")
 	}
@@ -65,8 +61,8 @@ func TestIndexManager_ReportsBuildStageTimings(t *testing.T) {
 	if got := fields["version_id"]; got != int64(1) {
 		t.Errorf("version_id = %v, want 1", got)
 	}
-	if got := fields["status"]; got != types.IndexStatusReady.String() {
-		t.Errorf("status = %v, want %s", got, types.IndexStatusReady.String())
+	if got := fields["outcome"]; got != "ok" {
+		t.Errorf("outcome = %v, want ok", got)
 	}
 	if got := fields["priority"]; got != "interactive" {
 		t.Errorf("priority = %v, want interactive (a writer is waiting on this build)", got)
@@ -111,29 +107,21 @@ func TestIndexManager_ReportsBuildStageTimingsOnFailure(t *testing.T) {
 	)
 	im.vectorIndexClient = vc
 
-	done := make(chan types.IndexStatus, 1)
-	im.RegisterBuildCallback(func(_ string, _ int64, status types.IndexStatus) error {
-		done <- status
-		return nil
-	})
-
 	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
 		t.Fatalf("TriggerBuild: %v", err)
 	}
-	select {
-	case status := <-done:
-		if !status.IsFailed() {
-			t.Fatalf("build status = %v, want a failed status", status)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the build never reported an outcome")
+	if !testutil.Eventually(10*time.Second, func() bool {
+		_, open := im.BuildCircuitOpen("kb-1", 1)
+		return open
+	}) {
+		t.Fatal("the failed build never recorded a circuit failure")
 	}
 
 	fields := testutil.LogFields(t, logs, "index: build timings")
 	if got, ok := fields["build_us"].(int64); !ok || got <= 0 {
 		t.Errorf("build_us = %v, want the failed attempt's time", fields["build_us"])
 	}
-	if got := fields["status"]; got == types.IndexStatusReady.String() {
-		t.Errorf("status = %v, want a failed status", got)
+	if got := fields["outcome"]; got != "failed" {
+		t.Errorf("outcome = %v, want failed", got)
 	}
 }

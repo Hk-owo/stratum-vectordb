@@ -192,6 +192,9 @@ func startGRPCServer(d grpcDeps) (*grpc.Server, net.Listener, error) {
 	// broke the storage layer's cursor reporter (see control_admin.go).
 	if storageLocal {
 		presenceChecker := stratumsync.NewPresenceChecker(stratumsync.PresenceCheckerConfig{Pool: d.peerPool})
+		if d.controlPlane != nil {
+			d.controlPlane.SetIndexPresence(presenceChecker.HasIndex)
+		}
 		querySvc := service.NewQueryService(rn, indexMgr, cdm, vd, ds, versionViews,
 			service.WithLocalVersionReporter(dataPlane),
 			service.WithBackfiller(dataPlane),

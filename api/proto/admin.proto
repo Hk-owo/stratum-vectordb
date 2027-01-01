@@ -18,8 +18,6 @@ package stratum;
 
 option go_package = "stratum/api/proto/stratum";
 
-import "knowledgebase.proto";
-
 // HealthStatus is the three-state health summary returned by HealthCheck.
 enum HealthStatus {
   HEALTH_STATUS_HEALTHY = 0;
@@ -30,23 +28,29 @@ enum HealthStatus {
 message StuckVersion {
   string kb_id = 1;
   int64 version_id = 2;
-  IndexStatus index_status = 3;
   int64 updated_at = 4;
 }
 
-// FailedVersion is a version the control layer declared FAILED_PERMANENT
-// (docs/参考/历史/Stratum_设计文档v13.md §10.1): its Saga spent the retry budget, nothing retries
-// it automatically, and only an operator can retry or abandon it. The cause
-// chain is carried along so acting on it needs no further digging.
+// FailedVersion is a version the control layer declared DATA_FAILED_PERMANENT:
+// its write spent the retry budget (or hit a fatal error), nothing retries it
+// automatically, and only an operator can abandon it via ForceAbandonVersion.
 message FailedVersion {
   string kb_id = 1;
   int64 version_id = 2;
   string reason = 3;       // why the last attempt failed (the storage layer's report)
   int32 failure_count = 4; // failed attempts before the verdict
-  // side is WHICH half of the version died (§10.1b). It is not decoration: the
-  // two verdicts are independent, their remedies differ (retry the write vs
-  // rebuild the index), and without it an operator cannot tell which to reach for.
-  FailureSide side = 5;
+}
+
+// IndexBuildFailure is a storage node's local in-memory circuit-breaker record
+// for a version whose index build failed. It is never stored in Raft; an
+// operator can reset it and re-trigger a build via RebuildIndex.
+message IndexBuildFailure {
+  string kb_id = 1;
+  int64 version_id = 2;
+  int32 failure_count = 3;
+  string last_error = 4;
+  int64 retry_after_unix = 5;
+  bool deterministic = 6;
 }
 
 message WALAlert {
@@ -67,15 +71,9 @@ service AdminService {
   rpc RebuildIndex(RebuildIndexRequest) returns (RebuildIndexResponse);
   rpc WarmupVersion(WarmupVersionRequest) returns (WarmupVersionResponse);
 
-  // The operator's three verbs for a version the control layer declared
-  // FAILED_PERMANENT (docs/参考/历史/Stratum_设计文档v13.md §10.1): see it, retry it, abandon it.
-  //
-  // They live here rather than on KnowledgeBaseService because the caller is an
-  // operator acting on a verdict, not an application working with a version — and
-  // because a deployment that never needs them can leave them unused without that
-  // showing up in the application's contract.
+  // Operator verbs for versions the control layer declared DATA_FAILED_PERMANENT:
+  // inspect them and abandon them.
   rpc ListFailedVersions(ListFailedVersionsRequest) returns (ListFailedVersionsResponse);
-  rpc ForceRetryVersion(ForceRetryVersionRequest) returns (ForceRetryVersionResponse);
   rpc ForceAbandonVersion(ForceAbandonVersionRequest) returns (ForceAbandonVersionResponse);
 }
 
@@ -88,64 +86,27 @@ message HealthCheckResponse {
 message GetSystemStatusRequest {}
 message GetSystemStatusResponse {
   HealthCheckResponse health = 1;
-  repeated StuckVersion stuck_versions = 2;
   repeated string delete_failed_kbs = 3;
   repeated WALAlert wal_alerts = 4;
   ResourceUsage resource_usage = 5;
   repeated StuckVersion deleting_versions = 6; // versions whose DeleteVersion cleanup is in progress or unfinished
-  // data_missing_versions lists PENDING versions whose data no candidate
-  // replica holds: they cannot become READY on their own and are only
-  // recoverable by the writer re-sending its changes under the same
-  // client_request_id (docs/参考/历史/Stratum_设计文档v13.md §7.12).
+  // data_missing_versions lists DATA_PENDING versions whose data no candidate
+  // replica holds: they are only recoverable by the writer re-sending its
+  // changes under the same client_request_id or discarding the version.
   repeated StuckVersion data_missing_versions = 7;
-  // failed_permanent_versions lists versions that will never become READY on
-  // their own: the control layer has declared them dead and only an operator
-  // can retry or abandon them (docs/参考/历史/Stratum_设计文档v13.md §10.1).
-  //
-  // The remedy is ForceRetryVersion (index side, revocable) or
-  // ForceAbandonVersion (removes the version from the chain). Abandoning is also
-  // what clears the verdict's leftovers on STORAGE nodes: a verdict travels the
-  // Raft log and so reaches only members, while a deletion is broadcast to every
-  // candidate replica.
+  // failed_permanent_versions lists versions whose data was declared
+  // DATA_FAILED_PERMANENT. The remedy is ForceAbandonVersion.
   repeated FailedVersion failed_permanent_versions = 8;
   // gc_blocked_versions lists ACTIVE versions whose artifact carries more dead
   // weight than the ratio allows, but which this node cannot collect because too
   // few replicas would remain serving (§8.6(d)).
-  //
-  // It is an ALERTING signal, not a failure: the data is intact, the version is
-  // queryable, and nothing was modified. What is wrong is that
-  // IndexServingReplicaMin leaves no replica free to rotate — with a replica
-  // count equal to the minimum, collection can never start and the artifact
-  // keeps its dead weight forever. The remedy is configuration, which is exactly
-  // why it has to be visible rather than silently endured.
   repeated GCBlockedVersion gc_blocked_versions = 9;
-  // reclaim diagnoses the §7.5 reclaim watermark — "which recorded changes may this node
-  // drop" — when it cannot be established at all.
-  //
-  // It exists because that failure is otherwise silent in the other direction: WAL
-  // reclamation simply stops for the knowledge base, and nothing else reports it. The
-  // state is not a fault — the watermark is deliberately conservative, and
-  // a required replica that is merely away holds it still — but it is also not visible
-  // anywhere else, and its remedy (dropping the node from storage.nodes) is a decision an
-  // operator has to make deliberately.
   ReclaimDiagnostics reclaim = 10;
-  // node_state is THIS node's own lifecycle phase, its own view of storage
-  // redundancy, and what it is currently working on
-  // (docs/已实施/storage-node-state-machine-plan.md §3).
-  //
-  // It is the one place to ask "what state is this node in". Before it, that
-  // answer was computed on demand in six unrelated places and differed by
-  // caller: the process phase was not represented at all, redundancy was
-  // re-derived from a report aggregate per call, and "index build in progress"
-  // was private to the index manager. The other fields of this response
-  // describe conditions that need a human; this one describes the node.
   NodeState node_state = 11;
-  // version_states lists this node's versions that are NOT at rest — being
-  // built, or with a failed build. Deliberately not every version: data
-  // present with no index is the designed state of a version nobody has asked
-  // for (lazy builds), and a node holding thousands of READY versions has
-  // nothing to report about each. What belongs here is the small, moving set.
   repeated VersionStateEntry version_states = 12;
+  // index_build_failures lists this storage node's local in-memory index build
+  // circuit-breaker entries. Resettable via RebuildIndex.
+  repeated IndexBuildFailure index_build_failures = 13;
 }
 
 // NodeState is the storage node's own lifecycle phase and local view
@@ -293,29 +254,7 @@ message ListFailedVersionsResponse {
   repeated FailedVersion versions = 1;
 }
 
-// ForceRetryVersionRequest asks the control layer to put one side of a terminated
-// version back into play.
-message ForceRetryVersionRequest {
-  string knowledge_base_id = 1;
-  int64 version_id = 2;
-}
-
-message ForceRetryVersionResponse {
-  bool success = 1;
-  // side names the half that was retried, so a caller that asked for "retry" and
-  // got success knows what it got.
-  //
-  // Only the INDEX side is retried by this RPC, and that is a property of the two
-  // verdicts rather than a limitation of the interface: an index-side verdict is a
-  // statement about a build, and a build can be revoked by rebuilding, while a
-  // DATA-side verdict says the version's data will never arrive — there is nothing
-  // to retry, and the honest answer is ForceAbandonVersion. Asking for a data-side
-  // retry is refused with that reason instead of silently succeeding at nothing.
-  FailureSide side = 2;
-}
-
-// ForceAbandonVersionRequest abandons a terminated version — the other answer to a
-// verdict the operator does not intend to fight.
+// ForceAbandonVersionRequest abandons a terminated version.
 message ForceAbandonVersionRequest {
   string knowledge_base_id = 1;
   int64 version_id = 2;

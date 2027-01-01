@@ -369,7 +369,7 @@ func (d *LocalDataPlane) RecoverLocalCursors(ctx context.Context, meta MetadataL
 					zap.Int64("version_id", v.VersionID),
 					zap.String("reason", reason),
 					zap.String("doc_id_set_hash", v.DocIDSetHash),
-					zap.String("index_status", v.IndexStatus.String()),
+					zap.String("data_status", v.DataStatus.String()),
 					zap.Int64("recovered_to", recovered))
 				break
 			}

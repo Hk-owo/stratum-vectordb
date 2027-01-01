@@ -60,17 +60,17 @@ func TestRaftNode(t *testing.T) {
 				if _, err := r.ProposeCreateVersion(ctx, "kb1", root); !errors.Is(err, stratumerrors.ErrParentNotDurable) {
 					t.Fatalf("pending parent: %v", err)
 				}
-				mustUpdateStatus(t, r, root, types.IndexStatusReady)
+				mustMarkDurable(t, r, root)
 				if _, err := r.ProposeCreateVersion(ctx, "kb2", root); !errors.Is(err, stratumerrors.ErrInvalidParentVersion) {
 					t.Fatalf("cross-KB parent: %v", err)
 				}
 				child := create(root)
-				mustUpdateStatus(t, r, child, types.IndexStatusReady)
+				mustMarkDurable(t, r, child)
 				if _, err := r.ProposeCreateVersion(ctx, "kb1", root); !errors.Is(err, stratumerrors.ErrInvalidParentVersion) {
 					t.Fatalf("fork: %v", err)
 				}
 				tail := create(child)
-				mustUpdateStatus(t, r, tail, types.IndexStatusReady)
+				mustMarkDurable(t, r, tail)
 				versions, err := r.ListVersions(ctx, "kb1")
 				if err != nil || len(versions) != 3 {
 					t.Fatalf("history = %+v, err = %v", versions, err)
@@ -101,18 +101,9 @@ func mustCreateKB(t *testing.T, impl RaftNode, kbID string) {
 	}
 }
 
-func mustUpdateStatus(t *testing.T, impl RaftNode, versionID int64, status types.IndexStatus) {
+func mustMarkDurable(t *testing.T, impl RaftNode, versionID int64) {
 	t.Helper()
-	// A version only reaches INDEX_READY after its data has landed, so a test that
-	// uses READY to mean "this version is complete" must mark the data side too:
-	// the parent gate reads the DATA side now (stateMachine.applyCreateVersion).
-	// Doing it here keeps every fixture as truthful as production.
-	if status == types.IndexStatusReady {
-		if err := impl.ProposeMarkVersionDataDurable(proposeCtx(t), versionID); err != nil {
-			t.Fatalf("ProposeMarkVersionDataDurable(%d): %v", versionID, err)
-		}
-	}
-	if err := impl.ProposeUpdateVersionStatus(proposeCtx(t), versionID, status, 0); err != nil {
-		t.Fatalf("ProposeUpdateVersionStatus(%d, %v): %v", versionID, status, err)
+	if err := impl.ProposeMarkVersionDataDurable(proposeCtx(t), versionID); err != nil {
+		t.Fatalf("ProposeMarkVersionDataDurable(%d): %v", versionID, err)
 	}
 }

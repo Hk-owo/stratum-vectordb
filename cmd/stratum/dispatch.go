@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 
@@ -224,31 +223,6 @@ func (g *raftApplyGate) handleCommittedAsLeader(kbID string, versionID, parentVe
 		return
 	}
 	g.onCommittedAsLeader(kbID, versionID, parentVersionID, clientRequestID)
-}
-
-func reportIndexStatus(ctx context.Context, cp plane.ControlPlane, kbID string, versionID int64, status types.IndexStatus) error {
-	switch status {
-	case types.IndexStatusReady:
-		return cp.ReportIndexReady(ctx, kbID, versionID)
-	case types.IndexStatusFailed:
-		// The terminal flag is deliberately ignored: it means "the DATA side
-		// should reclaim its data". An index-side verdict reclaims nothing —
-		// the data may be perfectly durable, which is the whole reason the two
-		// sides are counted apart.
-		_, err := cp.ReportVersionFailure(ctx, kbID, versionID, types.FailureSideIndex,
-			types.FailureTransient, "index build failed")
-		return err
-	case types.IndexStatusFailedPermanent:
-		// 确定性失败：再试一次还是同一批数据、同一个参数，所以声明 FailureFatalGlobal
-		// ——它短路重试预算，直接把版本推到终态（internal/plane/local_control_plane.go
-		// 的 ReportVersionFailure）。少了这一条，这类失败会以「暂时失败」的名义留在
-		// PENDING 上，直到预算被耗光，而预算根本不该花在它身上。
-		_, err := cp.ReportVersionFailure(ctx, kbID, versionID, types.FailureSideIndex,
-			types.FailureFatalGlobal, "index build failed (non-retryable)")
-		return err
-	default:
-		return fmt.Errorf("index build reported unexpected status %v for version %d", status, versionID)
-	}
 }
 
 // reclaimDiagnosticsSource adapts the data plane's reclaim diagnosis

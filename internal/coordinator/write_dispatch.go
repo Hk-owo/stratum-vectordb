@@ -230,7 +230,7 @@ func (c *WriteCoordinatorImpl) AbandonDispatch(ctx context.Context, kbID string,
 	// problem) and drops the cancellation, so a fresh bound decides instead.
 	reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.AbandonReportTimeout)
 	defer cancel()
-	terminal, err := c.cfg.ControlPlane.ReportVersionFailure(reportCtx, kbID, versionID, types.FailureSideData, class, detail)
+	terminal, err := c.cfg.ControlPlane.ReportVersionFailure(reportCtx, kbID, versionID, class, detail)
 	if err != nil {
 		log.Warn("coordinator: reporting a version's failure",
 			zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(err))

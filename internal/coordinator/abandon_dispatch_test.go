@@ -25,7 +25,7 @@ type recordingControlPlane struct {
 }
 
 func (c *recordingControlPlane) ReportVersionFailure(
-	ctx context.Context, _ string, _ int64, _ types.FailureSide, class types.FailureClass, _ string,
+	ctx context.Context, _ string, _ int64, class types.FailureClass, _ string,
 ) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

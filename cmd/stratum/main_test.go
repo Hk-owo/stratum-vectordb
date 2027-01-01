@@ -394,11 +394,10 @@ func TestRunCrashRecovery_VersionWriteRetrySucceeds(t *testing.T) {
 	}
 }
 
-// reconcileRaftNode records status proposes and serves a fixed version list.
+// reconcileRaftNode serves a fixed KB and version list for reconcile tests.
 type reconcileRaftNode struct {
 	kbs      []types.KnowledgeBaseMeta
 	versions map[string][]types.VersionMeta
-	proposed map[int64]types.IndexStatus // versionID -> proposed status
 }
 
 func (r *reconcileRaftNode) ListKnowledgeBases(_ context.Context) ([]types.KnowledgeBaseMeta, error) {
@@ -434,21 +433,7 @@ func (r *reconcileRaftNode) GetVersion(_ context.Context, kbID string, versionID
 	}
 	return types.VersionMeta{}, nil
 }
-func (r *reconcileRaftNode) ProposeMarkVersionFailedPermanent(_ context.Context, _ string, _ int64, _ types.FailureSide, _ string, _ int32) error {
-	return nil
-}
-
-// ProposeRetryVersion mirrors the revocation ForceRetryVersion drives (§10.1):
-// this stub is not exercised by it, so there is nothing to record.
-func (r *reconcileRaftNode) ProposeRetryVersion(_ context.Context, _ string, _ int64, _ types.FailureSide) error {
-	return nil
-}
-
-func (r *reconcileRaftNode) ProposeUpdateVersionStatus(_ context.Context, versionID int64, status types.IndexStatus, _ int64) error {
-	if r.proposed == nil {
-		r.proposed = make(map[int64]types.IndexStatus)
-	}
-	r.proposed[versionID] = status
+func (r *reconcileRaftNode) ProposeMarkVersionFailedPermanent(_ context.Context, _ string, _ int64, _ string, _ int32) error {
 	return nil
 }
 func (r *reconcileRaftNode) ProposeCreateKB(_ context.Context, kb types.KnowledgeBaseMeta) error {
@@ -493,8 +478,8 @@ func (r *reconcileRaftNode) GetClusterStatus(_ context.Context) (types.ClusterSt
 }
 
 // TestReconcileIndexStatus verifies the disk-fact decision table:
-// PENDING+exists → READY proposed; PENDING+missing → build triggered;
-// READY+missing → build triggered; READY+exists → untouched; FAILED → untouched.
+// DURABLE+exists → reported in durable set; DURABLE+missing+ACTIVE → build triggered;
+// DURABLE+missing+inactive → left absent; PENDING/FAILED_PERMANENT → skipped.
 func TestReconcileIndexStatus(t *testing.T) {
 	ctx := context.Background()
 	logger := zap.NewNop()
@@ -506,11 +491,12 @@ func TestReconcileIndexStatus(t *testing.T) {
 		kbs: []types.KnowledgeBaseMeta{{KBID: "kb-1", ActiveVersionID: 4}},
 		versions: map[string][]types.VersionMeta{
 			"kb-1": {
-				{VersionID: 1, KBID: "kb-1", IndexStatus: types.IndexStatusReady},   // exists: untouched
-				{VersionID: 2, KBID: "kb-1", IndexStatus: types.IndexStatusPending}, // exists: derive READY
-				{VersionID: 3, KBID: "kb-1", IndexStatus: types.IndexStatusPending}, // missing: build
-				{VersionID: 4, KBID: "kb-1", IndexStatus: types.IndexStatusReady},   // missing + ACTIVE: rebuild
-				{VersionID: 5, KBID: "kb-1", IndexStatus: types.IndexStatusFailed},  // untouched
+				{VersionID: 1, KBID: "kb-1", DataStatus: types.DataStatusDurable},         // exists: in durable set
+				{VersionID: 2, KBID: "kb-1", DataStatus: types.DataStatusDurable},         // exists: in durable set
+				{VersionID: 3, KBID: "kb-1", DataStatus: types.DataStatusPending},         // pending data: skipped
+				{VersionID: 4, KBID: "kb-1", DataStatus: types.DataStatusDurable},         // missing + ACTIVE: rebuild
+				{VersionID: 5, KBID: "kb-1", DataStatus: types.DataStatusFailedPermanent}, // terminal: skipped
+				{VersionID: 6, KBID: "kb-1", DataStatus: types.DataStatusDurable},         // missing + inactive: left absent
 			},
 		},
 	}
@@ -522,32 +508,20 @@ func TestReconcileIndexStatus(t *testing.T) {
 
 	// Stage ①: the reconcile runs through the contract — the storage layer
 	// reports the durable set (which owns the disk probing and the retention
-	// policy), the control layer reconciles its statuses against it.
+	// policy), and reportEpoch publishes the data cursors.
 	dp := plane.NewLocalDataPlane(plane.LocalDataPlaneConfig{IndexManager: im})
 	cp := plane.NewLocalControlPlane(rn)
-	// The §7.9 payload is published in two steps now: the reconcile above
-	// establishes the durable set, reportEpoch turns it into the payload. It is
-	// split because the payload's data side is a quorum claim — see main.go.
 	durable := reconcileIndexStatus(ctx, logger, dp, cp, rn, 0)
 	reportEpoch(ctx, logger, dp, cp, durable)
 
-	if got := rn.proposed[2]; got != types.IndexStatusReady {
-		t.Errorf("version 2 (PENDING+exists) proposed = %v, want READY", got)
-	}
-	if _, ok := rn.proposed[1]; ok {
-		t.Errorf("version 1 (READY+exists) must not be re-proposed")
-	}
-	if _, ok := rn.proposed[5]; ok {
-		t.Errorf("version 5 (FAILED) must not be touched")
-	}
-	if !im.triggered[3] {
-		t.Error("version 3 (PENDING+missing) must trigger a build")
+	if len(durable) != 2 || durable[0].VersionID != 1 || durable[1].VersionID != 2 {
+		t.Errorf("durable = %+v, want versions 1 and 2", durable)
 	}
 	if !im.triggered[4] {
-		t.Error("version 4 (READY+missing) must trigger a rebuild")
+		t.Error("version 4 (DURABLE+missing+ACTIVE) must trigger a rebuild")
 	}
-	if im.triggered[1] || im.triggered[2] || im.triggered[5] {
-		t.Errorf("builds must not be triggered for versions 1/2/5; got %v", im.triggered)
+	if im.triggered[1] || im.triggered[2] || im.triggered[3] || im.triggered[5] || im.triggered[6] {
+		t.Errorf("builds must not be triggered for versions 1/2/3/5/6; got %v", im.triggered)
 	}
 }
 
@@ -569,10 +543,10 @@ func TestReconcileIndexStatus_ReadsTheCursorBackBeforeAnythingElse(t *testing.T)
 		kbs: []types.KnowledgeBaseMeta{{KBID: kbID, ActiveVersionID: 4}},
 		versions: map[string][]types.VersionMeta{
 			kbID: {
-				{VersionID: 1, KBID: kbID, IndexStatus: types.IndexStatusReady},
-				{VersionID: 2, KBID: kbID, IndexStatus: types.IndexStatusReady},
-				{VersionID: 3, KBID: kbID, IndexStatus: types.IndexStatusReady},
-				{VersionID: 4, KBID: kbID, IndexStatus: types.IndexStatusReady},
+				{VersionID: 1, KBID: kbID, DataStatus: types.DataStatusDurable},
+				{VersionID: 2, KBID: kbID, DataStatus: types.DataStatusDurable},
+				{VersionID: 3, KBID: kbID, DataStatus: types.DataStatusDurable},
+				{VersionID: 4, KBID: kbID, DataStatus: types.DataStatusDurable},
 			},
 		},
 	}
@@ -595,13 +569,10 @@ func TestReconcileIndexStatus_ReadsTheCursorBackBeforeAnythingElse(t *testing.T)
 	if got := dp.LocalVersionOf(kbID); got != 3 {
 		t.Fatalf("cursor after the startup reconcile = %d, want 3", got)
 	}
-	// The reconcile half is unchanged: with no artifact anywhere, nothing is durable
-	// and nothing gets promoted. The cursor being right is not the reconcile's doing.
+	// The reconcile half is unchanged: with no artifact anywhere, nothing is durable.
+	// The cursor being right is not the reconcile's doing.
 	if len(durable) != 0 {
 		t.Errorf("durable set = %v, want empty (no artifacts are on disk)", durable)
-	}
-	if len(rn.proposed) != 0 {
-		t.Errorf("proposed statuses = %v, want none", rn.proposed)
 	}
 }
 
@@ -652,6 +623,12 @@ func (m *reconcileIndexMgr) LoadedCount() int             { return 0 }
 func (m *reconcileIndexMgr) TriggerBuildBackfill(ctx context.Context, kbID string, versionID int64) error {
 	return m.TriggerBuild(ctx, kbID, versionID)
 }
+
+func (m *reconcileIndexMgr) BuildCircuitOpen(string, int64) (index.BuildFailureSnapshot, bool) {
+	return index.BuildFailureSnapshot{}, false
+}
+func (m *reconcileIndexMgr) ClearBuildFailure(string, int64)            {}
+func (m *reconcileIndexMgr) FailedBuilds() []index.BuildFailureSnapshot { return nil }
 
 // The recorder has to hand the coordinator an INTERFACE nil when this node keeps no table.
 // A nil *PebbleStore wrapped in the interface would be non-nil, and the first call would

@@ -33,7 +33,7 @@ func TestDeriveStage_CoversEveryCombination(t *testing.T) {
 	}{
 		{
 			"deleting wins",
-			types.VersionMeta{Deleting: true, IndexStatus: types.IndexStatusReady, DataStatus: types.DataStatusDurable},
+			types.VersionMeta{Deleting: true, DataStatus: types.DataStatusDurable},
 			StageDeleting,
 		},
 		{
@@ -42,33 +42,13 @@ func TestDeriveStage_CoversEveryCombination(t *testing.T) {
 			StageDataFailedPermanent,
 		},
 		{
-			"index side terminal",
-			types.VersionMeta{IndexStatus: types.IndexStatusFailedPermanent},
-			StageIndexFailedPermanent,
-		},
-		{
-			"index ready",
-			types.VersionMeta{IndexStatus: types.IndexStatusReady, DataStatus: types.DataStatusDurable},
-			StageIndexReady,
-		},
-		{
-			"index failed once the data settled",
-			types.VersionMeta{IndexStatus: types.IndexStatusFailed, DataStatus: types.DataStatusDurable},
-			StageIndexFailed,
-		},
-		{
-			"index failed while the data is still arriving (the data side is the story)",
-			types.VersionMeta{IndexStatus: types.IndexStatusFailed, DataStatus: types.DataStatusPending},
-			StageDataPending,
-		},
-		{
-			"data durable, index still building",
-			types.VersionMeta{IndexStatus: types.IndexStatusPending, DataStatus: types.DataStatusDurable},
+			"data durable",
+			types.VersionMeta{DataStatus: types.DataStatusDurable},
 			StageDataDurable,
 		},
 		{
 			"fresh version",
-			types.VersionMeta{IndexStatus: types.IndexStatusPending, DataStatus: types.DataStatusPending},
+			types.VersionMeta{DataStatus: types.DataStatusPending},
 			StageDataPending,
 		},
 	}
@@ -82,13 +62,13 @@ func TestDeriveStage_CoversEveryCombination(t *testing.T) {
 }
 
 func TestAwaitReached_BothTargetsMeanTheDataIsDurable(t *testing.T) {
-	reached := []string{StageDataDurable, StageIndexReady}
+	reached := []string{StageDataDurable}
 	for _, stage := range reached {
 		if !awaitReached(stage, pb.AwaitTarget_AWAIT_TARGET_DATA_DURABLE) {
 			t.Errorf("awaitReached(%s, DATA_DURABLE) = false, want true", stage)
 		}
 	}
-	for _, stage := range []string{StageDataPending, StageIndexFailed, StageDataFailedPermanent, StageIndexFailedPermanent, StageDeleting} {
+	for _, stage := range []string{StageDataPending, StageDataFailedPermanent, StageDeleting} {
 		if awaitReached(stage, pb.AwaitTarget_AWAIT_TARGET_DATA_DURABLE) {
 			t.Errorf("awaitReached(%s, DATA_DURABLE) = true, want false", stage)
 		}
@@ -109,12 +89,12 @@ func TestAwaitReached_BothTargetsMeanTheDataIsDurable(t *testing.T) {
 }
 
 func TestAwaitTerminal_StopsOnEverySettledOutcome(t *testing.T) {
-	for _, stage := range []string{StageIndexFailed, StageDataFailedPermanent, StageIndexFailedPermanent, StageDeleting} {
+	for _, stage := range []string{StageDataFailedPermanent, StageDeleting} {
 		if !awaitTerminal(stage) {
 			t.Errorf("awaitTerminal(%s) = false, want true", stage)
 		}
 	}
-	for _, stage := range []string{StageDataPending, StageDataDurable, StageIndexReady} {
+	for _, stage := range []string{StageDataPending, StageDataDurable} {
 		if awaitTerminal(stage) {
 			t.Errorf("awaitTerminal(%s) = true, want false", stage)
 		}
@@ -156,11 +136,10 @@ func TestAwaitVersion_ReportsTheTargetStageWhenItArrives(t *testing.T) {
 	svc, rn, kbID, v := newAwaitHarness(t)
 	ctx := context.Background()
 
-	// The version becomes durable and READY while the caller is waiting.
+	// The version becomes durable while the caller is waiting.
 	go func() {
 		time.Sleep(80 * time.Millisecond)
 		_ = rn.ProposeMarkVersionDataDurable(ctx, v)
-		_ = rn.ProposeUpdateVersionStatus(ctx, v, types.IndexStatusReady, 0)
 	}()
 
 	resp, err := svc.AwaitVersion(ctx, &pb.AwaitVersionRequest{
@@ -172,12 +151,12 @@ func TestAwaitVersion_ReportsTheTargetStageWhenItArrives(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AwaitVersion: %v", err)
 	}
-	if resp.GetStage() != StageIndexReady {
-		t.Errorf("stage = %s, want %s", resp.GetStage(), StageIndexReady)
+	if resp.GetStage() != StageDataDurable {
+		t.Errorf("stage = %s, want %s", resp.GetStage(), StageDataDurable)
 	}
-	if resp.GetVersion().GetIndexStatus() != pb.IndexStatus_INDEX_STATUS_READY {
-		t.Errorf("version.index_status = %v, want READY (the whole metadata travels, so a caller never has to guess)",
-			resp.GetVersion().GetIndexStatus())
+	if resp.GetVersion().GetDataStatus() != pb.DataStatus_DATA_STATUS_DURABLE {
+		t.Errorf("version.data_status = %v, want DURABLE (the whole metadata travels, so a caller never has to guess)",
+			resp.GetVersion().GetDataStatus())
 	}
 }
 
@@ -206,7 +185,7 @@ func TestAwaitVersion_DurableTargetReturnsBeforeTheIndexIsReady(t *testing.T) {
 func TestAwaitVersion_TerminalVerdictIsReportedNotRaised(t *testing.T) {
 	svc, rn, kbID, v := newAwaitHarness(t)
 	ctx := context.Background()
-	if err := rn.ProposeMarkVersionFailedPermanent(ctx, kbID, v, types.FailureSideData, "writer died", 5); err != nil {
+	if err := rn.ProposeMarkVersionFailedPermanent(ctx, kbID, v, "writer died", 5); err != nil {
 		t.Fatalf("ProposeMarkVersionFailedPermanent: %v", err)
 	}
 
@@ -229,9 +208,8 @@ func TestAwaitVersion_DeletingStopsTheWait(t *testing.T) {
 	ctx := context.Background()
 	// A version has to be settled before DeleteVersion will take it, and
 	// deleting it must not make the waiter sit out its whole window.
-	_ = rn.ProposeMarkVersionDataDurable(ctx, v)
-	if err := rn.ProposeUpdateVersionStatus(ctx, v, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("READY: %v", err)
+	if err := rn.ProposeMarkVersionDataDurable(ctx, v); err != nil {
+		t.Fatalf("DURABLE: %v", err)
 	}
 	if _, err := rn.ProposeMarkVersionDeleting(ctx, kbID, v, types.VersionDeleteSingle); err != nil {
 		t.Fatalf("ProposeMarkVersionDeleting: %v", err)
@@ -370,7 +348,7 @@ func TestProbeDataMissing_OnlyAsksWhilePending(t *testing.T) {
 	svc, _, _, v := newAwaitHarness(t, WithPresenceProbe(checker, func() []string { return []string{"r1"} }))
 
 	if got := svc.probeDataMissing(context.Background(),
-		types.VersionMeta{KBID: "kb", VersionID: v, DataStatus: types.DataStatusDurable}, StageIndexReady); got {
+		types.VersionMeta{KBID: "kb", VersionID: v, DataStatus: types.DataStatusDurable}, StageDataDurable); got {
 		t.Error("data_missing = true for a settled version, want false: the question only has meaning while PENDING")
 	}
 	if calls := checker.callCount(); calls != 0 {
@@ -665,7 +643,6 @@ func TestAwaitVersion_WakesOnTheWatcherInsteadOfPolling(t *testing.T) {
 	go func() {
 		time.Sleep(10 * time.Millisecond)
 		_ = rn.ProposeMarkVersionDataDurable(context.Background(), v)
-		_ = rn.ProposeUpdateVersionStatus(context.Background(), v, types.IndexStatusReady, 0)
 		watcher.signal()
 	}()
 
@@ -680,8 +657,8 @@ func TestAwaitVersion_WakesOnTheWatcherInsteadOfPolling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AwaitVersion: %v", err)
 	}
-	if resp.GetStage() != StageIndexReady {
-		t.Fatalf("stage = %s, want %s", resp.GetStage(), StageIndexReady)
+	if resp.GetStage() != StageDataDurable {
+		t.Fatalf("stage = %s, want %s", resp.GetStage(), StageDataDurable)
 	}
 	// Three quarters of a poll interval: an event-driven wake-up lands in
 	// milliseconds, whereas the polling path cannot come back before a full
@@ -703,7 +680,6 @@ func TestAwaitVersion_StillWorksWithoutAWatcher(t *testing.T) {
 	go func() {
 		time.Sleep(30 * time.Millisecond)
 		_ = rn.ProposeMarkVersionDataDurable(context.Background(), v)
-		_ = rn.ProposeUpdateVersionStatus(context.Background(), v, types.IndexStatusReady, 0)
 	}()
 
 	resp, err := svc.AwaitVersion(context.Background(), &pb.AwaitVersionRequest{
@@ -715,8 +691,8 @@ func TestAwaitVersion_StillWorksWithoutAWatcher(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AwaitVersion without a watcher: %v", err)
 	}
-	if resp.GetStage() != StageIndexReady {
-		t.Errorf("stage = %s, want %s", resp.GetStage(), StageIndexReady)
+	if resp.GetStage() != StageDataDurable {
+		t.Errorf("stage = %s, want %s", resp.GetStage(), StageDataDurable)
 	}
 }
 

@@ -158,7 +158,7 @@ func (d *LocalDataPlane) reportFailure(ctx context.Context, kbID string, version
 	if d.control == nil {
 		return
 	}
-	terminal, err := d.control.ReportVersionFailure(ctx, kbID, versionID, types.FailureSideData, class, detail)
+	terminal, err := d.control.ReportVersionFailure(ctx, kbID, versionID, class, detail)
 	if err != nil {
 		d.logger.Warn("plane: report version failure",
 			zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(err))

@@ -71,12 +71,11 @@ func TestLocalDataPlane_ReclaimTerminalVersionsRebuildsTheListOnStart(t *testing
 		kbs: []types.KnowledgeBaseMeta{{KBID: "kb-1"}},
 		versions: map[string][]types.VersionMeta{
 			"kb-1": {
-				{VersionID: 1, KBID: "kb-1", IndexStatus: types.IndexStatusReady, DataStatus: types.DataStatusDurable},
-				// The one to reclaim: the data side is terminal, the index side was never touched.
-				{VersionID: 2, KBID: "kb-1", IndexStatus: types.IndexStatusPending, DataStatus: types.DataStatusFailedPermanent},
-				// Index-side verdict only: its data may be perfectly good.
-				{VersionID: 3, KBID: "kb-1", IndexStatus: types.IndexStatusFailedPermanent, DataStatus: types.DataStatusDurable},
-				{VersionID: 4, KBID: "kb-1", IndexStatus: types.IndexStatusPending, DataStatus: types.DataStatusPending},
+				{VersionID: 1, KBID: "kb-1", DataStatus: types.DataStatusDurable},
+				// The one to reclaim: the data side is terminal.
+				{VersionID: 2, KBID: "kb-1", DataStatus: types.DataStatusFailedPermanent},
+				{VersionID: 3, KBID: "kb-1", DataStatus: types.DataStatusDurable},
+				{VersionID: 4, KBID: "kb-1", DataStatus: types.DataStatusPending},
 			},
 		},
 	}

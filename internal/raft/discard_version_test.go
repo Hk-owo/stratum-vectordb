@@ -75,7 +75,7 @@ func TestDiscardVersion_RefusesTheActiveVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProposeCreateVersion: %v", err)
 	}
-	mustUpdateStatus(t, r, v, types.IndexStatusReady)
+	mustMarkDurable(t, r, v)
 	if err := r.ProposeRollback(ctx, "kb1", v); err != nil {
 		t.Fatalf("ProposeRollback: %v", err)
 	}
@@ -103,7 +103,6 @@ func TestDiscardVersion_RefusesAVersionWithAChild(t *testing.T) {
 		VersionID:       child,
 		KBID:            "kb1",
 		ParentVersionID: parent,
-		IndexStatus:     types.IndexStatusPending,
 		DataStatus:      types.DataStatusPending,
 	}
 	r.versionsByKB["kb1"] = append(r.versionsByKB["kb1"], child)

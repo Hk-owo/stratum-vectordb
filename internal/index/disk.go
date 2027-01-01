@@ -317,6 +317,7 @@ func (im *IndexManagerImpl) Discard(ctx context.Context, kbID string, versionID 
 		delete(im.sizeByKey, key)
 	}
 	im.deletedVersions[key] = true
+	im.clearBuildFailureLocked(key)
 	im.forgetVersionLocked(key)
 	im.mu.Unlock()
 

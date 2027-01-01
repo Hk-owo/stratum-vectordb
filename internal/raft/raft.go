@@ -128,35 +128,10 @@ type VersionWriter interface {
 	// parent-version constraints enforced during apply.
 	ProposeCreateVersion(ctx context.Context, kbID string, parentVersionID int64, opts ...ProposeOption) (int64, error)
 
-	// ProposeUpdateVersionStatus updates a version's IndexStatus (e.g. to
-	// READY after a successful index build, or FAILED after a failed one).
-	//
-	// nodeID names the replica whose own index became serviceable, and is
-	// recorded so the control layer can answer "how many replicas are serving
-	// this version" (§8.6(d)'s rolling cleanup asks exactly that before taking
-	// one out of service). 0 means the control layer is setting the status
-	// itself — a reconcile promotion or an availability verdict — and no replica
-	// is recorded.
-	ProposeUpdateVersionStatus(ctx context.Context, versionID int64, status types.IndexStatus, nodeID int64) error
-
-	// ProposeMarkVersionFailedPermanent records the terminal verdict for one
-	// side of a version (docs/参考/历史/Stratum_设计文档v13.md §10.1, §10.1b): the control
-	// layer has decided that side's retry budget is spent and nothing will
-	// retry it automatically. side says which state the verdict lands in —
-	// DataStatusFailedPermanent or IndexStatusFailedPermanent — and reason and
-	// count form the auditable cause chain an operator needs.
-	ProposeMarkVersionFailedPermanent(ctx context.Context, kbID string, versionID int64, side types.FailureSide, reason string, count int32) error
-
-	// ProposeRetryVersion revokes one side's terminal verdict
-	// (docs/参考/历史/Stratum_设计文档v13.md §10.1). It is an OPERATOR's action, never an automatic
-	// one: "nothing re-triggers it" keeps holding for every machine in the system.
-	//
-	// Only the index side is accepted — the state machine refuses a data-side retry,
-	// because that verdict says the version's data will never arrive and there is no
-	// write left to re-attempt. On success the side is PENDING again (the caller
-	// rebuilds the index), and the recorded cause chain is dropped once neither side
-	// is terminal. A side that is not terminal is refused rather than accepted.
-	ProposeRetryVersion(ctx context.Context, kbID string, versionID int64, side types.FailureSide) error
+	// ProposeMarkVersionFailedPermanent records the control layer's terminal
+	// DATA_FAILED_PERMANENT verdict for a version whose write spent its retry
+	// budget or hit a fatal error.
+	ProposeMarkVersionFailedPermanent(ctx context.Context, kbID string, versionID int64, reason string, count int32) error
 
 	// ProposeUpdateVersionSummary records the version's full document-ID
 	// set hash (VersionMeta.DocIDSetHash). The leader calls this after its

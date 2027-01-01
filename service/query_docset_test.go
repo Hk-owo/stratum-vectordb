@@ -231,7 +231,6 @@ func BenchmarkQuery(b *testing.B) {
 			for !im.Resident(kbID, vID) {
 				time.Sleep(time.Millisecond)
 			}
-			_ = rn.ProposeUpdateVersionStatus(ctx, vID, types.IndexStatusReady, 0)
 			_ = rn.ProposeMarkVersionDataDurable(ctx, vID)
 
 			views := versionview.NewStore(versionview.Config{

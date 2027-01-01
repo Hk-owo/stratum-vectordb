@@ -20,14 +20,13 @@ func TestWatchVersion_FiresOnStateChanges(t *testing.T) {
 	changed, stop := impl.WatchVersion(versionID)
 	defer stop()
 
-	_ = impl.ProposeMarkVersionDataDurable(ctx, versionID)
-	if err := impl.ProposeUpdateVersionStatus(ctx, versionID, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("ProposeUpdateVersionStatus: %v", err)
+	if err := impl.ProposeMarkVersionDataDurable(ctx, versionID); err != nil {
+		t.Fatalf("ProposeMarkVersionDataDurable: %v", err)
 	}
 	select {
 	case <-changed:
 	case <-time.After(3 * time.Second):
-		t.Fatal("no notification after the version's index status changed")
+		t.Fatal("no notification after the version's data status changed")
 	}
 }
 
@@ -60,9 +59,8 @@ func TestWatchVersion_StopsAfterStop(t *testing.T) {
 	stop()
 	stop() // idempotent: the await path calls it from several exits
 
-	_ = impl.ProposeMarkVersionDataDurable(ctx, versionID)
-	if err := impl.ProposeUpdateVersionStatus(ctx, versionID, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("ProposeUpdateVersionStatus: %v", err)
+	if err := impl.ProposeMarkVersionDataDurable(ctx, versionID); err != nil {
+		t.Fatalf("ProposeMarkVersionDataDurable: %v", err)
 	}
 	select {
 	case <-changed:

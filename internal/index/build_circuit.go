@@ -1,0 +1,172 @@
+package index
+
+import (
+	"sort"
+	"sync/atomic"
+	"time"
+)
+
+// BuildFailureSnapshot is a read-only copy of a version's local in-memory
+// index build circuit-breaker entry. Exposed by IndexManager.FailedBuilds for
+// GetSystemStatus and checked by Query / TriggerBuild to avoid repeated OOM or
+// CPU storms on broken versions without persisting index state in Raft.
+type BuildFailureSnapshot struct {
+	KBID          string
+	VersionID     int64
+	FailureCount  int32
+	LastError     string
+	RetryAfter    time.Time
+	Deterministic bool
+}
+
+// BuildMetricsSnapshot holds monotonic build counters and the current number of
+// open circuit-breaker entries on this storage node, exported via /metrics.
+type BuildMetricsSnapshot struct {
+	BuildsOKTotal    uint64
+	BuildsErrorTotal uint64
+	CircuitOpen      int
+}
+
+type buildFailureEntry struct {
+	failureCount  int32
+	lastError     string
+	lastFailedAt  time.Time
+	retryAfter    time.Time
+	deterministic bool
+}
+
+const (
+	defaultTransientBackoffBase = 30 * time.Second
+	defaultTransientBackoffMax  = 5 * time.Minute
+	defaultDeterministicBackoff = 30 * time.Minute
+)
+
+func buildCircuitBackoff(count int32, deterministic bool) time.Duration {
+	if deterministic {
+		return defaultDeterministicBackoff
+	}
+	if count <= 1 {
+		return defaultTransientBackoffBase
+	}
+	d := defaultTransientBackoffBase
+	for i := int32(1); i < count; i++ {
+		d *= 2
+		if d >= defaultTransientBackoffMax {
+			return defaultTransientBackoffMax
+		}
+	}
+	return d
+}
+
+// recordBuildFailureLocked records a failed build attempt in the local circuit
+// breaker. Caller holds im.mu.
+func (im *IndexManagerImpl) recordBuildFailureLocked(key indexKey, errMsg string, deterministic bool, now time.Time) {
+	if im.buildFailures == nil {
+		im.buildFailures = make(map[indexKey]*buildFailureEntry)
+	}
+	entry := im.buildFailures[key]
+	if entry == nil {
+		entry = &buildFailureEntry{}
+		im.buildFailures[key] = entry
+	}
+	entry.failureCount++
+	entry.lastError = errMsg
+	entry.lastFailedAt = now
+	entry.deterministic = deterministic
+	entry.retryAfter = now.Add(buildCircuitBackoff(entry.failureCount, deterministic))
+	atomic.AddUint64(&im.buildsErrTotal, 1)
+}
+
+// clearBuildFailureLocked resets the circuit breaker entry for key.
+// Caller holds im.mu.
+func (im *IndexManagerImpl) clearBuildFailureLocked(key indexKey) {
+	delete(im.buildFailures, key)
+}
+
+// clearBuildFailuresByKBLocked drops all circuit breaker entries for kbID.
+// Caller holds im.mu.
+func (im *IndexManagerImpl) clearBuildFailuresByKBLocked(kbID string) {
+	for k := range im.buildFailures {
+		if k.kbID == kbID {
+			delete(im.buildFailures, k)
+		}
+	}
+}
+
+// buildCircuitOpenLocked reports whether key is currently within its failure
+// cooldown window. Caller holds im.mu.
+func (im *IndexManagerImpl) buildCircuitOpenLocked(key indexKey, now time.Time) (BuildFailureSnapshot, bool) {
+	entry, ok := im.buildFailures[key]
+	if !ok || !now.Before(entry.retryAfter) {
+		return BuildFailureSnapshot{}, false
+	}
+	return BuildFailureSnapshot{
+		KBID:          key.kbID,
+		VersionID:     key.versionID,
+		FailureCount:  entry.failureCount,
+		LastError:     entry.lastError,
+		RetryAfter:    entry.retryAfter,
+		Deterministic: entry.deterministic,
+	}, true
+}
+
+// BuildCircuitOpen reports whether (kbID, versionID)'s local build circuit is
+// currently open (inside its cooldown window).
+func (im *IndexManagerImpl) BuildCircuitOpen(kbID string, versionID int64) (BuildFailureSnapshot, bool) {
+	im.mu.Lock()
+	defer im.mu.Unlock()
+	return im.buildCircuitOpenLocked(indexKey{kbID, versionID}, time.Now())
+}
+
+// ClearBuildFailure clears the local build circuit breaker entry for
+// (kbID, versionID), allowing an operator-triggered RebuildIndex to run
+// immediately.
+func (im *IndexManagerImpl) ClearBuildFailure(kbID string, versionID int64) {
+	im.mu.Lock()
+	im.clearBuildFailureLocked(indexKey{kbID, versionID})
+	im.mu.Unlock()
+}
+
+// FailedBuilds returns a sorted snapshot of all local build failure entries
+// whose circuit is currently tracked on this node.
+func (im *IndexManagerImpl) FailedBuilds() []BuildFailureSnapshot {
+	im.mu.Lock()
+	out := make([]BuildFailureSnapshot, 0, len(im.buildFailures))
+	for k, e := range im.buildFailures {
+		out = append(out, BuildFailureSnapshot{
+			KBID:          k.kbID,
+			VersionID:     k.versionID,
+			FailureCount:  e.failureCount,
+			LastError:     e.lastError,
+			RetryAfter:    e.retryAfter,
+			Deterministic: e.deterministic,
+		})
+	}
+	im.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].KBID != out[j].KBID {
+			return out[i].KBID < out[j].KBID
+		}
+		return out[i].VersionID < out[j].VersionID
+	})
+	return out
+}
+
+// BuildMetricsSnapshot returns monotonic build counters and the current number
+// of open circuits on this node.
+func (im *IndexManagerImpl) BuildMetricsSnapshot() BuildMetricsSnapshot {
+	now := time.Now()
+	im.mu.Lock()
+	open := 0
+	for _, e := range im.buildFailures {
+		if now.Before(e.retryAfter) {
+			open++
+		}
+	}
+	im.mu.Unlock()
+	return BuildMetricsSnapshot{
+		BuildsOKTotal:    atomic.LoadUint64(&im.buildsOKTotal),
+		BuildsErrorTotal: atomic.LoadUint64(&im.buildsErrTotal),
+		CircuitOpen:      open,
+	}
+}

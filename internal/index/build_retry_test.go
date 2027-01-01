@@ -7,8 +7,6 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-
-	"stratum/internal/types"
 )
 
 // TestIsTransientBuildErr_AChunkVectorThatHasNotLandedIsRetryable pins the whole
@@ -55,11 +53,10 @@ func TestIndexManager_BuildWaitsForAChunkVectorThatIsStillLanding(t *testing.T) 
 	im.listChunkIDsByDocs = ds.ListChunkIDsByDocs
 	im.readChunkVector = ds.ReadChunkVector
 
-	// Buffered and non-blocking: invokeCallback may report more than once.
-	outcome := make(chan types.IndexStatus, 4)
-	im.RegisterBuildCallback(func(_ string, _ int64, st types.IndexStatus) error {
+	outcome := make(chan struct{}, 4)
+	im.RegisterBuildCallback(func(_ string, _ int64) error {
 		select {
-		case outcome <- st:
+		case outcome <- struct{}{}:
 		default:
 		}
 		return nil
@@ -71,11 +68,8 @@ func TestIndexManager_BuildWaitsForAChunkVectorThatIsStillLanding(t *testing.T) 
 
 	// buildRetryInterval is 2 s, so the retry that succeeds lands well inside this.
 	select {
-	case st := <-outcome:
-		if st != types.IndexStatusReady {
-			t.Fatalf("build reported %v; a vector that is still landing must be waited for, not retired", st)
-		}
+	case <-outcome:
 	case <-time.After(30 * time.Second):
-		t.Fatal("the build never reported an outcome")
+		t.Fatal("the build never completed")
 	}
 }

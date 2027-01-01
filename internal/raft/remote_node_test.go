@@ -184,15 +184,15 @@ func TestRemoteRaftNode_ForwardsProposalsToTheControlNode(t *testing.T) {
 	node, cleanup := newRemoteNode(t, map[int64]*fakeControlNode{1: control})
 	defer cleanup()
 
-	if err := node.ProposeUpdateVersionStatus(proposeCtx(t), 7, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("ProposeUpdateVersionStatus: %v", err)
+	if err := node.ProposeUpdateVersionSummary(proposeCtx(t), 7, "digest-7"); err != nil {
+		t.Fatalf("ProposeUpdateVersionSummary: %v", err)
 	}
 
 	got := control.proposedCommands(t)
 	if len(got) != 1 {
 		t.Fatalf("control node received %d commands, want 1", len(got))
 	}
-	want := newUpdateVersionStatusCommand(7, types.IndexStatusReady, 0)
+	want := newUpdateVersionSummaryCommand(7, "digest-7")
 	if got[0] != want {
 		t.Errorf("forwarded command = %+v, want %+v", got[0], want)
 	}
@@ -261,7 +261,7 @@ func TestRemoteRaftNode_RebuildsSentinelErrors(t *testing.T) {
 // silent success that would look like "the metadata says nothing".
 func TestRemoteRaftNode_ReportsWhenNoControlNodeIsReachable(t *testing.T) {
 	node := &RemoteRaftNode{ControlAddrs: map[int64]string{1: "control-1"}}
-	if err := node.ProposeUpdateVersionStatus(proposeCtx(t), 1, types.IndexStatusReady, 0); err == nil {
+	if err := node.ProposeMarkVersionDataDurable(proposeCtx(t), 1); err == nil {
 		t.Fatal("expected an error when no control node is reachable")
 	}
 	if _, err := node.GetKB(context.Background(), "kb-1"); err == nil {
@@ -342,8 +342,8 @@ func TestRemoteRaftNode_ReadsKnowledgeBaseMetadata(t *testing.T) {
 // reconcile and the parent lookup are built on.
 func TestRemoteRaftNode_ListVersionsCarriesTheVersionChain(t *testing.T) {
 	control := &fakeControlNode{versions: []*pb.VersionInfo{
-		{VersionId: 1, ParentVersionId: 0, CreatedAt: 100, IndexStatus: pb.IndexStatus_INDEX_STATUS_READY},
-		{VersionId: 2, ParentVersionId: 1, CreatedAt: 200, IndexStatus: pb.IndexStatus_INDEX_STATUS_PENDING},
+		{VersionId: 1, ParentVersionId: 0, CreatedAt: 100, DataStatus: pb.DataStatus_DATA_STATUS_DURABLE},
+		{VersionId: 2, ParentVersionId: 1, CreatedAt: 200, DataStatus: pb.DataStatus_DATA_STATUS_PENDING},
 	}}
 	node, cleanup := newRemoteNode(t, map[int64]*fakeControlNode{1: control})
 	defer cleanup()
@@ -361,11 +361,11 @@ func TestRemoteRaftNode_ListVersionsCarriesTheVersionChain(t *testing.T) {
 	if versions[1].KBID != "kb-1" {
 		t.Errorf("KBID = %q, want kb-1 (threaded in, not on the wire)", versions[1].KBID)
 	}
-	if versions[1].IndexStatus != types.IndexStatusPending {
-		t.Errorf("index status = %v, want Pending", versions[1].IndexStatus)
+	if versions[1].DataStatus != types.DataStatusPending {
+		t.Errorf("data status = %v, want Pending", versions[1].DataStatus)
 	}
-	if versions[0].IndexStatus != types.IndexStatusReady {
-		t.Errorf("version 1 index status = %v, want Ready", versions[0].IndexStatus)
+	if versions[0].DataStatus != types.DataStatusDurable {
+		t.Errorf("version 1 data status = %v, want Durable", versions[0].DataStatus)
 	}
 }
 
@@ -460,8 +460,8 @@ func TestRemoteRaftNode_SkipsAFailingReadNode(t *testing.T) {
 // The bounds ride the same ListVersions RPC, so the wire carries one version.
 func TestRemoteRaftNode_GetVersionReadsOneVersionAndReportsMissing(t *testing.T) {
 	control := &fakeControlNode{versions: []*pb.VersionInfo{
-		{VersionId: 1, ParentVersionId: 0, CreatedAt: 100, IndexStatus: pb.IndexStatus_INDEX_STATUS_READY},
-		{VersionId: 2, ParentVersionId: 1, CreatedAt: 200, IndexStatus: pb.IndexStatus_INDEX_STATUS_PENDING},
+		{VersionId: 1, ParentVersionId: 0, CreatedAt: 100, DataStatus: pb.DataStatus_DATA_STATUS_DURABLE},
+		{VersionId: 2, ParentVersionId: 1, CreatedAt: 200, DataStatus: pb.DataStatus_DATA_STATUS_PENDING},
 	}}
 	node, cleanup := newRemoteNode(t, map[int64]*fakeControlNode{1: control})
 	defer cleanup()
@@ -477,8 +477,8 @@ func TestRemoteRaftNode_GetVersionReadsOneVersionAndReportsMissing(t *testing.T)
 	if got.KBID != "kb-1" {
 		t.Errorf("KBID = %q, want kb-1 (threaded in, not on the wire)", got.KBID)
 	}
-	if got.IndexStatus != types.IndexStatusPending {
-		t.Errorf("index status = %v, want Pending", got.IndexStatus)
+	if got.DataStatus != types.DataStatusPending {
+		t.Errorf("data status = %v, want Pending", got.DataStatus)
 	}
 
 	// The read is NARROW: (versionID-1, versionID] carried by the same RPC.

@@ -37,33 +37,17 @@ const (
 	cmdMarkKBDeleteFailed           commandType = "MarkKBDeleteFailed"
 	cmdRemoveKBMeta                 commandType = "RemoveKBMeta"
 	cmdCreateVersion                commandType = "CreateVersion"
-	cmdUpdateVersionStatus          commandType = "UpdateVersionStatus"
 	cmdUpdateVersionSummary         commandType = "UpdateVersionSummary"
 	cmdRollback                     commandType = "Rollback"
 	cmdMarkVersionDeleting          commandType = "MarkVersionDeleting"
 	cmdRemoveVersionMeta            commandType = "RemoveVersionMeta"
 
 	// cmdMarkVersionFailedPermanent records the control layer's verdict that a
-	// version has spent its retry budget and will not be retried again
-	// (docs/参考/历史/Stratum_设计文档v13.md §10.1).
+	// version's data write has spent its retry budget and will not be retried again.
 	cmdMarkVersionFailedPermanent commandType = "MarkVersionFailedPermanent"
 
-	// cmdRetryVersion is an OPERATOR's revocation of one side's terminal verdict
-	// (docs/参考/历史/Stratum_设计文档v13.md §10.1): it puts that side back to PENDING and drops the
-	// recorded cause chain once neither side is terminal any more.
-	//
-	// It exists because "nothing re-triggers it automatically" is a statement about
-	// automatic paths, not a prohibition on humans: an operator who decides the
-	// verdict was wrong has to be able to say so. Before this the only way to act on
-	// such a decision was RebuildIndex's bare status overwrite, which left the old
-	// cause chain (`FailureReason` / `FailureCount` / `FailureSide`) in place — so
-	// GetSystemStatus kept describing a failure that had just been revoked.
-	cmdRetryVersion commandType = "RetryVersion"
-
 	// cmdMarkDataDurable records the DATA side as durable on the control layer's
-	// own authority rather than a writer's report: the startup reconcile knows a
-	// version's data sits on a quorum's worth of disks, and this is how that fact
-	// becomes replicated state (docs/参考/历史/Stratum_设计文档v13.md §10.1b, §7.9).
+	// own authority rather than a writer's report.
 	cmdMarkDataDurable commandType = "MarkDataDurable"
 
 	// cmdDiscardVersion is the CALLER's declaration that it is abandoning a
@@ -112,15 +96,10 @@ type command struct {
 	// (docs/参考/历史/Stratum_设计文档v13.md §7.12).
 	ClientRequestID string `json:"client_request_id,omitempty"`
 
-	// cmdUpdateVersionStatus / cmdMarkVersionDeleting / cmdRemoveVersionMeta
-	VersionID int64             `json:"version_id,omitempty"`
-	Status    types.IndexStatus `json:"status,omitempty"`
+	// cmdMarkVersionDeleting / cmdRemoveVersionMeta / cmdUpdateVersionSummary / cmdMarkDataDurable
+	VersionID int64 `json:"version_id,omitempty"`
 
-	// cmdUpdateVersionStatus: which NODE is reporting, when the command carries a
-	// replica's own fact rather than the control layer's verdict. Zero means "no
-	// replica is being recorded" — the control layer setting a status itself
-	// (a reconcile promotion, an availability verdict). Recording a node for
-	// those would make the §8.6(d) service-capacity count lie.
+	// Used by storage node migration/service commands.
 	NodeID int64 `json:"node_id,omitempty"`
 
 	// cmdMarkVersionDeleting: which versions to remove relative to
@@ -134,13 +113,6 @@ type command struct {
 	// cmdMarkVersionFailedPermanent: the cause chain an operator needs.
 	FailureReason string `json:"failure_reason,omitempty"`
 	FailureCount  int32  `json:"failure_count,omitempty"`
-	// cmdMarkVersionFailedPermanent / cmdRetryVersion: which side the command
-	// settles (docs/参考/历史/Stratum_设计文档v13.md §10.1b). Omitted means the data side, which is
-	// what every command written before the two sides were separated meant — and for
-	// the retry command the same zero value keeps that reading rather than falling
-	// through to a convenient default: the state machine refuses a data-side retry
-	// outright instead of treating an unset field as "the index side, then".
-	FailureSide types.FailureSide `json:"failure_side,omitempty"`
 
 	// cmdRollback
 	TargetVersionID int64 `json:"target_version_id,omitempty"`
@@ -197,13 +169,6 @@ func newCreateVersionCommand(kbID string, parentVersionID int64, clientRequestID
 	}
 }
 
-// newUpdateVersionStatusCommand builds the status update. nodeID is the replica
-// whose own index just became serviceable, or 0 when the control layer is setting
-// the status itself (see command.NodeID).
-func newUpdateVersionStatusCommand(versionID int64, status types.IndexStatus, nodeID int64) command {
-	return command{Type: cmdUpdateVersionStatus, VersionID: versionID, Status: status, NodeID: nodeID}
-}
-
 func newUpdateVersionSummaryCommand(versionID int64, docIDSetHash string) command {
 	return command{Type: cmdUpdateVersionSummary, VersionID: versionID, DocIDSetHash: docIDSetHash}
 }
@@ -224,26 +189,19 @@ func newDiscardVersionCommand(kbID string, versionID int64) command {
 	return command{Type: cmdDiscardVersion, KBID: kbID, VersionID: versionID}
 }
 
-func newMarkVersionFailedPermanentCommand(kbID string, versionID int64, side types.FailureSide, reason string, count int32) command {
+func newMarkVersionFailedPermanentCommand(kbID string, versionID int64, reason string, count int32) command {
 	return command{
 		Type:          cmdMarkVersionFailedPermanent,
 		KBID:          kbID,
 		VersionID:     versionID,
-		FailureSide:   side,
 		FailureReason: reason,
 		FailureCount:  count,
 	}
 }
 
-// newRetryVersionCommand builds the operator's revocation of one side's terminal
-// verdict (see cmdRetryVersion).
-func newRetryVersionCommand(kbID string, versionID int64, side types.FailureSide) command {
-	return command{Type: cmdRetryVersion, KBID: kbID, VersionID: versionID, FailureSide: side}
-}
-
-// newMarkDataDurableCommand is the control layer's own data-side promotion
-// (docs/参考/历史/Stratum_设计文档v13.md §10.1b): no KB ID, because the version ID is globally
-// unique and the state machine looks the version up by it.
+// newMarkDataDurableCommand is the control layer's own data-side promotion:
+// no KB ID, because the version ID is globally unique and the state machine
+// looks the version up by it.
 func newMarkDataDurableCommand(versionID int64) command {
 	return command{Type: cmdMarkDataDurable, VersionID: versionID}
 }

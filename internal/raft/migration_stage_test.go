@@ -45,7 +45,7 @@ func TestMigrationStageSnapshotAndControlManifestValidation(t *testing.T) {
 	if err := apply(newUpdateVersionSummaryCommand(created.VersionID, wrong)); !errors.Is(err, serrors.ErrKBWritePaused) {
 		t.Fatal("frozen manifest changed via a late digest", err)
 	}
-	fail := command{Type: cmdMarkVersionFailedPermanent, KBID: "A", VersionID: created.VersionID, FailureSide: types.FailureSideData}
+	fail := command{Type: cmdMarkVersionFailedPermanent, KBID: "A", VersionID: created.VersionID}
 	if err := apply(fail); !errors.Is(err, serrors.ErrMigrationInProgress) {
 		t.Fatal("late DATA failure changed frozen requirements", err)
 	}

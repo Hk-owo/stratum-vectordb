@@ -24,10 +24,10 @@ func (s *stubPresence) HasVersion(_ context.Context, addr, _ string, versionID i
 
 func pendingVersion(versionID, createdAt int64) types.VersionMeta {
 	return types.VersionMeta{
-		VersionID:   versionID,
-		KBID:        "kb-1",
-		IndexStatus: types.IndexStatusPending,
-		CreatedAt:   createdAt,
+		VersionID:  versionID,
+		KBID:       "kb-1",
+		DataStatus: types.DataStatusPending,
+		CreatedAt:  createdAt,
 	}
 }
 
@@ -69,7 +69,7 @@ func TestDataMissingVersions(t *testing.T) {
 		{
 			name: "only PENDING versions are probed",
 			versions: []types.VersionMeta{{
-				VersionID: 5, KBID: "kb-1", IndexStatus: types.IndexStatusReady, CreatedAt: 0,
+				VersionID: 5, KBID: "kb-1", DataStatus: types.DataStatusDurable, CreatedAt: 0,
 			}},
 			holds: nil,
 			want:  nil,

@@ -281,48 +281,31 @@ func reportEpoch(ctx context.Context, logger *zap.Logger, dp *plane.LocalDataPla
 	//
 	// One cursor query per knowledge base, not per version.
 	cursors := make(map[string]int64)
-	indexReady := make(map[string][]int64)
-	skipKB := make(map[string]bool)
 	queried := make(map[string]bool)
+	skippedCount := 0
 	for _, ref := range durable {
-		if !queried[ref.KBID] {
-			queried[ref.KBID] = true
-			safe, ok, err := dp.SafeDurableVersion(ctx, ref.KBID)
-			switch {
-			case err != nil:
-				// No quorum means no safe claim. Reporting the local view anyway is
-				// precisely the "control layer runs ahead of the data" failure the
-				// epoch exists to prevent.
-				logger.Warn("index reconcile: no quorum for a durable claim; leaving this knowledge base out of the payload",
-					zap.String("kb_id", ref.KBID), zap.Error(err))
-				skipKB[ref.KBID] = true
-			case ok:
-				cursors[ref.KBID] = safe
-			}
-		}
-		if skipKB[ref.KBID] {
+		if queried[ref.KBID] {
 			continue
 		}
-		if limit, hasLimit := cursors[ref.KBID]; hasLimit && ref.VersionID > limit {
-			continue
+		queried[ref.KBID] = true
+		safe, ok, err := dp.SafeDurableVersion(ctx, ref.KBID)
+		switch {
+		case err != nil:
+			logger.Warn("index reconcile: no quorum for a durable claim; leaving this knowledge base out of the payload",
+				zap.String("kb_id", ref.KBID), zap.Error(err))
+			skippedCount++
+		case ok:
+			cursors[ref.KBID] = safe
 		}
-		indexReady[ref.KBID] = append(indexReady[ref.KBID], ref.VersionID)
 	}
 
-	// epoch 0: stage ① runs in-process, so there is no stale-report window to
-	// close yet (the storage cluster keeps its own manifest in stage ④).
-	if err := cp.ReportEpoch(ctx, 0, cursors, indexReady); err != nil {
+	if err := cp.ReportEpoch(ctx, 0, cursors); err != nil {
 		logger.Warn("index reconcile: ReportEpoch failed", zap.Error(err))
 	}
-	// Report what went out. Without this line the only thing visible is the
-	// absence of a warning, which cannot be told apart from "never ran" — and the
-	// data side of this payload is what moves versions to DATA_DURABLE
-	// (promoteDurableData), so an empty cursor set is a silent outage.
-	logger.Info("index reconcile: epoch payload published",
-		zap.Int("knowledge_bases", len(indexReady)),
-		zap.Int("cursors", len(cursors)),
-		zap.Int("skipped_no_quorum", len(skipKB)))
-	return len(skipKB)
+	logger.Info("index reconcile: reported epoch",
+		zap.Int("data_cursors", len(cursors)),
+		zap.Int("skipped_kbs", skippedCount))
+	return skippedCount
 }
 
 const (

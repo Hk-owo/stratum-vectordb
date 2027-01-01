@@ -14,7 +14,7 @@ import (
 	"sort"
 	vecstorepb "stratum/api/proto/vecstore"
 	stratumerrors "stratum/internal/errors"
-	"stratum/internal/types"
+	"sync/atomic"
 	"time"
 )
 
@@ -69,6 +69,11 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 	if im.loading[key] {
 		im.mu.Unlock()
 		return nil // build already in progress
+	}
+	if snap, open := im.buildCircuitOpenLocked(key, time.Now()); open {
+		im.mu.Unlock()
+		return fmt.Errorf("%w: %s: version %d index build circuit open until %s: %s",
+			stratumerrors.ErrVersionFailed, kbID, versionID, snap.RetryAfter.Format(time.RFC3339), snap.LastError)
 	}
 	im.loading[key] = true
 	im.mu.Unlock()
@@ -135,39 +140,24 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 	kbID, versionID, graphFree := req.kbID, req.versionID, req.graphFree
 	key := indexKey{kbID, versionID}
 
-	status := types.IndexStatusReady
+	buildOK := true
+	var buildErrMsg string
+	deterministicFail := false
 	var sizeBytes int64
-	// evicted collects what makeRoomLocked had to drop to fit this index; it is
-	// handed to the vecstore after the lock is released (dropEvicted).
 	var evicted []indexKey
 
-	// Per-stage timings of one build, at debug level.
-	//
-	// Why they are here: this is stage 6 of the write path — the version is
-	// PENDING until this returns and the control layer records READY — and until
-	// now the only thing a caller could observe was the wait itself. Queueing and
-	// building are the two things that can make that wait long, and they call for
-	// opposite responses (more build workers vs. a look at vecstore and the
-	// batch), so the line separates them. build_us measures buildWithRetry, and
-	// therefore includes any retries it needed.
 	buildStart := time.Now()
 	var buildUs time.Duration
 
-	// Deferred cleanup guarantees that loading is ALWAYS cleared and
-	// waiters are ALWAYS woken, even if build()/makeRoomLocked/panics
-	// below blow up. Without this a wedged build goroutine leaves
-	// loading[key] true forever and every acquire() on that version spins
-	// in cond.Wait until its context dies — the pressure-test Query hang.
 	defer func() {
 		if r := recover(); r != nil {
-			im.logger.Error("index build panicked; marking version FAILED",
+			im.logger.Error("index build panicked",
 				zap.String("kb_id", kbID), zap.Int64("version_id", versionID),
 				zap.Any("panic", r))
-			status = types.IndexStatusFailed
+			buildOK = false
+			buildErrMsg = fmt.Sprintf("panic: %v", r)
 		}
 
-		// Expired or pre-authorization workers cannot publish outcomes into
-		// a later service generation. Leave metadata pending for a fresh retry.
 		if im.serviceLease.Load() != lease || lease.CheckContext(buildCtx) != nil {
 			im.mu.Lock()
 			delete(im.loading, key)
@@ -175,50 +165,27 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 			im.mu.Unlock()
 			return
 		}
-		// Emitted HERE, and not from a defer of its own, for two reasons.
-		//
-		// Ordering: this line must be in the log before anything downstream of
-		// the build can act on its outcome — the waiters woken by the broadcast
-		// below and the completion callbacks that carry the status to the
-		// control layer. A separate defer registered above this one would run
-		// after them (defers are LIFO), so a reader woken by the outcome would
-		// race the line's arrival and could not rely on it to explain what it
-		// just saw.
-		//
-		// Completeness: status is only final once the panic recovery above has
-		// run, so a panicking build gets its line too, with the FAILED status
-		// this build actually reported.
 		if !req.enqueuedAt.IsZero() {
+			outcome := "ok"
+			if !buildOK {
+				outcome = "failed"
+			}
 			im.buildLogger().Debug("index: build timings",
 				zap.String("kb_id", kbID), zap.Int64("version_id", versionID),
 				zap.Bool("graph_free", graphFree), zap.String("priority", buildPriorityName(req.priority)),
 				zap.Int64("queue_us", buildStart.Sub(req.enqueuedAt).Microseconds()),
 				zap.Int64("build_us", buildUs.Microseconds()),
 				zap.Int64("total_us", time.Since(req.enqueuedAt).Microseconds()),
-				zap.String("status", status.String()),
+				zap.String("outcome", outcome),
 				zap.Int64("size_bytes", sizeBytes))
 		}
 
 		im.mu.Lock()
 		delete(im.loading, key)
-		if status == types.IndexStatusReady {
-			// Make room before inserting the new index, then release whatever it
-			// evicted on the vecstore side once the lock is gone (see
-			// dropEvicted).
+		if buildOK {
+			im.clearBuildFailureLocked(key)
+			atomic.AddUint64(&im.buildsOKTotal, 1)
 			evicted = im.makeRoomLocked()
-			// The key may ALREADY be resident: a version that is loaded and gets
-			// rebuilt (needsReshape → TriggerBuild → here, §8.6a) arrives with its
-			// entry in place. Replacing that entry wholesale loses two things that are
-			// not this build's to lose (H8 of docs/参考/code-review-2026-10-18.md):
-			//
-			//   - the refCount pins held by searches already in flight. release() looks
-			//     up the CURRENT entry, so it decrements a fresh zero and does nothing,
-			//     and the version becomes evictable — and Droppable in vecstore — while
-			//     another goroutine is still searching it;
-			//   - the old size in the accounting: loadedBytes only ever grew, so each
-			//     rebuild added a whole index worth of bytes that nothing would ever
-			//     subtract, and MemoryThresholdMB turned into a permanent eviction
-			//     trigger.
 			idx, ok := im.loaded[key]
 			if !ok {
 				idx = &loadedIndex{}
@@ -230,55 +197,28 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 			}
 			im.sizeByKey[key] = sizeBytes
 			im.loadedBytes += sizeBytes
-			// Remember which shape is now on disk, so a version whose
-			// shape already matches its traffic is not rebuilt (§8.6a).
 			if actual, known := im.artifactGraphFree(kbID, versionID); known {
 				graphFree = actual
 			}
 			im.builtGraphFree[key] = graphFree
-			// A version nobody has searched yet has no access record;
-			// seed one so the cold policy has a baseline to age from
-			// instead of having to guess when an unqueried version was
-			// last relevant.
 			im.seedAccessLocked(key)
+		} else {
+			im.recordBuildFailureLocked(key, buildErrMsg, deterministicFail, time.Now())
 		}
 		callbacks := im.callbacksLocked(buildCtx)
 		im.cond.Broadcast()
 		im.mu.Unlock()
 		im.dropEvicted(evicted)
 
-		// Persist the size sidecar next to the index file so a later
-		// restart (loadFromDisk) can account for this version's memory
-		// footprint. Best-effort: a failed sidecar write only degrades
-		// the estimate to 0.
-		if status == types.IndexStatusReady {
+		if buildOK {
 			im.persistSizeSidecar(kbID, versionID, sizeBytes)
-			// §8.4(a): put this version's retention shield on disk too, not
-			// only in seedAccessLocked's in-memory table. The callback below
-			// ships the artifact to the replicas, and the retention pass that
-			// could drop it runs on the *next* build — possibly one that fires
-			// while this distribution is still queued behind the push semaphore.
 			im.recordInterestNow(kbID, versionID)
-		}
-
-		// Report the outcome to the node state machine before the completion
-		// callbacks run. Same fact, two audiences: the callbacks carry the status
-		// to the control layer, the state machine is the local half — and a reader
-		// of one should not be able to miss the other.
-		if status == types.IndexStatusReady {
 			im.reportBuildSucceeded(kbID, versionID)
+			for _, cb := range callbacks {
+				im.invokeCallback(cb, kbID, versionID, buildCtx)
+			}
 		} else {
-			im.reportBuildFailed(kbID, versionID, "index build reported "+status.String())
-		}
-
-		// Invoke callbacks with retry. The on-disk retention policy is
-		// NOT enforced here: EnforceDiskRetention needs to know the KB's
-		// active version (to avoid dropping a rolled-back active
-		// version's index), which requires the Raft layer — the
-		// registered BuildCompleteCallback in cmd/stratum/main.go
-		// applies the policy instead.
-		for _, cb := range callbacks {
-			im.invokeCallback(cb, kbID, versionID, status, buildCtx)
+			im.reportBuildFailed(kbID, versionID, buildErrMsg)
 		}
 	}()
 
@@ -293,15 +233,9 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 			zap.String("kb_id", kbID),
 			zap.Int64("version_id", versionID),
 			zap.Error(err))
-		status = types.IndexStatusFailed
-		if !isTransientBuildErr(err) {
-			// 确定性失败（vecstore 拒绝了这批数据、参数不合法……）不会因为再试一次
-			// 而变好：buildWithRetry 已经在 isTransientBuildErr 上认出了这一点并提前
-			// 返回。上报时必须把同一判断带上——否则控制层收到的是「暂时失败」，把它
-			// 记进重试预算，版本就一直停在 PENDING 等一个永远不会来的成功
-			// （§10.1、cmd/stratum/main.go 的 reportIndexStatus）。
-			status = types.IndexStatusFailedPermanent
-		}
+		buildOK = false
+		buildErrMsg = err.Error()
+		deterministicFail = !isTransientBuildErr(err)
 	}
 }
 
@@ -892,7 +826,7 @@ func (im *IndexManagerImpl) collectChunkBatches(ctx context.Context, kbID string
 }
 
 // invokeCallback calls cb with exponential backoff retry.
-func (im *IndexManagerImpl) invokeCallback(cb BuildCompleteCallback, kbID string, versionID int64, status types.IndexStatus, parents ...context.Context) {
+func (im *IndexManagerImpl) invokeCallback(cb BuildCompleteCallback, kbID string, versionID int64, parents ...context.Context) {
 	parent := context.Background()
 	if len(parents) > 0 {
 		parent = parents[0]
@@ -906,31 +840,19 @@ func (im *IndexManagerImpl) invokeCallback(cb BuildCompleteCallback, kbID string
 		maxRetries = 3
 	}
 
-	// 记下最后一次的 err 并报出去。原实现把 err 的作用域关在 if 里，于是失败时
-	// 只留下"重试耗尽"——而**为什么**耗尽正是唯一的诊断信息。定位这个问题时，
-	// 就是因为这一行为空，才只能一路读代码去猜失败落在了哪一环。
 	var lastErr error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if im.serviceLease.Load().CheckContext(parent) != nil {
 			return
 		}
-		err := cb(kbID, versionID, status)
+		err := cb(kbID, versionID)
 		if err == nil {
 			return
 		}
-		// 版本已经不在了——被 `DiscardVersion` 放弃，或被 `DeleteVersion` 删掉，
-		// 而索引构建这时可能才刚跑完。它的上报撞上 "version not found" 是**预期
-		// 结果**，不是失败：放弃一个版本的语义本来就是"当它没存在过"，那么之后
-		// 为它上报索引就绪自然无处可报。
-		//
-		// 不识别这一条，每次 discard 都会留下 4 次退避重试（200+400+800ms）和一
-		// 条 error 级日志——把一次正常的放弃渲染成看起来像故障的东西，而真正的
-		// 故障会淹在这片噪音里。
 		if errors.Is(err, stratumerrors.ErrVersionNotFound) {
 			im.logger.Debug("build callback: version is gone (discarded or deleted); nothing to report",
 				zap.String("kb_id", kbID),
 				zap.Int64("version_id", versionID),
-				zap.String("status", status.String()),
 			)
 			return
 		}
@@ -947,7 +869,6 @@ func (im *IndexManagerImpl) invokeCallback(cb BuildCompleteCallback, kbID string
 	im.logger.Error("build callback retries exhausted",
 		zap.String("kb_id", kbID),
 		zap.Int64("version_id", versionID),
-		zap.String("status", status.String()),
 		zap.Int("attempts", maxRetries+1),
 		zap.Error(lastErr),
 	)
@@ -961,8 +882,8 @@ func (im *IndexManagerImpl) RegisterBuildCallback(cb BuildCompleteCallback) {
 }
 
 // RegisterBuildContextCallback preserves authorization cancellation through
-// metadata reporting and maintenance initiated by an asynchronous build.
-func (im *IndexManagerImpl) RegisterBuildContextCallback(cb func(context.Context, string, int64, types.IndexStatus) error) {
+// maintenance initiated by an asynchronous build.
+func (im *IndexManagerImpl) RegisterBuildContextCallback(cb func(context.Context, string, int64) error) {
 	im.mu.Lock()
 	defer im.mu.Unlock()
 	im.contextCallbacks = append(im.contextCallbacks, cb)
@@ -973,7 +894,7 @@ func (im *IndexManagerImpl) callbacksLocked(ctx context.Context) []BuildComplete
 	out := append([]BuildCompleteCallback(nil), im.callbacks...)
 	for _, callback := range im.contextCallbacks {
 		cb := callback
-		out = append(out, func(kb string, v int64, s types.IndexStatus) error { return cb(ctx, kb, v, s) })
+		out = append(out, func(kb string, v int64) error { return cb(ctx, kb, v) })
 	}
 	return out
 }

@@ -91,7 +91,6 @@ func (r *gcWriteRaftNode) ProposeCreateVersion(_ context.Context, kbID string, p
 		VersionID:       v,
 		ParentVersionID: parentVersionID,
 		KBID:            kbID,
-		IndexStatus:     types.IndexStatusPending,
 	})
 	return v, nil
 }
@@ -152,19 +151,10 @@ func (r *gcWriteRaftNode) ListKnowledgeBases(_ context.Context) ([]types.Knowled
 	return out, nil
 }
 
-func (r *gcWriteRaftNode) ProposeMarkVersionFailedPermanent(_ context.Context, _ string, _ int64, _ types.FailureSide, _ string, _ int32) error {
+func (r *gcWriteRaftNode) ProposeMarkVersionFailedPermanent(_ context.Context, _ string, _ int64, _ string, _ int32) error {
 	return nil
 }
 
-// ProposeRetryVersion mirrors the revocation ForceRetryVersion drives (§10.1):
-// this stub is not exercised by it, so there is nothing to record.
-func (r *gcWriteRaftNode) ProposeRetryVersion(_ context.Context, _ string, _ int64, _ types.FailureSide) error {
-	return nil
-}
-
-func (r *gcWriteRaftNode) ProposeUpdateVersionStatus(_ context.Context, _ int64, _ types.IndexStatus, _ int64) error {
-	return nil
-}
 func (r *gcWriteRaftNode) ProposeMarkVersionDataDurable(_ context.Context, _ int64) error {
 	return nil
 }

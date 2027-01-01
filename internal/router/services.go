@@ -310,15 +310,6 @@ func (s *AdminServer) ListFailedVersions(ctx context.Context, req *pb.ListFailed
 	return resp, nil
 }
 
-// ForceRetryVersion proxies an operator's retry of an index-side verdict. It is a
-// write to replicated metadata, so it goes through the same Forward as the other
-// operator RPCs and inherits their retry semantics.
-func (s *AdminServer) ForceRetryVersion(ctx context.Context, req *pb.ForceRetryVersionRequest) (*pb.ForceRetryVersionResponse, error) {
-	return forwarded(Forward(s.r, ctx, pb.AdminService_ForceRetryVersion_FullMethodName, req.GetKnowledgeBaseId(), func(idx int, ctx context.Context) (*pb.ForceRetryVersionResponse, error) {
-		return s.r.adminClient(ctx, idx).ForceRetryVersion(ctx, req)
-	}))
-}
-
 // ForceAbandonVersion proxies an operator's abandonment of a terminated version.
 func (s *AdminServer) ForceAbandonVersion(ctx context.Context, req *pb.ForceAbandonVersionRequest) (*pb.ForceAbandonVersionResponse, error) {
 	return forwarded(Forward(s.r, ctx, pb.AdminService_ForceAbandonVersion_FullMethodName, req.GetKnowledgeBaseId(), func(idx int, ctx context.Context) (*pb.ForceAbandonVersionResponse, error) {

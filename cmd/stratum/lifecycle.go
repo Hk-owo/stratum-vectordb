@@ -57,6 +57,7 @@ func startShutdownWatcher(d shutdownDeps) {
 	}
 	if indexMgr != nil {
 		metricsSource.LoadedIndexes = indexMgr.LoadedCount
+		metricsSource.IndexBuildMetrics = indexMgr.BuildMetricsSnapshot
 	}
 	if chunkStore != nil {
 		metricsSource.ChunkStoreBytes = chunkStore.DiskUsage

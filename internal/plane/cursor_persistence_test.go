@@ -66,7 +66,6 @@ func versionChain(kbID string, from, to int64) []types.VersionMeta {
 		out = append(out, types.VersionMeta{
 			KBID:         kbID,
 			VersionID:    v,
-			IndexStatus:  types.IndexStatusReady,
 			DocIDSetHash: fmt.Sprintf("digest-%d", v),
 		})
 	}

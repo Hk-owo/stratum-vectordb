@@ -268,6 +268,16 @@ func (im *IndexManagerImpl) TrySearch(ctx context.Context, kbID string, versionI
 	if im.inMaintenance(key) {
 		return nil, true, stratumerrors.ErrIndexMaintenance
 	}
+	// §8.6a reshape (cold/reheat): must run BEFORE recordSearch so it sees how
+	// long it has been since the previous query.
+	if im.needsReshape(kbID, versionID) && im.canReshape(ctx, key) {
+		im.loggerOrNop().Info("index: version's shape no longer matches its traffic; rebuilding (§8.6a)",
+			zap.String("kb_id", kbID), zap.Int64("version_id", versionID))
+		if err := im.TriggerBuild(ctx, kbID, versionID); err != nil {
+			im.loggerOrNop().Warn("index: could not schedule the reshape",
+				zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(err))
+		}
+	}
 	// Recorded before any decision, for the same reason Search does it: the
 	// version counts as asked-for even when the request is answered by a scan.
 	im.recordSearch(key)

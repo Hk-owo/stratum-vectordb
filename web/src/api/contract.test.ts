@@ -40,7 +40,7 @@ async function awaitTarget(
   kbId: string,
   versionId: string,
   target: AwaitTarget,
-  requireIndex = false,
+  _requireIndex = false,
 ): Promise<void> {
   const deadline = Date.now() + TARGET_BUDGET_MS
   for (;;) {
@@ -54,13 +54,11 @@ async function awaitTarget(
       ['version_not_found'],
       deadline,
     )
-    // 两种目标都以数据持久化为完成条件，首次查询才会触发按需建索引。
-    if (resp.stage === STAGES.indexReady) return
-    if (resp.stage === STAGES.dataDurable && !requireIndex) return
-    if ((resp.stage !== STAGES.dataPending && resp.stage !== STAGES.dataDurable) || Date.now() >= deadline) {
+    // 数据持久化即为完成条件，首次查询或 warmup 才会触发按需建索引。
+    if (resp.stage === STAGES.dataDurable) return
+    if (resp.stage !== STAGES.dataPending || Date.now() >= deadline) {
       throw new Error(`版本 ${versionId} 未达成 ${target}，当前阶段 ${resp.stage}`)
     }
-    if (resp.stage === STAGES.dataDurable) await new Promise((resolve) => setTimeout(resolve, 100))
   }
 }
 
@@ -76,16 +74,16 @@ describe('与真实 gateway 的契约', () => {
     expect(h.status).toMatch(/^HEALTH_STATUS_/)
   })
 
-  it('GET /api/system-status → 九个字段都在（含旧界面缺的那四个）', { timeout: 15_000 }, async () => {
+  it('GET /api/system-status → 诊断数组字段都在', { timeout: 15_000 }, async () => {
     const s = await api.get<GetSystemStatusResponse>('/api/system-status')
     for (const k of [
-      'stuck_versions',
       'deleting_versions',
       'data_missing_versions',
       'failed_permanent_versions',
       'gc_blocked_versions',
       'wal_alerts',
       'delete_failed_kbs',
+      'index_build_failures',
     ] as const) {
       expect(Array.isArray(s[k]), `${k} 应是数组`).toBe(true)
     }
@@ -133,12 +131,11 @@ describe('与真实 gateway 的契约', () => {
     }
   })
 
-  it('GET …/versions → 两个状态位都是字符串枚举', async () => {
+  it('GET …/versions → 数据状态位是字符串枚举', async () => {
     const vs = await api.get<ListVersionsResponse>(kbPath(kbId, '/versions'))
     const v = vs.versions.find((version) => version.version_id === versionId)
     expect(v?.version_id).toBe(versionId)
     expect(v?.data_status).toMatch(/^DATA_STATUS_/)
-    expect(v?.index_status).toMatch(/^INDEX_STATUS_/)
   })
 
   function queryVersion(id: string, text: string) {

@@ -65,29 +65,9 @@ func VersionFromInfo(kbID string, info *pb.VersionInfo) types.VersionMeta {
 		ParentVersionID: info.GetParentVersionId(),
 		KBID:            kbID,
 		CreatedAt:       info.GetCreatedAt(),
-		IndexStatus:     indexStatusFromProto(info.GetIndexStatus()),
-		// Both of these are on the wire and have to be carried across. Left at their
-		// zero values they do not read as "absent" downstream — they read as positive
-		// facts:
-		//
-		//   - a dropped DataStatus is PENDING, and PENDING is what a recovering node
-		//     consults to conclude it does not hold a version
-		//     (LocalDataPlane.holdsVersionLocally), which is what lets its cursor step
-		//     over one. Measured: every storage node read a DURABLE empty version as
-		//     PENDING, so each restart reported cursor 0 for the whole knowledge base
-		//     and no cursor promotion could ever move it.
-		//   - a dropped Deleting is "not being deleted", the unsafe direction for
-		//     anything that reclaims data.
-		//
-		DataStatus:   dataStatusFromProto(info.GetDataStatus()),
-		Deleting:     info.GetDeleting(),
-		DocIDSetHash: info.GetDocIdSetHash(),
-		// IndexReadyNodes is what §8.6(d)'s rolling cleanup counts before a
-		// storage node takes itself out of service. It is a fact the CONTROL layer
-		// aggregates, and this is the only route by which a storage node can read
-		// it — dropping it here silently zeroed that count and made collection
-		// impossible in every split deployment.
-		IndexReadyNodes: info.GetIndexReadyNodes(),
+		DataStatus:      dataStatusFromProto(info.GetDataStatus()),
+		Deleting:        info.GetDeleting(),
+		DocIDSetHash:    info.GetDocIdSetHash(),
 	}
 }
 
@@ -175,18 +155,5 @@ func kbStatusFromProto(s pb.KBStatus) types.KBStatus {
 		return types.KBStatusDeleteFailed
 	default:
 		return types.KBStatusActive
-	}
-}
-
-func indexStatusFromProto(s pb.IndexStatus) types.IndexStatus {
-	switch s {
-	case pb.IndexStatus_INDEX_STATUS_READY:
-		return types.IndexStatusReady
-	case pb.IndexStatus_INDEX_STATUS_FAILED:
-		return types.IndexStatusFailed
-	case pb.IndexStatus_INDEX_STATUS_FAILED_PERMANENT:
-		return types.IndexStatusFailedPermanent
-	default:
-		return types.IndexStatusPending
 	}
 }

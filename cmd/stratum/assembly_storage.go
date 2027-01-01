@@ -24,7 +24,6 @@ import (
 	"stratum/internal/storage"
 	stratumsync "stratum/internal/sync"
 	"stratum/internal/tombstone"
-	"stratum/internal/types"
 	"stratum/internal/versiondoc"
 	"stratum/internal/versionview"
 )
@@ -241,19 +240,17 @@ func (s *storageAssembly) storageMutationGuard(cfg appConfig, rn raft.RaftNode) 
 	}
 }
 
-// wireControlCallbacks binds the local index manager's build-status callback to
-// the control plane.
-func (s *storageAssembly) wireControlCallbacks(controlPlane *plane.LocalControlPlane, rn raft.RaftNode, cfg appConfig) {
+// wireControlCallbacks binds the local index manager's build-complete callback
+// to disk retention enforcement (index state is no longer reported to Raft).
+func (s *storageAssembly) wireControlCallbacks(_ *plane.LocalControlPlane, rn raft.RaftNode, _ appConfig) {
 	if s == nil || s.indexMgr == nil {
 		return
 	}
-	s.indexMgr.RegisterBuildContextCallback(func(ctx context.Context, kbID string, versionID int64, status types.IndexStatus) error {
-		if status == types.IndexStatusReady {
-			if kb, err := rn.GetKB(ctx, kbID); err == nil {
-				_ = s.indexMgr.EnforceDiskRetention(ctx, kbID, []int64{kb.ActiveVersionID, versionID})
-			}
+	s.indexMgr.RegisterBuildContextCallback(func(ctx context.Context, kbID string, versionID int64) error {
+		if kb, err := rn.GetKB(ctx, kbID); err == nil {
+			_ = s.indexMgr.EnforceDiskRetention(ctx, kbID, []int64{kb.ActiveVersionID, versionID})
 		}
-		return reportIndexStatus(ctx, controlPlane, kbID, versionID, status)
+		return nil
 	})
 }
 

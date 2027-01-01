@@ -26,7 +26,6 @@ type stubMeta struct {
 	versions map[string][]types.VersionMeta
 	listErr  error
 
-	statusCalls []statusCall
 	digestCalls []digestCall
 
 	// dataDurableCalls records the control layer's own data-side promotions
@@ -41,21 +40,8 @@ type stubMeta struct {
 type permanentCall struct {
 	kbID      string
 	versionID int64
-	// side is which half of the version the verdict settles (§10.1b). The data
-	// side and the index side are counted and recorded separately, so a test
-	// asserting "the data side died" has to say which side it means.
-	side   types.FailureSide
-	reason string
-	count  int32
-}
-
-type statusCall struct {
-	versionID int64
-	status    types.IndexStatus
-	// nodeID is which replica made the report (0 = the control layer itself).
-	// Tests assert on it because §8.6(d)'s serving count is built out of these
-	// identities, not out of the status alone.
-	nodeID int64
+	reason    string
+	count     int32
 }
 
 type digestCall struct {
@@ -112,24 +98,13 @@ func (m *stubMeta) ListVersionsInRange(_ context.Context, kbID string, fromExclu
 	return out, nil
 }
 
-func (m *stubMeta) ProposeUpdateVersionStatus(_ context.Context, versionID int64, status types.IndexStatus, nodeID int64) error {
-	m.statusCalls = append(m.statusCalls, statusCall{versionID: versionID, status: status, nodeID: nodeID})
-	return nil
-}
-
-func (m *stubMeta) ProposeMarkVersionFailedPermanent(_ context.Context, kbID string, versionID int64, side types.FailureSide, reason string, count int32) error {
+func (m *stubMeta) ProposeMarkVersionFailedPermanent(_ context.Context, kbID string, versionID int64, reason string, count int32) error {
 	if m.permanentErr != nil {
 		return m.permanentErr
 	}
 	m.permanentCalls = append(m.permanentCalls, permanentCall{
-		kbID: kbID, versionID: versionID, side: side, reason: reason, count: count,
+		kbID: kbID, versionID: versionID, reason: reason, count: count,
 	})
-	return nil
-}
-
-// ProposeRetryVersion mirrors the revocation ForceRetryVersion drives (§10.1):
-// this stub is not exercised by it, so there is nothing to record.
-func (m *stubMeta) ProposeRetryVersion(_ context.Context, _ string, _ int64, _ types.FailureSide) error {
 	return nil
 }
 
@@ -270,21 +245,6 @@ var (
 
 // --- LocalControlPlane ------------------------------------------------------
 
-func TestLocalControlPlane_ReportIndexReady(t *testing.T) {
-	meta := &stubMeta{}
-	cp := NewLocalControlPlane(meta)
-
-	if err := cp.ReportIndexReady(context.Background(), "kb-1", 7); err != nil {
-		t.Fatalf("ReportIndexReady: %v", err)
-	}
-	if len(meta.statusCalls) != 1 {
-		t.Fatalf("status proposals = %+v, want exactly one", meta.statusCalls)
-	}
-	if got := meta.statusCalls[0]; got.versionID != 7 || got.status != types.IndexStatusReady {
-		t.Fatalf("proposal = %+v, want READY for v7", got)
-	}
-}
-
 func TestLocalControlPlane_ReportDataDurable(t *testing.T) {
 	meta := &stubMeta{}
 	cp := NewLocalControlPlane(meta)
@@ -303,31 +263,27 @@ func TestLocalControlPlane_ReportDataDurable(t *testing.T) {
 func TestLocalControlPlane_ReportEpoch_PromotesPendingOnly(t *testing.T) {
 	meta := &stubMeta{versions: map[string][]types.VersionMeta{
 		"kb-1": {
-			{VersionID: 1, KBID: "kb-1", IndexStatus: types.IndexStatusReady},
-			{VersionID: 2, KBID: "kb-1", IndexStatus: types.IndexStatusPending},
-			{VersionID: 3, KBID: "kb-1", IndexStatus: types.IndexStatusPending},
+			{VersionID: 1, KBID: "kb-1", DataStatus: types.DataStatusDurable},
+			{VersionID: 2, KBID: "kb-1", DataStatus: types.DataStatusPending},
+			{VersionID: 3, KBID: "kb-1", DataStatus: types.DataStatusPending},
 		},
 	}}
 	cp := NewLocalControlPlane(meta)
 
-	// v1 is durable but already READY (no-op); v2 is durable and PENDING
-	// (promote); v3 is not reported at all (untouched).
-	ready := map[string][]int64{"kb-1": {1, 2}}
-	if err := cp.ReportEpoch(context.Background(), 1, map[string]int64{"kb-1": 2}, ready); err != nil {
+	// v1 is already DURABLE (no-op); v2 is at/below cursor and PENDING (promote);
+	// v3 is above cursor (untouched).
+	if err := cp.ReportEpoch(context.Background(), 1, map[string]int64{"kb-1": 2}); err != nil {
 		t.Fatalf("ReportEpoch: %v", err)
 	}
-	if len(meta.statusCalls) != 1 {
-		t.Fatalf("status proposals = %+v, want exactly one (v2)", meta.statusCalls)
-	}
-	if got := meta.statusCalls[0]; got.versionID != 2 || got.status != types.IndexStatusReady {
-		t.Fatalf("proposal = %+v, want READY for v2", got)
+	if len(meta.dataDurableCalls) != 1 || meta.dataDurableCalls[0] != 2 {
+		t.Fatalf("data-durable proposals = %+v, want [2]", meta.dataDurableCalls)
 	}
 }
 
 func TestLocalControlPlane_ReportEpoch_ListErrorPropagates(t *testing.T) {
 	cp := NewLocalControlPlane(&stubMeta{listErr: errors.New("boom")})
 
-	if err := cp.ReportEpoch(context.Background(), 1, nil, map[string][]int64{"kb-1": {1}}); err == nil {
+	if err := cp.ReportEpoch(context.Background(), 1, map[string]int64{"kb-1": 1}); err == nil {
 		t.Fatal("ReportEpoch must surface a metadata read failure")
 	}
 }
@@ -491,17 +447,17 @@ func TestLocalDataPlane_EnsureIndex_ResolveErrorPropagates(t *testing.T) {
 
 func TestLocalDataPlane_ReconcileIndexes_DecisionTable(t *testing.T) {
 	meta := &stubMeta{
-		kbs: []types.KnowledgeBaseMeta{{KBID: "kb-1"}},
+		kbs: []types.KnowledgeBaseMeta{{KBID: "kb-1", ActiveVersionID: 3}},
 		versions: map[string][]types.VersionMeta{
 			"kb-1": {
-				{VersionID: 1, KBID: "kb-1", IndexStatus: types.IndexStatusReady},   // on disk -> durable
-				{VersionID: 2, KBID: "kb-1", IndexStatus: types.IndexStatusPending}, // on disk -> durable
-				{VersionID: 3, KBID: "kb-1", IndexStatus: types.IndexStatusPending}, // missing -> rebuild
-				{VersionID: 4, KBID: "kb-1", IndexStatus: types.IndexStatusFailed},  // untouched
+				{VersionID: 1, KBID: "kb-1", DataStatus: types.DataStatusDurable}, // on disk -> durable
+				{VersionID: 2, KBID: "kb-1", DataStatus: types.DataStatusDurable}, // on disk -> durable
+				{VersionID: 3, KBID: "kb-1", DataStatus: types.DataStatusDurable}, // missing + ACTIVE -> rebuild
+				{VersionID: 4, KBID: "kb-1", DataStatus: types.DataStatusPending}, // non-durable -> untouched
 				// Terminal verdict: nothing re-triggers it and its data may
 				// already be gone (§10.1/§10.6), so a missing index must NOT
 				// be rebuilt.
-				{VersionID: 5, KBID: "kb-1", IndexStatus: types.IndexStatusFailedPermanent}, // untouched
+				{VersionID: 5, KBID: "kb-1", DataStatus: types.DataStatusFailedPermanent}, // untouched
 			},
 		},
 	}
@@ -516,7 +472,7 @@ func TestLocalDataPlane_ReconcileIndexes_DecisionTable(t *testing.T) {
 		t.Fatalf("durable = %+v, want v1 and v2", durable)
 	}
 	if len(store.triggered) != 1 || store.triggered[0] != 3 {
-		t.Errorf("triggered = %v, want only v3 (PENDING + missing)", store.triggered)
+		t.Errorf("triggered = %v, want only v3 (ACTIVE + missing)", store.triggered)
 	}
 }
 
@@ -525,14 +481,13 @@ func TestLocalDataPlane_ReconcileIndexes_SkipsRetentionDropped(t *testing.T) {
 		// v3 is the active version, and that detail is now load-bearing: inside the
 		// window, "missing" alone no longer earns a rebuild — a lazy path exists, so
 		// an absent artifact costs only a slow first query. The one artifact
-		// reconcile rebuilds here is the one being SERVED. The full policy is pinned
-		// by TestReconcileIndexes_RebuildsOnlyPendingAndActive.
+		// reconcile rebuilds here is the one being SERVED.
 		kbs: []types.KnowledgeBaseMeta{{KBID: "kb-1", ActiveVersionID: 3}},
 		versions: map[string][]types.VersionMeta{
 			"kb-1": {
-				{VersionID: 1, KBID: "kb-1", IndexStatus: types.IndexStatusReady}, // outside the window, missing
-				{VersionID: 2, KBID: "kb-1", IndexStatus: types.IndexStatusReady}, // inside the window, on disk
-				{VersionID: 3, KBID: "kb-1", IndexStatus: types.IndexStatusReady}, // inside the window, missing, ACTIVE
+				{VersionID: 1, KBID: "kb-1", DataStatus: types.DataStatusDurable}, // outside the window, missing
+				{VersionID: 2, KBID: "kb-1", DataStatus: types.DataStatusDurable}, // inside the window, on disk
+				{VersionID: 3, KBID: "kb-1", DataStatus: types.DataStatusDurable}, // inside the window, missing, ACTIVE
 			},
 		},
 	}

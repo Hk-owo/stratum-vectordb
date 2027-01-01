@@ -428,6 +428,7 @@ func (im *IndexManagerImpl) EvictByKB(ctx context.Context, kbID string) error {
 			}
 		}
 	}
+	im.clearBuildFailuresByKBLocked(kbID)
 	im.mu.Unlock()
 	// The vecstore keeps its own object per resident index, so pruning only this
 	// node's view left the whole knowledge base resident in the vecstore process

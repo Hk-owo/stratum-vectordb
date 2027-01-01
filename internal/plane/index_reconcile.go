@@ -369,17 +369,7 @@ func (d *LocalDataPlane) ReconcileIndexes(ctx context.Context, meta MetadataList
 			if v.Deleting {
 				continue
 			}
-			// FAILED is retryable — RebuildIndex may trigger another attempt — but
-			// FAILED_PERMANENT is the control layer's terminal verdict (§10.1):
-			// nothing re-triggers it, and its data may already have been reclaimed
-			// (§10.6). Rebuilding here would contradict the recorded verdict and,
-			// with the data gone, fail on every sweep.
-			//
-			// The DATA side's verdict counts too: data that will never arrive
-			// cannot produce an index, so scheduling a build for it would fail on
-			// every sweep for the same reason (§10.1b).
-			if v.IndexStatus.IsFailed() ||
-				v.DataStatus == types.DataStatusFailedPermanent {
+			if v.DataStatus != types.DataStatusDurable {
 				continue
 			}
 			exists, err := d.indexMgr.IndexExists(ctx, kb.KBID, v.VersionID)
@@ -395,73 +385,31 @@ func (d *LocalDataPlane) ReconcileIndexes(ctx context.Context, meta MetadataList
 			}
 		}
 
-		// retentionCutoff is the smallest version ID the on-disk retention policy
-		// would keep. Below it, an absent artifact was dropped by the policy rather
-		// than lost — the very set EnforceDiskRetention works with.
 		retentionCutoff := retentionCutoffOf(onDisk, retentionCount)
 
 		for _, v := range versions {
-			// Same skip as the presence scan above: a version under deletion is not a
-			// rebuild candidate, and its metadata (which the deletion removes) is what names
-			// the work. Without this, a restart during a deletion gives the version a fresh
-			// build that competes with the reclaim for the same artifact.
-			if v.Deleting {
-				continue
-			}
-			if v.IndexStatus.IsFailed() ||
-				v.DataStatus == types.DataStatusFailedPermanent {
+			if v.Deleting || v.DataStatus != types.DataStatusDurable {
 				continue
 			}
 			if unknown[v.VersionID] {
-				// IndexExists failed for this version; anything said about it
-				// would be a guess.
 				continue
 			}
 			switch {
 			case present[v.VersionID]:
-				// The index is on disk: the version is durable, and the
-				// control layer promotes a lost READY proposal from this
-				// report.
 				durable = append(durable, VersionRef{KBID: kb.KBID, VersionID: v.VersionID})
 			case retentionCount > 0 && v.VersionID < retentionCutoff:
-				// Intentionally dropped by the disk retention policy
-				// (PENDING or READY, outside the newest retentionCount
-				// versions): leave it absent and rebuild on demand.
 				d.logger.Info("plane: reconcile: skipping rebuild of retention-dropped index",
 					zap.String("kb_id", kb.KBID), zap.Int64("version_id", v.VersionID))
-			case v.IndexStatus == types.IndexStatusPending || v.VersionID == kb.ActiveVersionID:
-				// Worth a head start, and only these two:
-				//
-				//   PENDING — the writer is waiting for this very build; without it
-				//   the write stalls instead of merely being slower.
-				//
-				//   the active version — every query for this knowledge base lands on
-				//   it, so its build is needed immediately.
-				//
-				// TriggerBuild is idempotent, and the build re-persists and
-				// re-reports the status.
-				d.logger.Info("plane: reconcile: (re)building missing index",
-					zap.String("kb_id", kb.KBID), zap.Int64("version_id", v.VersionID),
-					zap.String("status", v.IndexStatus.String()))
+			case v.VersionID == kb.ActiveVersionID:
+				d.logger.Info("plane: reconcile: (re)building missing active index",
+					zap.String("kb_id", kb.KBID), zap.Int64("version_id", v.VersionID))
 				if err := d.indexMgr.TriggerBuildBackfill(ctx, kb.KBID, v.VersionID); err != nil {
 					d.logger.Warn("plane: reconcile: TriggerBuildBackfill failed",
 						zap.String("kb_id", kb.KBID), zap.Int64("version_id", v.VersionID), zap.Error(err))
 				}
 			default:
-				// READY, artifact missing, inside the window, and NOT the active
-				// version: leave it absent.
-				//
-				// The retention branch above gives the same answer for the same
-				// reason — EnsureIndex builds on demand, so an absent artifact costs a
-				// slow first query and nothing else. Rebuilding it here instead is how
-				// a restart over a populated volume turns into a rebuild storm: one
-				// eager build per historical version, every one of them competing with
-				// the writes that actually need the CPU, disk and vecstore. Measured: a
-				// fresh write waited 601s for READY while 41 historical artifacts were
-				// rebuilt ahead of it.
 				d.logger.Info("plane: reconcile: leaving a non-active missing index absent",
-					zap.String("kb_id", kb.KBID), zap.Int64("version_id", v.VersionID),
-					zap.String("status", v.IndexStatus.String()))
+					zap.String("kb_id", kb.KBID), zap.Int64("version_id", v.VersionID))
 			}
 		}
 	}
@@ -651,7 +599,7 @@ func (d *LocalDataPlane) SyncActiveArtifactToDisk(ctx context.Context, kbID stri
 			return nil
 		}
 		v, err := d.activeMeta.GetVersion(boundCtx, kbID, activeID)
-		if err != nil || v.Deleting || v.IndexStatus != types.IndexStatusReady {
+		if err != nil || v.Deleting || v.DataStatus != types.DataStatusDurable {
 			return nil
 		}
 		_, err = d.FetchIndexFromPeers(boundCtx, kbID, activeID)
@@ -721,7 +669,7 @@ func (d *LocalDataPlane) SyncActiveArtifactToDisk(ctx context.Context, kbID stri
 			return err
 		}
 		v, err := d.activeMeta.GetVersion(boundCtx, kbID, activeID)
-		if err != nil || v.Deleting || v.IndexStatus != types.IndexStatusReady {
+		if err != nil || v.Deleting || v.DataStatus != types.DataStatusDurable {
 			return nil
 		}
 		installed, err := d.FetchIndexFromPeers(boundCtx, kbID, activeID)

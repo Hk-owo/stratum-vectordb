@@ -8,7 +8,6 @@ import (
 	"time"
 
 	vecstorepb "stratum/api/proto/vecstore"
-	"stratum/internal/types"
 )
 
 // §8.6a: deciding "is this version cold?" is a question about query
@@ -215,9 +214,9 @@ func TestIndexManager_ColdRebuildReportsThroughBuildCallback(t *testing.T) {
 		ColdThreshold:   time.Minute,
 	})
 
-	reports := make(chan types.IndexStatus, 4)
-	im.RegisterBuildCallback(func(_ string, _ int64, status types.IndexStatus) error {
-		reports <- status
+	reports := make(chan struct{}, 4)
+	im.RegisterBuildCallback(func(_ string, _ int64) error {
+		reports <- struct{}{}
 		return nil
 	})
 
@@ -231,8 +230,6 @@ func TestIndexManager_ColdRebuildReportsThroughBuildCallback(t *testing.T) {
 		t.Fatal("the initial build never reported completion")
 	}
 
-	// Age it, then ask for it again: the second build is the cold one, and it has
-	// to report READY like any other — that report is what refreshes the replicas.
 	im.mu.Lock()
 	im.lastSearch[indexKey{"kb-1", 1}] = time.Now().Add(-time.Hour)
 	im.mu.Unlock()
@@ -242,12 +239,9 @@ func TestIndexManager_ColdRebuildReportsThroughBuildCallback(t *testing.T) {
 	waitGraphFreeShape(t, im, "kb-1", 1)
 
 	select {
-	case status := <-reports:
-		if status != types.IndexStatusReady {
-			t.Fatalf("a cold rebuild must report READY so distribution refreshes the replicas, got %v", status)
-		}
+	case <-reports:
 	case <-time.After(5 * time.Second):
-		t.Fatal("the cold rebuild never reported completion, so replicas would keep the hot artifact")
+		t.Fatal("the cold rebuild never reported completion")
 	}
 }
 
@@ -314,11 +308,10 @@ func TestIndexManager_InstallIndexReportsReadyOnThisNode(t *testing.T) {
 	type report struct {
 		kbID      string
 		versionID int64
-		status    types.IndexStatus
 	}
 	got := make(chan report, 2)
-	im.RegisterBuildCallback(func(kbID string, versionID int64, status types.IndexStatus) error {
-		got <- report{kbID, versionID, status}
+	im.RegisterBuildCallback(func(kbID string, versionID int64) error {
+		got <- report{kbID, versionID}
 		return nil
 	})
 
@@ -328,11 +321,11 @@ func TestIndexManager_InstallIndexReportsReadyOnThisNode(t *testing.T) {
 
 	select {
 	case r := <-got:
-		if r.kbID != "kb-1" || r.versionID != 7 || r.status != types.IndexStatusReady {
-			t.Fatalf("callback = %+v, want kb-1/7/READY", r)
+		if r.kbID != "kb-1" || r.versionID != 7 {
+			t.Fatalf("callback = %+v, want kb-1/7", r)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("a received artifact must be reported READY on this node: the control layer's serving count, which §8.6(d) consults before collecting, depends on it")
+		t.Fatal("a received artifact must invoke the completion callback")
 	}
 }
 

@@ -6,8 +6,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"stratum/internal/types"
 )
 
 // buildStateSpy records the transitions the manager reports to the node state
@@ -69,7 +67,7 @@ func TestIndexManager_ReportsBuildTransitionsToTheStateMachine(t *testing.T) {
 	im.readChunkVector = ds.ReadChunkVector
 
 	done := make(chan struct{})
-	im.RegisterBuildCallback(func(string, int64, types.IndexStatus) error {
+	im.RegisterBuildCallback(func(string, int64) error {
 		close(done)
 		return nil
 	})
@@ -142,9 +140,9 @@ func TestIndexManager_BuildStateIsOptional(t *testing.T) {
 	im.listChunkIDsByDocs = ds.ListChunkIDsByDocs
 	im.readChunkVector = ds.ReadChunkVector
 
-	done := make(chan types.IndexStatus, 1)
-	im.RegisterBuildCallback(func(_ string, _ int64, status types.IndexStatus) error {
-		done <- status
+	done := make(chan struct{}, 1)
+	im.RegisterBuildCallback(func(_ string, _ int64) error {
+		done <- struct{}{}
 		return nil
 	})
 
@@ -152,10 +150,7 @@ func TestIndexManager_BuildStateIsOptional(t *testing.T) {
 		t.Fatalf("TriggerBuild: %v", err)
 	}
 	select {
-	case status := <-done:
-		if status != types.IndexStatusReady {
-			t.Fatalf("build status = %v, want READY", status)
-		}
+	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("the build never completed without a state recorder")
 	}

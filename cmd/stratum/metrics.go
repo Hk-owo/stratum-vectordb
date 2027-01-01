@@ -32,6 +32,7 @@ import (
 	"go.uber.org/zap"
 
 	"stratum/internal/coordinator"
+	"stratum/internal/index"
 	"stratum/service"
 )
 
@@ -53,6 +54,9 @@ type nodeMetricsSource struct {
 	// GCMetrics reports cumulative tri-color GC counters and last-cycle phase
 	// durations. Nil on control-only nodes without local storage GC.
 	GCMetrics func() coordinator.GCMetricsSnapshot
+	// IndexBuildMetrics reports local index build counters and open circuit
+	// breaker count. Nil on control-only nodes.
+	IndexBuildMetrics func() index.BuildMetricsSnapshot
 }
 
 // metricsRegistry builds what /metrics serves: the standard Go runtime and
@@ -125,6 +129,24 @@ func metricsRegistry(src nodeMetricsSource) *prometheus.Registry {
 				Name: "stratum_gc_last_sweep_seconds",
 				Help: "Duration of the most recent tri-color GC sweep phase in seconds.",
 			}, func() float64 { return src.GCMetrics().LastSweepDurationSec }),
+		)
+	}
+	if src.IndexBuildMetrics != nil {
+		reg.MustRegister(
+			prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name:        "stratum_index_builds_total",
+				Help:        "Completed local index builds on this storage node.",
+				ConstLabels: prometheus.Labels{"result": "ok"},
+			}, func() float64 { return float64(src.IndexBuildMetrics().BuildsOKTotal) }),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name:        "stratum_index_builds_total",
+				Help:        "Completed local index builds on this storage node.",
+				ConstLabels: prometheus.Labels{"result": "err"},
+			}, func() float64 { return float64(src.IndexBuildMetrics().BuildsErrorTotal) }),
+			prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+				Name: "stratum_index_build_circuit_open",
+				Help: "Number of (kb, version) pairs currently in local index build failure cooldown.",
+			}, func() float64 { return float64(src.IndexBuildMetrics().CircuitOpen) }),
 		)
 	}
 	return reg

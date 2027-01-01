@@ -61,7 +61,7 @@ func TestLocalControlPlane_OtherVerdictFailuresStillSurface(t *testing.T) {
 	meta := &stubMeta{permanentErr: errors.New("propose: lost leadership")}
 	cp := NewLocalControlPlane(meta, WithFailureBudget(1))
 
-	terminal, err := cp.ReportVersionFailure(context.Background(), "kb-1", 7, types.FailureSideData, types.FailureTransient, "x")
+	terminal, err := cp.ReportVersionFailure(context.Background(), "kb-1", 7, types.FailureTransient, "x")
 	if err == nil {
 		t.Fatal("a failed proposal must be reported")
 	}

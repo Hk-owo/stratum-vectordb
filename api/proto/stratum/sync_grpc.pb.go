@@ -54,6 +54,7 @@ const (
 	DataSyncService_DeleteVersionData_FullMethodName         = "/stratum.DataSyncService/DeleteVersionData"
 	DataSyncService_ConfirmVersionWrite_FullMethodName       = "/stratum.DataSyncService/ConfirmVersionWrite"
 	DataSyncService_FetchIndexData_FullMethodName            = "/stratum.DataSyncService/FetchIndexData"
+	DataSyncService_IndexPresence_FullMethodName             = "/stratum.DataSyncService/IndexPresence"
 )
 
 // DataSyncServiceClient is the client API for DataSyncService service.
@@ -146,6 +147,11 @@ type DataSyncServiceClient interface {
 	// itself. Asking for it turns that permanent gap into one round trip, and it
 	// leaves exactly one闸门 to reason about instead of two half-gates.
 	FetchIndexData(ctx context.Context, in *FetchIndexDataRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[IndexChunk], error)
+	// IndexPresence answers whether this storage node currently holds a
+	// serviceable index artifact (loaded in memory or on disk) for (kbID, versionID).
+	// Used by rolling index compaction to verify enough peer replicas remain serving
+	// without storing index state in Raft.
+	IndexPresence(ctx context.Context, in *IndexPresenceRequest, opts ...grpc.CallOption) (*IndexPresenceResponse, error)
 }
 
 type dataSyncServiceClient struct {
@@ -375,6 +381,16 @@ func (c *dataSyncServiceClient) FetchIndexData(ctx context.Context, in *FetchInd
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type DataSyncService_FetchIndexDataClient = grpc.ServerStreamingClient[IndexChunk]
 
+func (c *dataSyncServiceClient) IndexPresence(ctx context.Context, in *IndexPresenceRequest, opts ...grpc.CallOption) (*IndexPresenceResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(IndexPresenceResponse)
+	err := c.cc.Invoke(ctx, DataSyncService_IndexPresence_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // DataSyncServiceServer is the server API for DataSyncService service.
 // All implementations must embed UnimplementedDataSyncServiceServer
 // for forward compatibility.
@@ -465,6 +481,11 @@ type DataSyncServiceServer interface {
 	// itself. Asking for it turns that permanent gap into one round trip, and it
 	// leaves exactly one闸门 to reason about instead of two half-gates.
 	FetchIndexData(*FetchIndexDataRequest, grpc.ServerStreamingServer[IndexChunk]) error
+	// IndexPresence answers whether this storage node currently holds a
+	// serviceable index artifact (loaded in memory or on disk) for (kbID, versionID).
+	// Used by rolling index compaction to verify enough peer replicas remain serving
+	// without storing index state in Raft.
+	IndexPresence(context.Context, *IndexPresenceRequest) (*IndexPresenceResponse, error)
 	mustEmbedUnimplementedDataSyncServiceServer()
 }
 
@@ -528,6 +549,9 @@ func (UnimplementedDataSyncServiceServer) ConfirmVersionWrite(context.Context, *
 }
 func (UnimplementedDataSyncServiceServer) FetchIndexData(*FetchIndexDataRequest, grpc.ServerStreamingServer[IndexChunk]) error {
 	return status.Errorf(codes.Unimplemented, "method FetchIndexData not implemented")
+}
+func (UnimplementedDataSyncServiceServer) IndexPresence(context.Context, *IndexPresenceRequest) (*IndexPresenceResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method IndexPresence not implemented")
 }
 func (UnimplementedDataSyncServiceServer) mustEmbedUnimplementedDataSyncServiceServer() {}
 func (UnimplementedDataSyncServiceServer) testEmbeddedByValue()                         {}
@@ -835,6 +859,24 @@ func _DataSyncService_FetchIndexData_Handler(srv interface{}, stream grpc.Server
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type DataSyncService_FetchIndexDataServer = grpc.ServerStreamingServer[IndexChunk]
 
+func _DataSyncService_IndexPresence_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(IndexPresenceRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DataSyncServiceServer).IndexPresence(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DataSyncService_IndexPresence_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DataSyncServiceServer).IndexPresence(ctx, req.(*IndexPresenceRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // DataSyncService_ServiceDesc is the grpc.ServiceDesc for DataSyncService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -893,6 +935,10 @@ var DataSyncService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ConfirmVersionWrite",
 			Handler:    _DataSyncService_ConfirmVersionWrite_Handler,
+		},
+		{
+			MethodName: "IndexPresence",
+			Handler:    _DataSyncService_IndexPresence_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

@@ -82,11 +82,11 @@ func TestRaftNodeImpl_MarkAllDeletingDirty(t *testing.T) {
 // from going blind: a successful cmdMarkVersionDeleting must reach it.
 func TestRaftNodeImpl_AppliedMarkVersionDeletingMarksTheKnowledgeBaseDirty(t *testing.T) {
 	impl, _ := newTestRaftNodeImpl(t)
-	// READY, because the mark's admission refuses a PENDING version.
+	// DURABLE, because the mark's admission refuses a PENDING version.
 	impl.sm.mu.Lock()
 	impl.sm.kbs["kb-1"] = types.KnowledgeBaseMeta{KBID: "kb-1"}
 	impl.sm.versionsByKB["kb-1"] = []int64{1}
-	impl.sm.versions[1] = types.VersionMeta{VersionID: 1, KBID: "kb-1", IndexStatus: types.IndexStatusReady}
+	impl.sm.versions[1] = types.VersionMeta{VersionID: 1, KBID: "kb-1", DataStatus: types.DataStatusDurable}
 	impl.sm.mu.Unlock()
 
 	raw, err := encodeCommand(newMarkVersionDeletingCommand("kb-1", 1, types.VersionDeleteSubtree))

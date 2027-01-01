@@ -290,6 +290,11 @@ func (im *deleteTestIndexManager) LoadedCount() int             { return 0 }
 func (im *deleteTestIndexManager) IndexExists(_ context.Context, kbID string, versionID int64) (bool, error) {
 	return false, nil
 }
+func (im *deleteTestIndexManager) BuildCircuitOpen(string, int64) (index.BuildFailureSnapshot, bool) {
+	return index.BuildFailureSnapshot{}, false
+}
+func (im *deleteTestIndexManager) ClearBuildFailure(string, int64)            {}
+func (im *deleteTestIndexManager) FailedBuilds() []index.BuildFailureSnapshot { return nil }
 
 // forgettingAnnouncements stands in for the §8.5 data-source table: it records
 // which knowledge bases the flow told it to forget.

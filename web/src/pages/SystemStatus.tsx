@@ -2,14 +2,13 @@ import { useState, type FormEvent } from 'react'
 
 import { ApiError } from '../api/client'
 import { HealthStatus } from '../api/gen/admin'
-import { FailureSide } from '../api/gen/knowledgebase'
 import {
   useCancelMigration,
   useDrainStorageNode,
   useForceAbandonVersion,
-  useForceRetryVersion,
   useManageStorageNode,
   useMigrateKB,
+  useRebuildIndex,
   useStorageDirectory,
   useSystemStatus,
 } from '../api/queries'
@@ -23,7 +22,7 @@ export function SystemStatus() {
   const status = useSystemStatus(pollMs > 0 ? pollMs : undefined)
   const storageDir = useStorageDirectory(true)
 
-  const retry = useForceRetryVersion()
+  const rebuild = useRebuildIndex()
   const abandon = useForceAbandonVersion()
   const manageNode = useManageStorageNode()
   const drainNode = useDrainStorageNode()
@@ -203,8 +202,7 @@ export function SystemStatus() {
       >
         {s.data_missing_versions.map((v) => (
           <li key={`${v.kb_id}-${v.version_id}`}>
-            <code>{v.kb_id}</code> <code>v{v.version_id}</code>{' '}
-            <span className="muted small">索引 {v.index_status}</span>
+            <code>{v.kb_id}</code> <code>v{v.version_id}</code>
           </li>
         ))}
       </Section>
@@ -213,27 +211,14 @@ export function SystemStatus() {
         title="永久失败（failed_permanent）"
         count={s.failed_permanent_versions.length}
         tone="bad"
-        hint="控制层已判死，不会再自动重试。索引侧可重试索引；数据侧没有可重试写入，只能放弃。"
+        hint="控制层已判死（数据未能落地），不会再自动重试，只能放弃。"
       >
         {s.failed_permanent_versions.map((v) => (
           <li key={`${v.kb_id}-${v.version_id}`}>
             <code>{v.kb_id}</code> <code>v{v.version_id}</code>{' '}
-            <span className={`chip ${v.side === FailureSide.FAILURE_SIDE_INDEX ? 'warn' : ''}`}>
-              {v.side === FailureSide.FAILURE_SIDE_INDEX ? '索引侧' : '数据侧'}
-            </span>{' '}
             <span className="muted small">
               尝试 {v.failure_count} 次 · {v.reason}
             </span>{' '}
-            {v.side === FailureSide.FAILURE_SIDE_INDEX && (
-              <button
-                type="button"
-                className="btn-sm"
-                disabled={retry.isPending}
-                onClick={() => retry.mutate({ kbId: v.kb_id, versionId: v.version_id })}
-              >
-                重试索引
-              </button>
-            )}{' '}
             <ConfirmButton
               label="放弃"
               confirmLabel="确认放弃"
@@ -243,7 +228,6 @@ export function SystemStatus() {
             />
           </li>
         ))}
-        {retry.isError && <p className="muted small">重试失败：{String(retry.error)}</p>}
         {abandon.isError && <p className="muted small">放弃失败：{String(abandon.error)}</p>}
       </Section>
 
@@ -274,13 +258,35 @@ export function SystemStatus() {
 
       <h3>观察与诊断</h3>
 
-      <Section title="卡住的版本（stuck）" count={s.stuck_versions.length} tone="">
-        {s.stuck_versions.map((v) => (
-          <li key={`${v.kb_id}-${v.version_id}`}>
-            <code>{v.kb_id}</code> <code>v{v.version_id}</code>{' '}
-            <span className="muted small">索引 {v.index_status}</span>
+      <Section
+        title="本机索引构建异常 / 熔断（index_build_failures）"
+        count={s.index_build_failures?.length ?? 0}
+        tone={(s.index_build_failures?.length ?? 0) > 0 ? 'warn' : ''}
+        hint="存储节点本地内存记录的索引构建退避/熔断状态（不进 Raft）；点重建索引可立即清除熔断并重跑。"
+      >
+        {(s.index_build_failures ?? []).map((f) => (
+          <li key={`${f.kb_id}-${f.version_id}`}>
+            <code>{f.kb_id}</code> <code>v{f.version_id}</code>{' '}
+            {f.deterministic && <span className="chip bad">确定性失败</span>}{' '}
+            <span className="muted small">
+              失败 {f.failure_count} 次 · {f.last_error}
+              {Number(f.retry_after_unix) > 0
+                ? ` · 冷却至 ${new Date(Number(f.retry_after_unix) * 1000).toLocaleTimeString()}`
+                : ''}
+            </span>{' '}
+            <button
+              type="button"
+              className="btn-sm"
+              disabled={rebuild.isPending}
+              onClick={() =>
+                rebuild.mutate({ knowledge_base_id: f.kb_id, version_id: f.version_id })
+              }
+            >
+              重建索引
+            </button>
           </li>
         ))}
+        {rebuild.isError && <p className="muted small">重建失败：{String(rebuild.error)}</p>}
       </Section>
 
       {(s.version_states?.length ?? 0) > 0 && (

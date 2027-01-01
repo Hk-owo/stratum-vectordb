@@ -10,7 +10,6 @@ import (
 	"time"
 
 	stratumerrors "stratum/internal/errors"
-	"stratum/internal/types"
 )
 
 // testDeps wires a MockIndexManager to simple in-memory maps, standing in
@@ -350,11 +349,11 @@ func TestMockIndexManager_BuildCallback_SuccessAndFailure(t *testing.T) {
 	m := NewMockIndexManager(deps.deps(), 16, time.Second)
 
 	var mu sync.Mutex
-	results := make(map[int64]types.IndexStatus)
+	succeeded := make(map[int64]bool)
 	done := make(chan struct{}, 2)
-	m.RegisterBuildCallback(func(kbID string, versionID int64, status types.IndexStatus) error {
+	m.RegisterBuildCallback(func(kbID string, versionID int64) error {
 		mu.Lock()
-		results[versionID] = status
+		succeeded[versionID] = true
 		mu.Unlock()
 		done <- struct{}{}
 		return nil
@@ -367,21 +366,19 @@ func TestMockIndexManager_BuildCallback_SuccessAndFailure(t *testing.T) {
 		t.Fatalf("TriggerBuild(2): %v", err)
 	}
 
-	for i := 0; i < 2; i++ {
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatalf("timed out waiting for build callbacks")
-		}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for version 1 build callback")
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	if results[1] != types.IndexStatusReady {
-		t.Fatalf("version 1 callback status = %v, want Ready", results[1])
+	if !succeeded[1] {
+		t.Fatalf("version 1 callback not invoked")
 	}
-	if results[2] != types.IndexStatusFailed {
-		t.Fatalf("version 2 callback status = %v, want Failed (missing chunk vector)", results[2])
+	if succeeded[2] {
+		t.Fatalf("version 2 callback should not be invoked on failed build")
 	}
 }
 

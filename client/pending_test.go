@@ -154,21 +154,14 @@ func TestDecide_EveryStageAndBothOwnershipStates(t *testing.T) {
 		haveChanges bool
 		want        Decision
 	}{
-		{"ready is done", stageIndexReady, false, true, DecisionDone},
-		{"ready is done without changes too", stageIndexReady, false, false, DecisionDone},
 		{"still writing: wait", stageDataPending, false, true, DecisionWait},
-		// The data being durable IS the settled state now: an index is built on
-		// demand (§8.6b), so waiting for INDEX_READY would wait forever on a
-		// version nobody has queried.
 		{"durable is settled: the index is demand-driven", stageDataDurable, false, true, DecisionDone},
 		{"durable is settled without changes too", stageDataDurable, false, false, DecisionDone},
-		{"index failed: rebuildable, wait", stageIndexFailed, false, true, DecisionWait},
 		{"deleting: give up on it", stageDeleting, false, true, DecisionDiscard},
 		{"data missing, changes kept: re-send", stageDataPending, true, true, DecisionResend},
 		{"data missing, changes gone: discard", stageDataPending, true, false, DecisionDiscard},
 		{"data side retired, changes kept: start over", stageDataFailedPermanent, false, true, DecisionResend},
 		{"data side retired, changes gone: discard", stageDataFailedPermanent, false, false, DecisionDiscard},
-		{"index side retired, changes kept: start over", stageIndexFailedPermanent, false, true, DecisionResend},
 		{"unknown stage is a newer server: never destroy anything", "SOMETHING_NEW", false, true, DecisionWait},
 	}
 	for _, tc := range cases {
@@ -182,18 +175,12 @@ func TestDecide_EveryStageAndBothOwnershipStates(t *testing.T) {
 	}
 }
 
-// TestStagesMatchTheServiceConstants keeps this package's literals in step with
-// the server's. They are duplicated on purpose (a client should not link the
-// server implementation); this test is what makes the duplication safe.
 func TestStagesMatchTheServiceConstants(t *testing.T) {
 	pairs := map[string]string{
-		stageDataPending:          service.StageDataPending,
-		stageDataDurable:          service.StageDataDurable,
-		stageIndexReady:           service.StageIndexReady,
-		stageIndexFailed:          service.StageIndexFailed,
-		stageDataFailedPermanent:  service.StageDataFailedPermanent,
-		stageIndexFailedPermanent: service.StageIndexFailedPermanent,
-		stageDeleting:             service.StageDeleting,
+		stageDataPending:         service.StageDataPending,
+		stageDataDurable:         service.StageDataDurable,
+		stageDataFailedPermanent: service.StageDataFailedPermanent,
+		stageDeleting:            service.StageDeleting,
 	}
 	for mine, theirs := range pairs {
 		if mine != theirs {

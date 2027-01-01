@@ -18,36 +18,12 @@ package stratum;
 
 option go_package = "stratum/api/proto/stratum";
 
-// IndexStatus mirrors internal/types.IndexStatus.
-enum IndexStatus {
-  // The index has not been built and reported READY yet. That covers BOTH halves
-  // of a write — "the storage-layer write is in progress" and "the data is
-  // durable, the index is a read-side product nobody has built" — so it does not
-  // by itself mean "not queryable": a version is queryable once its DATA is
-  // durable (DATA_STATUS), because a small one is answered by scanning its chunks
-  // until a build catches up (§8.6(b)).
-  INDEX_STATUS_PENDING = 0;
-  INDEX_STATUS_READY = 1;   // index build complete; queryable
-  INDEX_STATUS_FAILED = 2;  // build failed; RebuildIndex can re-trigger
-  INDEX_STATUS_FAILED_PERMANENT = 3; // retry budget spent or unrecoverable; only an operator can retry or abandon it
-}
-
-// DataStatus mirrors internal/types.DataStatus: a version's DATA-side state,
-// kept separate from IndexStatus because the two fail apart — a version whose
-// data is durable may still have no working index, and an index that never built
-// says nothing about whether the data landed (docs/参考/历史/Stratum_设计文档v13.md §10.1b).
+// DataStatus mirrors internal/types.DataStatus: the version's authoritative
+// lifecycle state in the control plane.
 enum DataStatus {
   DATA_STATUS_PENDING = 0;          // metadata allocated, storage-layer write in flight
   DATA_STATUS_DURABLE = 1;          // a quorum of replicas confirmed the data durable
-  DATA_STATUS_FAILED_PERMANENT = 2; // the data will never arrive; only an operator can retry or abandon it
-}
-
-// FailureSide mirrors internal/types.FailureSide: which half of a version a
-// failure verdict settles (§10.1b). It is what lets a report say "the data will
-// never arrive" without also claiming the index failed.
-enum FailureSide {
-  FAILURE_SIDE_DATA = 0;  // the default: the data side
-  FAILURE_SIDE_INDEX = 1; // the index side
+  DATA_STATUS_FAILED_PERMANENT = 2; // the data will never arrive; only an operator can abandon it
 }
 
 // Omitted creation policy selects AUTO. Existing numeric values stay stable.
@@ -101,38 +77,13 @@ message VersionInfo {
   int64 version_id = 1;
   int64 parent_version_id = 2;
   int64 created_at = 3; // Unix timestamp, leader's local clock at apply time
-  IndexStatus index_status = 4;
   bool deleting = 5; // true while an asynchronous DeleteVersion cleanup is in progress
-  // data_status is the same version's DATA-side state (§10.1b). It is reported
-  // alongside index_status rather than folded into it: a version can be
-  // queryable while its data is still being written, and it can have durable
-  // data with no index at all.
   DataStatus data_status = 6;
   // doc_id_set_hash is the version's document-set digest (§7.9): the canonical
   // SHA-256 of the version's sorted document IDs, and the digest of the EMPTY set
-  // for a version that has no documents. It travels because the storage layer
-  // cannot otherwise tell an empty version from one whose digest was never
-  // committed — and that distinction decides whether a node may step its cursor
-  // over the version (see wire.VersionFromInfo).
-  //
-  // An empty string means "no digest has been committed", which is NOT the same as
-  // the empty set's digest.
+  // for a version that has no documents. An empty string means "no digest has
+  // been committed", which is NOT the same as the empty set's digest.
   string doc_id_set_hash = 7;
-  // index_ready_nodes names the nodes that have reported this version's index
-  // built and serviceable — sorted and deduplicated, mirroring
-  // types.VersionMeta.IndexReadyNodes.
-  //
-  // It travels because the side that ASKS is the storage layer: the rolling
-  // cleanup (§8.6(d)) runs on a storage node and must learn "how many OTHER
-  // replicas still serve this version?" before taking itself out of service,
-  // while only the control layer aggregates those reports. Dropping it from the
-  // wire left every storage node reading an empty list — the count was always 0,
-  // so collection could never start. Measured on the 3+3 cluster, on a version
-  // all three replicas were serving:
-  //
-  //	index: gc: skipping collection — too few replicas would remain serving
-  //	  others_serving=0 minimum_required=2
-  repeated int64 index_ready_nodes = 8;
 }
 
 // KnowledgeBaseInfo is the console-facing metadata of a knowledge base,

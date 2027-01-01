@@ -284,7 +284,7 @@ func TestRaftNodeImpl_OnVersionFailedPermanent_FiresOnApply(t *testing.T) {
 		t.Fatalf("ProposeCreateVersion: %v", err)
 	}
 	if err := impl.ProposeMarkVersionFailedPermanent(ctx, "kb-1", versionID,
-		types.FailureSideData, "replication fell short", 5); err != nil {
+		"replication fell short", 5); err != nil {
 		t.Fatalf("ProposeMarkVersionFailedPermanent: %v", err)
 	}
 
@@ -295,52 +295,6 @@ func TestRaftNodeImpl_OnVersionFailedPermanent_FiresOnApply(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the terminal verdict must reach the data plane through the apply path")
-	}
-}
-
-// TestRaftNodeImpl_SetOnVersionFailedPermanent_SkipsTheIndexSide: the hook
-// reclaims the version's PHYSICAL data, so an index-side verdict must not reach
-// it. A version with durable data and a dead index is a state §10.1b keeps
-// apart — the data is fine, only a rebuild is missing — and reclaiming its
-// records would destroy what ForceRetryVersion needs. ReclaimTerminalVersions
-// applies the same filter to its startup sweep, and the apply path has to agree
-// with it: otherwise the side is decided in two places with two answers.
-func TestRaftNodeImpl_OnVersionFailedPermanent_SkipsTheIndexSide(t *testing.T) {
-	called := make(chan int64, 1)
-	impl, _ := newTestRaftNodeImpl(t, WithOnVersionFailedPermanent(func(_ string, versionID int64) {
-		called <- versionID
-	}))
-	ctx := proposeCtx(t)
-
-	if err := impl.ProposeCreateKB(ctx, testKB("kb-1")); err != nil {
-		t.Fatalf("ProposeCreateKB: %v", err)
-	}
-	versionID, err := impl.ProposeCreateVersion(ctx, "kb-1", 0)
-	if err != nil {
-		t.Fatalf("ProposeCreateVersion: %v", err)
-	}
-	if err := impl.ProposeMarkVersionFailedPermanent(ctx, "kb-1", versionID,
-		types.FailureSideIndex, "every build attempt failed", 5); err != nil {
-		t.Fatalf("ProposeMarkVersionFailedPermanent: %v", err)
-	}
-
-	// The verdict must actually have landed, or "no callback" would pass for the
-	// wrong reason (e.g. nothing was applied at all).
-	v, err := impl.GetVersion(ctx, "kb-1", versionID)
-	if err != nil {
-		t.Fatalf("GetVersion: %v", err)
-	}
-	if v.IndexStatus != types.IndexStatusFailedPermanent {
-		t.Fatalf("index status = %s, want FAILED_PERMANENT: the setup did not land", v.IndexStatus)
-	}
-	if v.DataStatus == types.DataStatusFailedPermanent {
-		t.Fatalf("data status = %s: this case needs a live data side", v.DataStatus)
-	}
-
-	select {
-	case got := <-called:
-		t.Fatalf("index-side verdict fired the data-reclaim hook for v%d", got)
-	case <-time.After(500 * time.Millisecond):
 	}
 }
 
@@ -370,7 +324,7 @@ func TestRaftNodeImpl_WriteChainSurvivesTheFailureThatRacedTheAnnouncement(t *te
 		t.Fatalf("child on a DURABLE parent: %v", err)
 	}
 
-	err = impl.ProposeMarkVersionFailedPermanent(ctx, "kb-1", parent, types.FailureSideData, "late", 5)
+	err = impl.ProposeMarkVersionFailedPermanent(ctx, "kb-1", parent, "late", 5)
 	if !errors.Is(err, stratumerrors.ErrVersionDataSettled) {
 		t.Fatalf("late verdict: err = %v, want ErrVersionDataSettled", err)
 	}
@@ -393,7 +347,7 @@ func TestRaftNodeImpl_TerminalParentIsNotARetryableAnswer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProposeCreateVersion: %v", err)
 	}
-	if err := impl.ProposeMarkVersionFailedPermanent(ctx, "kb-1", parent, types.FailureSideData, "gone", 5); err != nil {
+	if err := impl.ProposeMarkVersionFailedPermanent(ctx, "kb-1", parent, "gone", 5); err != nil {
 		t.Fatalf("ProposeMarkVersionFailedPermanent: %v", err)
 	}
 
@@ -425,7 +379,7 @@ func TestRaftNodeImpl_RefusedVerdictOnADurableVersionDoesNotReclaim(t *testing.T
 		t.Fatalf("ProposeUpdateVersionSummary: %v", err)
 	}
 
-	err = impl.ProposeMarkVersionFailedPermanent(ctx, "kb-1", versionID, types.FailureSideData, "replication fell short", 5)
+	err = impl.ProposeMarkVersionFailedPermanent(ctx, "kb-1", versionID, "replication fell short", 5)
 	if !errors.Is(err, stratumerrors.ErrVersionDataSettled) {
 		t.Fatalf("err = %v, want ErrVersionDataSettled to reach the proposer", err)
 	}

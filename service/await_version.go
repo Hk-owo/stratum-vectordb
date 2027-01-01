@@ -34,13 +34,10 @@ import (
 // folding them into one field would lose which side the caller is waiting for
 // (§3).
 const (
-	StageDataPending          = "DATA_PENDING"
-	StageDataDurable          = "DATA_DURABLE"
-	StageIndexReady           = "INDEX_READY"
-	StageIndexFailed          = "INDEX_FAILED"
-	StageDataFailedPermanent  = "DATA_FAILED_PERMANENT"
-	StageIndexFailedPermanent = "INDEX_FAILED_PERMANENT"
-	StageDeleting             = "DELETING"
+	StageDataPending         = "DATA_PENDING"
+	StageDataDurable         = "DATA_DURABLE"
+	StageDataFailedPermanent = "DATA_FAILED_PERMANENT"
+	StageDeleting            = "DELETING"
 )
 
 const (
@@ -194,15 +191,6 @@ func deriveStage(v types.VersionMeta) string {
 		return StageDeleting
 	case v.DataStatus == types.DataStatusFailedPermanent:
 		return StageDataFailedPermanent
-	case v.IndexStatus == types.IndexStatusFailedPermanent:
-		return StageIndexFailedPermanent
-	case v.IndexStatus == types.IndexStatusReady:
-		return StageIndexReady
-	case v.IndexStatus == types.IndexStatusFailed && v.DataStatus != types.DataStatusPending:
-		// The index failed once the data had settled: that is the rebuildable
-		// failure §3 names. While the data is still on its way, the data side is
-		// the more informative of the two.
-		return StageIndexFailed
 	case v.DataStatus == types.DataStatusDurable:
 		return StageDataDurable
 	default:
@@ -210,30 +198,12 @@ func deriveStage(v types.VersionMeta) string {
 	}
 }
 
-// awaitReached reports whether stage already satisfies target.
-//
-// Both targets now mean the same thing, and that is the §8.6(b) consequence
-// rather than a simplification: an index is built when something ASKS for the
-// version, so a version nobody has queried never becomes INDEX_READY however
-// long a caller waits. Waiting for INDEX_READY used to be the default — a caller
-// would have waited out its timeout on a perfectly healthy cluster.
-//
-// An index that IS on disk still satisfies the wait, which is why READY counts:
-// a version built because someone else asked is more than durable, and returning
-// early is what the caller wanted anyway.
-func awaitReached(stage string, target pb.AwaitTarget) bool {
-	return stage == StageDataDurable || stage == StageIndexReady
+func awaitReached(stage string, _ pb.AwaitTarget) bool {
+	return stage == StageDataDurable
 }
 
-// awaitTerminal reports whether nothing further will happen to this version, so
-// the caller has to stop waiting and decide what to do (§4.2): a rebuildable
-// index failure, a permanent verdict on either side, or a delete in progress.
 func awaitTerminal(stage string) bool {
-	switch stage {
-	case StageIndexFailed, StageDataFailedPermanent, StageIndexFailedPermanent, StageDeleting:
-		return true
-	}
-	return false
+	return stage == StageDataFailedPermanent || stage == StageDeleting
 }
 
 // awaitTargetFromProto validates the caller's target instead of silently
@@ -383,21 +353,8 @@ func versionInfoToProto(v types.VersionMeta) *pb.VersionInfo {
 		VersionId:       v.VersionID,
 		ParentVersionId: v.ParentVersionID,
 		CreatedAt:       v.CreatedAt,
-		IndexStatus:     pb.IndexStatus(v.IndexStatus),
 		Deleting:        v.Deleting,
-		// The data side travels alongside the index side (§10.1b): callers that
-		// only look at index_status cannot tell "the data never landed" from
-		// "everything is fine".
-		DataStatus: pb.DataStatus(v.DataStatus),
-		// And the digest, which the storage layer needs whole: it is what
-		// separates an empty version from one whose digest was never committed
-		// (see the field's comment in the proto).
-		DocIdSetHash: v.DocIDSetHash,
-		// And which replicas have reported this version's index ready. The
-		// storage layer reads versions THROUGH this contract — RemoteRaftNode over
-		// gRPC — and it is the storage layer that runs §8.6(d)'s rolling cleanup,
-		// so without this the serving count every replica computes is 0 and
-		// collection can never start (see the field's comment in the proto).
-		IndexReadyNodes: v.IndexReadyNodes,
+		DataStatus:      pb.DataStatus(v.DataStatus),
+		DocIdSetHash:    v.DocIDSetHash,
 	}
 }

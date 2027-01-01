@@ -268,7 +268,7 @@ func writeVersion(t *testing.T, ctx context.Context, addr, kbID string, docs []d
 		}
 		parent = writeChanges(t, ctx, addr, kbID, parent, changes)
 		if end < len(docs) {
-			waitVersionStatus(t, ctx, addr, kbID, parent, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
+			waitVersionReady(t, ctx, addr, kbID, parent, indexBuildTimeout())
 		}
 	}
 	return parent
@@ -542,7 +542,7 @@ func TestT4_QueryLatency(t *testing.T) {
 	t.Logf("leader is node %d (%s), KB %s, writing %d documents", leaderIdx, leaderAddr, kbID, docCount)
 
 	versionID := writeVersion(t, ctx, leaderAddr, kbID, genDataVolumeDocs(docCount, 1000))
-	waitVersionStatus(t, ctx, leaderAddr, kbID, versionID, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
+	waitVersionReady(t, ctx, leaderAddr, kbID, versionID, indexBuildTimeout())
 	t.Logf("version %d is READY", versionID)
 
 	// Every KB replica must serve the version before the cold measurement means
@@ -657,36 +657,26 @@ func TestT4_QueryLatency(t *testing.T) {
 // replicas directly instead of relying on the background standby sweep.
 func awaitGCIndexes(t *testing.T, ctx context.Context, addr, kbID string, version int64, members []int64, want int) {
 	t.Helper()
+	_ = addr
 	if len(members) < want {
 		t.Fatalf("GC needs %d replicas for %s v%d, placement has %v", want, kbID, version, members)
 	}
-	kb, _, _, conn, err := dialNode(addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
 	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 	var ready []int64
 	for ctx.Err() == nil {
-		resp, err := awaitOnce(ctx, kb, kbID, version, 1000)
-		if err != nil {
-			t.Fatalf("read index readiness for %s v%d: %v", kbID, version, err)
-		}
-		ready = resp.GetVersion().GetIndexReadyNodes()
-		var missing []int64
 		for _, id := range members {
-			if !slices.Contains(ready, id) {
-				missing = append(missing, id)
+			if slices.Contains(ready, id) {
+				continue
+			}
+			// A cold replica may return index_not_ready while scheduling the build.
+			if _, err := queryDirect(ctx, storageAddrOf(t, id), kbID, version); err == nil {
+				ready = append(ready, id)
 			}
 		}
-		if len(members)-len(missing) >= want {
+		if len(ready) >= want {
 			t.Logf("GC %s v%d index ready on %v", kbID, version, ready)
 			return
-		}
-		for _, id := range missing {
-			// A cold replica may return index_not_ready while scheduling the build.
-			_, _ = queryDirect(ctx, storageAddrOf(t, id), kbID, version)
 		}
 		time.Sleep(time.Second)
 	}
@@ -711,7 +701,7 @@ func TestT4_GCPressure(t *testing.T) {
 	docs := genUniqueDocs(docCount, 1000)
 
 	baseVersion := writeVersion(t, ctx, leaderAddr, kbID, docs)
-	waitVersionStatus(t, ctx, leaderAddr, kbID, baseVersion, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
+	waitVersionReady(t, ctx, leaderAddr, kbID, baseVersion, indexBuildTimeout())
 	// Different versions can land on different index owners. Request the
 	// parent on every eligible replica so the child builder can append to it
 	// and leave real tombstones for the collector.
@@ -758,7 +748,7 @@ func TestT4_GCPressure(t *testing.T) {
 		})
 	}
 	trimmed := writeChanges(t, ctx, leaderAddr, kbID, baseVersion, changes)
-	waitVersionStatus(t, ctx, leaderAddr, kbID, trimmed, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
+	waitVersionReady(t, ctx, leaderAddr, kbID, trimmed, indexBuildTimeout())
 	awaitOneReplicaArtifact(t, kbID, trimmed, 120*time.Second)
 	afterDelete := artifactBytesByNode(t, kbID, trimmed)
 	reuse := awaitVersionEvent(t, appendLogMessage, kbID, trimmed, reuseWait())
@@ -863,7 +853,7 @@ func TestT4_MultiVersionEviction(t *testing.T) {
 			})
 		}
 		parent = writeChanges(t, ctx, leaderAddr, kbID, parent, changes)
-		waitVersionStatus(t, ctx, leaderAddr, kbID, parent, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
+		waitVersionReady(t, ctx, leaderAddr, kbID, parent, indexBuildTimeout())
 		ids = append(ids, parent)
 	}
 	t.Logf("built %d versions: %v", len(ids), ids)

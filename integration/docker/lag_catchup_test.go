@@ -70,7 +70,7 @@ func TestT4_LagCatchupRetentionWindow(t *testing.T) {
 	// One real version first, so the KB exists for everyone before we start.
 	seed := genUniqueDocs(1, 600)
 	parent := writeChanges(t, ctx, leaderAddr, kbID, 0, lagAddChange(seed[0]))
-	waitVersionStatus(t, ctx, leaderAddr, kbID, parent, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
+	waitVersionReady(t, ctx, leaderAddr, kbID, parent, indexBuildTimeout())
 
 	before := artifactCounts(t, kbID)
 	t.Logf("artifacts before the batch: %v", before)
@@ -89,7 +89,7 @@ func TestT4_LagCatchupRetentionWindow(t *testing.T) {
 	batchStart := time.Now()
 	for i := 0; i < versions; i++ {
 		parent = writeChanges(t, ctx, leaderAddr, kbID, parent, lagAddChange(pool[i]))
-		waitVersionStatus(t, ctx, leaderAddr, kbID, parent, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
+		waitVersionReady(t, ctx, leaderAddr, kbID, parent, indexBuildTimeout())
 		// Progress every five versions, with the per-version cost. The whole loop is
 		// minutes of waiting by design (each version must reach READY before the next
 		// is chained onto it), and without this a run looks stuck: the only other
@@ -309,7 +309,7 @@ func TestT4_ActiveLagCatchupCatchesUpWithoutAQuery(t *testing.T) {
 	// it goes away — and its artifact count has a baseline.
 	seed := genUniqueDocs(1, 600)
 	parent := writeChanges(t, ctx, leaderAddr, kbID, 0, lagAddChange(seed[0]))
-	waitVersionStatus(t, ctx, leaderAddr, kbID, parent, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
+	waitVersionReady(t, ctx, leaderAddr, kbID, parent, indexBuildTimeout())
 	before := artifactCount(t, behind, kbID)
 
 	killNode(t, behindSvc)
@@ -320,7 +320,7 @@ func TestT4_ActiveLagCatchupCatchesUpWithoutAQuery(t *testing.T) {
 	batchStart := time.Now()
 	for i := 0; i < versions; i++ {
 		parent = writeChanges(t, ctx, leaderAddr, kbID, parent, lagAddChange(pool[i]))
-		waitVersionStatus(t, ctx, leaderAddr, kbID, parent, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
+		waitVersionReady(t, ctx, leaderAddr, kbID, parent, indexBuildTimeout())
 		if (i+1)%5 == 0 || i+1 == versions {
 			t.Logf("  %d/%d advanced while %s is away (latest v%d, %v/version)", i+1, versions, behindSvc, parent,
 				(time.Since(batchStart) / time.Duration(i+1)).Round(time.Millisecond))
