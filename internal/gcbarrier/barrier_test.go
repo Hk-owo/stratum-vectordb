@@ -246,6 +246,61 @@ func TestBarrier_NilAndPhaseStrings(t *testing.T) {
 	}
 }
 
+func TestBarrier_WithChunkBatchDeleteGuard(t *testing.T) {
+	b := New()
+	const kb = "kb-batch-guard"
+
+	// Empty batch is a no-op.
+	called := false
+	if err := b.WithChunkBatchDeleteGuard(kb, nil, func([]string, int) error {
+		called = true
+		return nil
+	}); err != nil || called {
+		t.Fatalf("empty batch called=%v err=%v", called, err)
+	}
+
+	ep, ok := b.BeginMark(kb)
+	if !ok {
+		t.Fatal("BeginMark failed")
+	}
+	_, _ = b.WaitQuiesce(context.Background(), kb, ep)
+	b.BeginSweep(kb)
+
+	// Mark two chunks as resurrected in the barrier; leave two white.
+	b.MarkChunk(kb, "c-res-1")
+	b.MarkChunk(kb, "c-res-2")
+
+	var gotDelete []string
+	var gotRes int
+	if err := b.WithChunkBatchDeleteGuard(kb, []string{"c-white-1", "c-res-1", "c-white-2", "c-res-2"}, func(toDelete []string, res int) error {
+		gotDelete = append([]string(nil), toDelete...)
+		gotRes = res
+		return nil
+	}); err != nil {
+		t.Fatalf("WithChunkBatchDeleteGuard: %v", err)
+	}
+	if gotRes != 2 || len(gotDelete) != 2 || gotDelete[0] != "c-white-1" || gotDelete[1] != "c-white-2" {
+		t.Fatalf("got toDelete=%v resurrected=%d, want [c-white-1 c-white-2] resurrected=2", gotDelete, gotRes)
+	}
+
+	// Concurrent MarkChunk + WithChunkBatchDeleteGuard across overlapping shards
+	// must be race-free and deadlock-free.
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			batch := []string{"c-a", "c-b", "c-c", "c-d", "c-e", "c-f"}
+			for i := 0; i < 100; i++ {
+				b.MarkChunk(kb, batch[(id+i)%len(batch)])
+				_ = b.WithChunkBatchDeleteGuard(kb, batch, func([]string, int) error { return nil })
+			}
+		}(g)
+	}
+	wg.Wait()
+	b.EndCycle(kb)
+}
+
 func TestBarrier_ConcurrentMarkAndDeleteGuard_RaceFree(t *testing.T) {
 	b := New()
 	const kb = "kb-race"

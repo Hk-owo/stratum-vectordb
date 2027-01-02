@@ -387,6 +387,59 @@ func (b *Barrier) WithChunkDeleteGuard(kbID, chunkID string, fn func(resurrected
 	return fn(resurrected)
 }
 
+// WithChunkBatchDeleteGuard serializes a batch of white chunks' deletion
+// against concurrent MarkChunk calls across their 1/256 shards. Unique shard
+// indices are locked strictly in ascending order (0..255), guaranteeing
+// deadlock freedom with both single-shard MarkChunk/WithChunkDeleteGuard calls
+// and other batch guards.
+//
+// Inside the locked shards, any chunk shaded black by a concurrent mutator is
+// filtered out and counted in resurrectedCount; fn receives only the surviving
+// white chunks toDelete.
+func (b *Barrier) WithChunkBatchDeleteGuard(kbID string, chunkIDs []string, fn func(toDelete []string, resurrectedCount int) error) error {
+	if len(chunkIDs) == 0 {
+		return nil
+	}
+	kb := b.getKB(kbID)
+	if kb == nil {
+		return fn(chunkIDs, 0)
+	}
+
+	keys := make([]ChunkKey, len(chunkIDs))
+	var shardPresent [numShards]bool
+	for i, cid := range chunkIDs {
+		k := ParseChunkKey(cid)
+		keys[i] = k
+		shardPresent[k[0]] = true
+	}
+
+	// Lock shards strictly in ascending index order (0..255) for deadlock freedom.
+	locked := make([]int, 0, len(chunkIDs))
+	for idx := 0; idx < numShards; idx++ {
+		if shardPresent[idx] {
+			kb.shards[idx].mu.Lock()
+			locked = append(locked, idx)
+		}
+	}
+	defer func() {
+		for i := len(locked) - 1; i >= 0; i-- {
+			kb.shards[locked[i]].mu.Unlock()
+		}
+	}()
+
+	toDelete := make([]string, 0, len(chunkIDs))
+	resurrected := 0
+	for i, cid := range chunkIDs {
+		k := keys[i]
+		if _, ok := kb.shards[k[0]].marked[k]; ok {
+			resurrected++
+			continue
+		}
+		toDelete = append(toDelete, cid)
+	}
+	return fn(toDelete, resurrected)
+}
+
 // IsVersionMarked reports whether versionID was shaded black by the write
 // barrier during the current cycle.
 func (b *Barrier) IsVersionMarked(kbID string, versionID int64) bool {

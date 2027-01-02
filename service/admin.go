@@ -53,6 +53,10 @@ type AdminServiceImpl struct {
 	// keeps no index manager and has nothing to report.
 	compactPressure CompactPressureReporter
 
+	// gcRunner executes on-demand tri-color GC cycles via AdminService.TriggerGC.
+	// Optional: nil on control-only nodes without local storage GC.
+	gcRunner GCTriggerRunner
+
 	// storageGate answers whether the storage layer can still meet a write's
 	// durability contract (docs/已实施/storage-degradation-signal-plan.md §4.5).
 	// Optional, and nil means "unknown" — which reports nothing rather than
@@ -122,6 +126,18 @@ type CompactPressureReporter interface {
 // WithCompactPressureReporter wires the §8.6(d) blocked-compaction report.
 func WithCompactPressureReporter(r CompactPressureReporter) AdminOption {
 	return func(s *AdminServiceImpl) { s.compactPressure = r }
+}
+
+// GCTriggerRunner is the narrow tri-color GC surface invoked by
+// AdminService.TriggerGC. *coordinator.ChunkGarbageCollectorImpl satisfies it.
+type GCTriggerRunner interface {
+	RunCycle(ctx context.Context, kbID string) (coordinator.CycleStats, error)
+	Sweep(ctx context.Context) error
+}
+
+// WithGCTriggerRunner wires the on-demand tri-color GC runner into AdminService.
+func WithGCTriggerRunner(r GCTriggerRunner) AdminOption {
+	return func(s *AdminServiceImpl) { s.gcRunner = r }
 }
 
 // ReclaimBlockedReplica names one replica that kept a knowledge base's §7.5 reclaim
@@ -489,6 +505,39 @@ func (s *AdminServiceImpl) gcBlockedVersions() []*pb.GCBlockedVersion {
 		})
 	}
 	return out
+}
+
+// TriggerGC implements AdminService.TriggerGC: runs a synchronous tri-color GC
+// cycle on the named knowledge base, or sweeps all knowledge bases when
+// knowledge_base_id is empty.
+func (s *AdminServiceImpl) TriggerGC(ctx context.Context, req *pb.TriggerGCRequest) (*pb.TriggerGCResponse, error) {
+	if s.gcRunner == nil {
+		return nil, status.Error(codes.Unimplemented, "admin: TriggerGC is not available on this node")
+	}
+	kbID := req.GetKnowledgeBaseId()
+	if kbID == "" {
+		if err := s.gcRunner.Sweep(ctx); err != nil {
+			return nil, stratumerrors.ToGRPCStatus(err)
+		}
+		return &pb.TriggerGCResponse{}, nil
+	}
+	st, err := s.gcRunner.RunCycle(ctx, kbID)
+	if err != nil {
+		return nil, stratumerrors.ToGRPCStatus(err)
+	}
+	return &pb.TriggerGCResponse{
+		Epoch:                 st.Epoch,
+		LiveVersions:          int32(st.LiveVersions),
+		MarkedDocs:            int32(st.MarkedDocs),
+		MarkedChunks:          int32(st.MarkedChunks),
+		ReclaimedChunks:       int32(st.ReclaimedChunks),
+		ResurrectedChunks:     int32(st.ResurrectedChunks),
+		ReclaimedDerivedFiles: int32(st.ReclaimedDerivedFiles),
+		ReclaimedDocRecords:   int32(st.ReclaimedDocRecords),
+		MarkDurationUs:        st.MarkDuration.Microseconds(),
+		QuiesceDurationUs:     st.QuiesceDuration.Microseconds(),
+		SweepDurationUs:       st.SweepDuration.Microseconds(),
+	}, nil
 }
 
 // collectDataMissingVersions probes the candidate replicas for every PENDING

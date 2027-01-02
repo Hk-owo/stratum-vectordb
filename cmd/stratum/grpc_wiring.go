@@ -49,6 +49,7 @@ type grpcDeps struct {
 	writeCoord         *coordinator.WriteCoordinatorImpl
 	deleteCoord        *coordinator.DeleteCoordinatorImpl
 	deleteVersionCoord *coordinator.DeleteVersionCoordinatorImpl
+	gcImpl             *coordinator.ChunkGarbageCollectorImpl
 
 	// The storage the storage services read.
 	indexMgr     *index.IndexManagerImpl
@@ -211,6 +212,9 @@ func startGRPCServer(d grpcDeps) (*grpc.Server, net.Listener, error) {
 		}
 		if nodeState != nil {
 			adminOpts = append(adminOpts, service.WithNodeStateSource(nodeState))
+		}
+		if d.gcImpl != nil {
+			adminOpts = append(adminOpts, service.WithGCTriggerRunner(d.gcImpl))
 		}
 		adminSvc := service.NewAdminService(cfg.NodeID, rn, indexMgr, ds, chunkStore, walImpl,
 			replicaAddrsForProbe,

@@ -153,12 +153,38 @@ func (s *VecstoreChunkStore) Exists(ctx context.Context, kbID, chunkID string) (
 	return resp.GetExists(), nil
 }
 
+const maxDeleteBatchSize = 256
+
 func (s *VecstoreChunkStore) Delete(ctx context.Context, kbID, chunkID string) error {
 	_, err := s.client.Delete(ctx, &vecstorepb.DeleteChunkRequest{
 		Key: encodeKey(kbID, chunkID),
 	})
 	if err != nil {
 		return fmt.Errorf("chunkstore: Delete(%s,%s): %w", kbID, chunkID, err)
+	}
+	return nil
+}
+
+// DeleteBatch implements BatchDeleter: deletes chunkIDs in bounded batches
+// using vecstore's DeleteBatch RPC (single RocksDB WriteBatch per RPC).
+func (s *VecstoreChunkStore) DeleteBatch(ctx context.Context, kbID string, chunkIDs []string) error {
+	if len(chunkIDs) == 0 {
+		return nil
+	}
+	for start := 0; start < len(chunkIDs); start += maxDeleteBatchSize {
+		end := start + maxDeleteBatchSize
+		if end > len(chunkIDs) {
+			end = len(chunkIDs)
+		}
+		keys := make([]string, 0, end-start)
+		for _, cid := range chunkIDs[start:end] {
+			keys = append(keys, encodeKey(kbID, cid))
+		}
+		if _, err := s.client.DeleteBatch(ctx, &vecstorepb.DeleteBatchRequest{
+			Keys: keys,
+		}); err != nil {
+			return fmt.Errorf("chunkstore: DeleteBatch(%s, n=%d): %w", kbID, len(keys), err)
+		}
 	}
 	return nil
 }

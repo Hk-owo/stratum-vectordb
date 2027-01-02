@@ -880,19 +880,32 @@ func TestT4_MultiVersionEviction(t *testing.T) {
 	}
 	t.Logf("built %d versions: %v", len(ids), ids)
 
-	// Every version must have a real on-disk index artifact on the replica under
-	// test before rotation starts (not merely a brute-force scan), so rotation
-	// genuinely exercises LRU eviction and reload.
+	// Every version must have a real on-disk index artifact on the storage
+	// replicas holding this KB before rotation starts (not merely a brute-force
+	// scan), so rotation genuinely exercises LRU eviction and reload.
+	// Note: target := storageAddrs[0] is the station address in two-tier mode
+	// (station_test.go), which does not serve DataSyncService.IndexPresence —
+	// probe the actual storage replicas via storageAddrOf / storageReplicaAddrs.
+	var replicaAddrs []string
+	if members := placementOf(storageDirectory(t, ctx), kbID).GetReplicaIds(); len(members) > 0 {
+		for _, memberID := range members {
+			replicaAddrs = append(replicaAddrs, storageAddrOf(t, memberID))
+		}
+	} else {
+		replicaAddrs = storageReplicaAddrs
+	}
 	target := storageAddrs[0]
 	for _, id := range ids {
 		awaitServable(t, ctx, target, kbID, id, indexBuildTimeout())
 		deadline := time.Now().Add(indexBuildTimeout())
-		for !replicaHasIndex(ctx, target, kbID, id) {
-			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for index artifact of %s v%d on %s before eviction rotation", kbID, id, target)
+		for _, replicaAddr := range replicaAddrs {
+			for !replicaHasIndex(ctx, replicaAddr, kbID, id) {
+				if time.Now().After(deadline) {
+					t.Fatalf("timed out waiting for index artifact of %s v%d on %s before eviction rotation", kbID, id, replicaAddr)
+				}
+				_, _ = queryDirect(ctx, replicaAddr, kbID, id)
+				time.Sleep(500 * time.Millisecond)
 			}
-			_, _ = serveFrom(ctx, target, kbID, id)
-			time.Sleep(500 * time.Millisecond)
 		}
 	}
 

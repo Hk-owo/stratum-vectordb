@@ -58,6 +58,7 @@ type CycleStats struct {
 	ReclaimedChunks       int
 	ResurrectedChunks     int
 	ReclaimedDerivedFiles int
+	ReclaimedDocRecords   int
 	MarkDuration          time.Duration
 	QuiesceDuration       time.Duration
 	SweepDuration         time.Duration
@@ -71,6 +72,7 @@ type GCMetricsSnapshot struct {
 	ReclaimedChunksTotal       uint64
 	ResurrectedChunksTotal     uint64
 	ReclaimedDerivedFilesTotal uint64
+	ReclaimedDocRecordsTotal   uint64
 	LastMarkDurationSec        float64
 	LastQuiesceDurationSec     float64
 	LastSweepDurationSec       float64
@@ -112,6 +114,10 @@ type ChunkGarbageCollectorConfig struct {
 	// (or when VersionDocList is nil), the collector falls back to the legacy
 	// per-KB lock path.
 	Barrier *gcbarrier.Barrier
+
+	// MaintenanceBudget optionally caps node-wide concurrent background
+	// maintenance work shared with IndexCompactor. Nil disables the gate.
+	MaintenanceBudget *gcbarrier.MaintenanceBudget
 
 	// GCTriggerRatio is the GOGC-style dirty ratio threshold (dirtyDocs /
 	// max(lastLiveDocs, 1)) that schedules a background GC cycle for a KB.

@@ -51,6 +51,11 @@ class ChunkStorage {
   // an error.
   virtual absl::Status Delete(const std::string& key) = 0;
 
+  // DeleteBatch removes a batch of keys in one atomic RocksDB WriteBatch.
+  // Empty keys slice is a no-op; any individual empty key is rejected with
+  // InvalidArgumentError. Deleting keys that do not exist is not an error.
+  virtual absl::Status DeleteBatch(const std::vector<std::string>& keys) = 0;
+
   // DeleteByPrefix removes every key with the given prefix. Used by
   // knowledge-base-scoped deletion (ChunkStore.DeleteByKB), where prefix
   // is the knowledge base ID.

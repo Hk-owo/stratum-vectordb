@@ -61,3 +61,13 @@ type DocStore interface {
 	// Used by GetSystemStatus's resource-usage snapshot.
 	DiskUsage(ctx context.Context) (uint64, error)
 }
+
+// MVCCPruner is an optional extension of DocStore that reclaims MVCC document
+// records and leading dead tombstones that are not visible to any version in
+// liveVersions (which must be sorted ascending). Entries with versionID >
+// maxLive or for which keepVersion(versionID) returns true are preserved, so
+// pruning is safe to run concurrently with in-flight writes during tri-color
+// GC Stage 3b.
+type MVCCPruner interface {
+	PruneInvisibleMVCC(ctx context.Context, kbID string, liveVersions []int64, maxLive int64, keepVersion func(int64) bool) (int, error)
+}

@@ -42,6 +42,7 @@ const (
 	AdminService_WarmupVersion_FullMethodName       = "/stratum.AdminService/WarmupVersion"
 	AdminService_ListFailedVersions_FullMethodName  = "/stratum.AdminService/ListFailedVersions"
 	AdminService_ForceAbandonVersion_FullMethodName = "/stratum.AdminService/ForceAbandonVersion"
+	AdminService_TriggerGC_FullMethodName           = "/stratum.AdminService/TriggerGC"
 )
 
 // AdminServiceClient is the client API for AdminService service.
@@ -57,6 +58,9 @@ type AdminServiceClient interface {
 	// inspect them and abandon them.
 	ListFailedVersions(ctx context.Context, in *ListFailedVersionsRequest, opts ...grpc.CallOption) (*ListFailedVersionsResponse, error)
 	ForceAbandonVersion(ctx context.Context, in *ForceAbandonVersionRequest, opts ...grpc.CallOption) (*ForceAbandonVersionResponse, error)
+	// TriggerGC runs a synchronous tri-color GC cycle for one knowledge base
+	// (or sweeps all knowledge bases on this node when knowledge_base_id is empty).
+	TriggerGC(ctx context.Context, in *TriggerGCRequest, opts ...grpc.CallOption) (*TriggerGCResponse, error)
 }
 
 type adminServiceClient struct {
@@ -137,6 +141,16 @@ func (c *adminServiceClient) ForceAbandonVersion(ctx context.Context, in *ForceA
 	return out, nil
 }
 
+func (c *adminServiceClient) TriggerGC(ctx context.Context, in *TriggerGCRequest, opts ...grpc.CallOption) (*TriggerGCResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TriggerGCResponse)
+	err := c.cc.Invoke(ctx, AdminService_TriggerGC_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AdminServiceServer is the server API for AdminService service.
 // All implementations must embed UnimplementedAdminServiceServer
 // for forward compatibility.
@@ -150,6 +164,9 @@ type AdminServiceServer interface {
 	// inspect them and abandon them.
 	ListFailedVersions(context.Context, *ListFailedVersionsRequest) (*ListFailedVersionsResponse, error)
 	ForceAbandonVersion(context.Context, *ForceAbandonVersionRequest) (*ForceAbandonVersionResponse, error)
+	// TriggerGC runs a synchronous tri-color GC cycle for one knowledge base
+	// (or sweeps all knowledge bases on this node when knowledge_base_id is empty).
+	TriggerGC(context.Context, *TriggerGCRequest) (*TriggerGCResponse, error)
 	mustEmbedUnimplementedAdminServiceServer()
 }
 
@@ -180,6 +197,9 @@ func (UnimplementedAdminServiceServer) ListFailedVersions(context.Context, *List
 }
 func (UnimplementedAdminServiceServer) ForceAbandonVersion(context.Context, *ForceAbandonVersionRequest) (*ForceAbandonVersionResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ForceAbandonVersion not implemented")
+}
+func (UnimplementedAdminServiceServer) TriggerGC(context.Context, *TriggerGCRequest) (*TriggerGCResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method TriggerGC not implemented")
 }
 func (UnimplementedAdminServiceServer) mustEmbedUnimplementedAdminServiceServer() {}
 func (UnimplementedAdminServiceServer) testEmbeddedByValue()                      {}
@@ -328,6 +348,24 @@ func _AdminService_ForceAbandonVersion_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AdminService_TriggerGC_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(TriggerGCRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AdminServiceServer).TriggerGC(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AdminService_TriggerGC_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AdminServiceServer).TriggerGC(ctx, req.(*TriggerGCRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // AdminService_ServiceDesc is the grpc.ServiceDesc for AdminService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -362,6 +400,10 @@ var AdminService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ForceAbandonVersion",
 			Handler:    _AdminService_ForceAbandonVersion_Handler,
+		},
+		{
+			MethodName: "TriggerGC",
+			Handler:    _AdminService_TriggerGC_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
