@@ -146,6 +146,7 @@ TEST(GrpcBenchmark, DISABLED_ConcurrentSearchAndChunkStorage768) {
   // Warmup.
   for (int i = 0; i < 20; ++i) {
     grpc::ClientContext ctx;
+    ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(15));
     ::vecstore::SearchIndexResponse resp;
     ASSERT_TRUE(index_stub->Search(&ctx, search_reqs[i], &resp).ok());
   }
@@ -162,6 +163,7 @@ TEST(GrpcBenchmark, DISABLED_ConcurrentSearchAndChunkStorage768) {
       workers.emplace_back([&, w]() {
         for (int i = w; i < total_ops; i += threads) {
           grpc::ClientContext ctx;
+          ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(15));
           ::vecstore::SearchIndexResponse resp;
           auto q0 = Clock::now();
           auto st = index_stub->Search(&ctx, search_reqs[i % search_reqs.size()], &resp);
@@ -204,6 +206,7 @@ TEST(GrpcBenchmark, DISABLED_ConcurrentSearchAndChunkStorage768) {
       workers.emplace_back([&, w]() {
         for (int i = w; i < kWriteOps; i += kThreads) {
           grpc::ClientContext ctx;
+          ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(15));
           ::vecstore::WriteChunkResponse resp;
           auto q0 = Clock::now();
           auto st = chunk_stub->Write(&ctx, write_reqs[i], &resp);

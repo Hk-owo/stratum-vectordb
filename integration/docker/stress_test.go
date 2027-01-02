@@ -78,15 +78,19 @@ func stressDeletePercent() int {
 }
 
 // stressVersions is how many versions the eviction case keeps in rotation.
-// Default 20 exceeds the node default index_manager.lru_capacity (16) so LRU
-// eviction is guaranteed to trigger. Override with STRATUM_STRESS_VERSIONS.
+// Routine CI defaults to 6 so T4 stays within its 15m budget; set
+// STRATUM_STRESS=1 (defaults to 20, exceeding lru_capacity=16) or override
+// explicitly via STRATUM_STRESS_VERSIONS.
 func stressVersions() int {
 	if v := os.Getenv("STRATUM_STRESS_VERSIONS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 1 {
 			return n
 		}
 	}
-	return 20
+	if os.Getenv("STRATUM_STRESS") == "1" {
+		return 20
+	}
+	return 6
 }
 
 // stressConcurrency is the concurrent worker count for steady-state query
@@ -977,13 +981,19 @@ func TestT4_MultiVersionEviction(t *testing.T) {
 	t.Logf("leader is node %d, KB %s: %d versions × %d docs", leaderIdx, kbID, versions, perVersion)
 
 	// Build a CHAIN: version N is version N-1 plus a batch, so every version stays a
-	// live, queryable artifact rather than a detached snapshot.
+	// live, queryable artifact rather than a detached snapshot. Ensure v0 has enough
+	// chunks (> flat_threshold_chunks=1024) so every version in the chain builds a
+	// real on-disk HNSW artifact rather than answering via brute-force scan forever.
 	ids := make([]int64, 0, versions)
 	parent := int64(0)
 	for v := 0; v < versions; v++ {
+		count := perVersion
+		if v == 0 && count < 350 {
+			count = 350
+		}
 		// Prefix the ids so the versions hold visibly distinct document sets, which
 		// makes "did the right version answer?" answerable from the results.
-		docs := genVersionDocs(v, perVersion, 1000)
+		docs := genVersionDocs(v, count, 1000)
 		for i := range docs {
 			docs[i].id = "v" + strconv.Itoa(v) + "-" + docs[i].id
 		}

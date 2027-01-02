@@ -70,7 +70,7 @@ fmt:
 	gofmt -w .
 	@if [ -x "$(CLANG_FORMAT)" ]; then "$(CLANG_FORMAT)" -i $(CPP_FILES); fi
 
-.PHONY: test-go test-web test-web-contract test-race test-integration test-docker test-cpp bench-go bench-cpp perf-gate stress-docker
+.PHONY: test-go test-web test-web-contract test-race test-integration test-docker test-cpp bench-go bench-cpp stress-docker
 
 test: test-go test-web
 
@@ -107,9 +107,6 @@ bench-cpp:
 	./build/vecstore/vecstore_tests \
 		--gtest_filter='StorageBenchmark.*:GrpcBenchmark.*:LatencyBenchmark.DISABLED_CompareQueryLatencyFP16AndSQ8' \
 		--gtest_also_run_disabled_tests
-
-perf-gate:
-	./verify/verify.sh perf
 
 stress-docker:
 	STRATUM_STRESS=1 go test ./integration/docker/... -tags=docker \

@@ -6,6 +6,7 @@
 //       --gtest_also_run_disabled_tests
 #include "vecstore/src/hnsw_index.h"
 
+#include <fcntl.h>
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
@@ -119,6 +120,21 @@ CorpusAndQueries MakeHeldOutCorpus(std::mt19937* rng, int dim, int clusters, int
   return out;
 }
 
+bool DropPageCache(const std::string& path) {
+#if defined(__linux__)
+  int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    return false;
+  }
+  const int rc = ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  ::close(fd);
+  return rc == 0;
+#else
+  (void)path;
+  return false;
+#endif
+}
+
 void Measure(const char* name, const QuantizerConfig& cfg, const std::string& save_path,
              const CorpusAndQueries& ds) {
   using Clock = std::chrono::steady_clock;
@@ -129,7 +145,11 @@ void Measure(const char* name, const QuantizerConfig& cfg, const std::string& sa
   ASSERT_TRUE(index.Save(save_path).ok());
   const double save_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_save0).count();
 
-  // Measure real cold Load (disk read + CRC-32C verify + HNSW deserialize).
+  // Evict OS page cache for the saved index and sidecar before Load so the
+  // measurement reflects cold-disk load rather than warm page-cache hit.
+  const bool dropped_cache = DropPageCache(save_path) && DropPageCache(save_path + ".ids");
+  const char* load_mode = dropped_cache ? "cold_load_ms" : "warm_load_ms";
+
   HNSWVectorIndex loaded(cfg);
   auto t_load0 = Clock::now();
   ASSERT_TRUE(loaded.Load(save_path).ok());
@@ -164,9 +184,9 @@ void Measure(const char* name, const QuantizerConfig& cfg, const std::string& sa
   }
   const double recall = static_cast<double>(hits) / static_cast<double>(kTopK * ds.queries.size());
   std::printf(
-      "latency,%s,threads=1,save_ms=%.2f,load_ms=%.2f,p50_ms=%.4f,p95_ms=%.4f,p99_ms=%.4f,"
+      "latency,%s,threads=1,save_ms=%.2f,%s=%.2f,p50_ms=%.4f,p95_ms=%.4f,p99_ms=%.4f,"
       "recall=%.4f,empty=%d\n",
-      name, save_ms, load_ms, Percentile(lat_ms, 0.50), Percentile(lat_ms, 0.95),
+      name, save_ms, load_mode, load_ms, Percentile(lat_ms, 0.50), Percentile(lat_ms, 0.95),
       Percentile(lat_ms, 0.99), recall, empty_results);
 
   // Multi-threaded concurrent read scaling (4 and 8 threads).

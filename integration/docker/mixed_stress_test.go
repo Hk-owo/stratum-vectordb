@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -114,6 +115,20 @@ func runConcurrentQueries(
 	return latencies, elapsed, int(errs.Load()), int(degraded.Load())
 }
 
+// kbReplicaAddrs returns the direct storage addresses of the replicas placed
+// for kbID (falling back to all storageReplicaAddrs only when placement is absent).
+func kbReplicaAddrs(t *testing.T, ctx context.Context, kbID string) []string {
+	t.Helper()
+	if members := placementOf(storageDirectory(t, ctx), kbID).GetReplicaIds(); len(members) > 0 {
+		addrs := make([]string, 0, len(members))
+		for _, id := range members {
+			addrs = append(addrs, storageAddrOf(t, id))
+		}
+		return addrs
+	}
+	return storageReplicaAddrs
+}
+
 // TestT4_QueryConcurrencyCurve measures the QPS-vs-tail-latency scaling curve
 // on realistic 768d multi-chunk documents across concurrency levels (1/4/16/32).
 func TestT4_QueryConcurrencyCurve(t *testing.T) {
@@ -129,8 +144,10 @@ func TestT4_QueryConcurrencyCurve(t *testing.T) {
 	// 1500 runes (~3-4 KB UTF-8) per doc exercises multi-chunk CDC splitting and aggregation.
 	versionID := writeVersion(t, ctx, leaderAddr, kbID, genDataVolumeDocs(docCount, 1500))
 	waitVersionReady(t, ctx, leaderAddr, kbID, versionID, indexBuildTimeout())
-	for _, addr := range storageReplicaAddrs {
-		_ = awaitDirectServable(t, ctx, addr, kbID, versionID, indexBuildTimeout())
+	for _, addr := range kbReplicaAddrs(t, ctx, kbID) {
+		if resp := awaitDirectServable(t, ctx, addr, kbID, versionID, indexBuildTimeout()); resp == nil {
+			t.Fatalf("replica %s never served %s v%d directly", addr, kbID, versionID)
+		}
 	}
 
 	_, qClient, _, qConn, err := dialNode(nodeAddrs[0])
@@ -259,13 +276,26 @@ func TestT4_MixedReadWriteBuildGC(t *testing.T) {
 		waitVersionReady(t, ctx, leaderAddr, kbID, parent, indexBuildTimeout())
 		created = append(created, parent)
 		if len(created) >= 2 {
-			// Delete an inactive older version while readers keep querying baseVer.
+			// Delete an inactive older intermediate version using SINGLE mode so the
+			// chain tail (parent for the next round) is preserved while triggering GC.
 			delTarget := created[len(created)-2]
 			if delTarget != baseVer {
-				_, _ = kbClient.DeleteVersion(ctx, &pb.DeleteVersionRequest{
+				delResp, delErr := kbClient.DeleteVersion(ctx, &pb.DeleteVersionRequest{
 					KnowledgeBaseId: kbID,
 					VersionId:       delTarget,
+					Mode:            pb.VersionDeleteMode_VERSION_DELETE_MODE_SINGLE,
 				})
+				if delErr != nil {
+					mixCancel()
+					readerWg.Wait()
+					t.Fatalf("round %d: DeleteVersion(v%d, SINGLE) failed: %v", round, delTarget, delErr)
+				}
+				if !delResp.GetSuccess() || !slices.Contains(delResp.GetDeletedVersionIds(), delTarget) {
+					mixCancel()
+					readerWg.Wait()
+					t.Fatalf("round %d: DeleteVersion(v%d, SINGLE) did not accept target: success=%v deleted=%v",
+						round, delTarget, delResp.GetSuccess(), delResp.GetDeletedVersionIds())
+				}
 			}
 		}
 	}
@@ -387,8 +417,11 @@ func TestT4_DegradedAndCatchupLatency(t *testing.T) {
 
 	ver := writeVersion(t, ctx, leaderAddr, kbID, genDataVolumeDocs(max(stressDocs()/2, 500), 1000))
 	waitVersionReady(t, ctx, leaderAddr, kbID, ver, indexBuildTimeout())
-	for _, addr := range storageReplicaAddrs {
-		_ = awaitDirectServable(t, ctx, addr, kbID, ver, indexBuildTimeout())
+	replicaAddrs := kbReplicaAddrs(t, ctx, kbID)
+	for _, addr := range replicaAddrs {
+		if resp := awaitDirectServable(t, ctx, addr, kbID, ver, indexBuildTimeout()); resp == nil {
+			t.Fatalf("replica %s never served %s v%d directly", addr, kbID, ver)
+		}
 	}
 
 	_, qClient, _, qConn, err := dialNode(nodeAddrs[0])
@@ -402,17 +435,28 @@ func TestT4_DegradedAndCatchupLatency(t *testing.T) {
 
 	// Phase 1: Healthy baseline.
 	hLat, _, hErrs, _ := runConcurrentQueries(ctx, qClient, kbID, ver, vecPool, conc, 200)
-	if hErrs > 0 {
-		t.Fatalf("healthy baseline had %d errors", hErrs)
+	if hErrs > 0 || len(hLat) == 0 {
+		t.Fatalf("healthy baseline failed: ok=%d errs=%d", len(hLat), hErrs)
 	}
 	hp50, _, hp99, _ := percentiles(hLat)
 
-	// Phase 2: Kill one storage replica and measure concurrent reads during failover/degraded window.
-	victim := 0
-	killNode(t, storageServices[victim])
-	defer startNode(t, storageServices[victim])
+	// Phase 2: Kill one actual storage replica of this KB and measure concurrent reads during failover/degraded window.
+	victimIdx := 0
+	if members := placementOf(storageDirectory(t, ctx), kbID).GetReplicaIds(); len(members) > 0 {
+		if idx := int(members[0] - 11); idx >= 0 && idx < len(storageServices) {
+			victimIdx = idx
+		}
+	}
+	killNode(t, storageServices[victimIdx])
+	defer startNode(t, storageServices[victimIdx])
 
 	dLat, _, dErrs, dDeg := runConcurrentQueries(ctx, qClient, kbID, ver, vecPool, conc, 200)
+	if len(dLat) == 0 {
+		t.Fatalf("degraded phase produced zero successful queries (%d errors)", dErrs)
+	}
+	if dErrRate := float64(dErrs) / float64(len(dLat)+dErrs); dErrRate > 0.10 {
+		t.Fatalf("degraded phase error rate %.2f%% exceeds 10%% (ok=%d errs=%d)", dErrRate*100, len(dLat), dErrs)
+	}
 	dp50, _, dp99, _ := percentiles(dLat)
 
 	// Write a fresh version while victim is down (quorum 2/3 still allows writes),
@@ -425,18 +469,40 @@ func TestT4_DegradedAndCatchupLatency(t *testing.T) {
 	newVer := writeChanges(t, ctx, leaderAddr, kbID, ver, extraChanges)
 	waitVersionReady(t, ctx, leaderAddr, kbID, newVer, indexBuildTimeout())
 
-	// Phase 3: Restart victim and measure MTTR + concurrent reads during catch-up.
+	// Phase 3: Restart victim and measure MTTR concurrently with online reads so
+	// query batch duration does not inflate MTTR.
 	recoverStart := time.Now()
-	startNode(t, storageServices[victim])
-	if err := waitForListen(storageReplicaAddrs[victim], 60*time.Second); err != nil {
-		t.Fatalf("victim %s did not listen after restart: %v", storageServices[victim], err)
+	startNode(t, storageServices[victimIdx])
+
+	type recoverResult struct {
+		mttr time.Duration
+		err  error
 	}
+	recoverCh := make(chan recoverResult, 1)
+	go func() {
+		if err := waitForListen(storageReplicaAddrs[victimIdx], 60*time.Second); err != nil {
+			recoverCh <- recoverResult{err: fmt.Errorf("victim %s did not listen after restart: %w", storageServices[victimIdx], err)}
+			return
+		}
+		if resp := awaitDirectServable(t, ctx, storageReplicaAddrs[victimIdx], kbID, newVer, indexBuildTimeout()); resp == nil {
+			recoverCh <- recoverResult{err: fmt.Errorf("restarted replica %s never caught up to v%d", storageServices[victimIdx], newVer)}
+			return
+		}
+		recoverCh <- recoverResult{mttr: time.Since(recoverStart)}
+	}()
 
 	cLat, _, cErrs, _ := runConcurrentQueries(ctx, qClient, kbID, newVer, vecPool, conc, 200)
-	if resp := awaitDirectServable(t, ctx, storageReplicaAddrs[victim], kbID, newVer, indexBuildTimeout()); resp == nil {
-		t.Fatalf("restarted replica %s never caught up to v%d", storageServices[victim], newVer)
+	rec := <-recoverCh
+	if rec.err != nil {
+		t.Fatal(rec.err)
 	}
-	mttr := time.Since(recoverStart)
+	if len(cLat) == 0 {
+		t.Fatalf("catch-up phase produced zero successful queries (%d errors)", cErrs)
+	}
+	if cErrRate := float64(cErrs) / float64(len(cLat)+cErrs); cErrRate > 0.05 {
+		t.Fatalf("catch-up phase error rate %.2f%% exceeds 5%% (ok=%d errs=%d)", cErrRate*100, len(cLat), cErrs)
+	}
+	mttr := rec.mttr
 	cp50, _, cp99, _ := percentiles(cLat)
 
 	t.Logf("FAULT-LATENCY SUMMARY: healthy(p50=%v p99=%v) degraded(ok=%d err=%d deg=%d p50=%v p99=%v) catchup(ok=%d err=%d p50=%v p99=%v mttr=%v)",

@@ -31,7 +31,11 @@ func BenchmarkSingleNode_ProposeCommit(b *testing.B) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for range applyCh {
+		for msg := range applyCh {
+			if msg.IsSnapshot {
+				rf.Snapshot(msg.SnapshotIndex, nil)
+				rf.ResetSnapshotting()
+			}
 		}
 	}()
 
