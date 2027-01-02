@@ -32,9 +32,17 @@ func (im *IndexManagerImpl) saveToDisk(ctx context.Context, kbID string, version
 	// sidecar. Held across the vecstore Save and the sidecar write, so no reader
 	// can observe a half-updated pair. (Neither caller of this function holds
 	// im.mu, so the order shard → im.mu stays consistent with InstallIndex.)
-	shard := &im.installShards[installShardOf(indexKey{kbID, versionID})]
+	key := indexKey{kbID, versionID}
+	shard := &im.installShards[installShardOf(key)]
 	shard.Lock()
 	defer shard.Unlock()
+
+	im.mu.Lock()
+	deleted := im.deletedVersions[key] || im.deletedKBs[kbID]
+	im.mu.Unlock()
+	if deleted {
+		return 0, nil
+	}
 
 	path := im.indexPath(kbID, versionID)
 	// 0777: this node and the vecstore process share the filesystem but may

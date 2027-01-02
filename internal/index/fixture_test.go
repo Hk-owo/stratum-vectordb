@@ -52,6 +52,8 @@ type mockVectorIndexClient struct {
 	dropCalls int
 	dropped   []indexKey
 	dropErr   error
+	dropFn    func(kbID string, versionID int64) error
+	saveFn    func(kbID string, versionID int64, path string) error
 	// Load calls, with the last path asked for — H5's re-load compensation goes
 	// through Load, and a test needs to see both.
 	loadCalls    int
@@ -146,8 +148,17 @@ func (m *mockVectorIndexClient) Search(_ context.Context, in *vecstorepb.SearchI
 	return resp, nil
 }
 
-func (m *mockVectorIndexClient) Save(_ context.Context, _ *vecstorepb.SaveIndexRequest, _ ...grpc.CallOption) (*vecstorepb.SaveIndexResponse, error) {
-	return &vecstorepb.SaveIndexResponse{MemBytes: m.sealedBytes}, nil
+func (m *mockVectorIndexClient) Save(_ context.Context, in *vecstorepb.SaveIndexRequest, _ ...grpc.CallOption) (*vecstorepb.SaveIndexResponse, error) {
+	m.mu.Lock()
+	fn := m.saveFn
+	sealed := m.sealedBytes
+	m.mu.Unlock()
+	if fn != nil {
+		if err := fn(in.KbId, in.VersionId, in.Path); err != nil {
+			return nil, err
+		}
+	}
+	return &vecstorepb.SaveIndexResponse{MemBytes: sealed}, nil
 }
 
 func (m *mockVectorIndexClient) Load(_ context.Context, in *vecstorepb.LoadIndexRequest, _ ...grpc.CallOption) (*vecstorepb.LoadIndexResponse, error) {
@@ -201,18 +212,24 @@ func (m *mockVectorIndexClient) Reset(_ context.Context, _ *vecstorepb.ResetInde
 // pruning the manager's own view also frees the vecstore's object.
 func (m *mockVectorIndexClient) Drop(_ context.Context, in *vecstorepb.DropIndexRequest, _ ...grpc.CallOption) (*vecstorepb.DropIndexResponse, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.dropCalls++
 	key := indexKey{kbID: in.KbId, versionID: in.VersionId}
 	m.dropped = append(m.dropped, key)
+	fn := m.dropFn
+	dropErr := m.dropErr
+	m.mu.Unlock()
 	// Deliberately NOT deleting m.built here. The real vecstore's Drop releases the
 	// in-memory index object; the artifact that Save wrote stays on disk and Load
 	// rebuilds from it. This mock has no disk, so keeping the entry is what makes
 	// "evict, then search again" behave like production — which is exactly the path
 	// L6 of docs/参考/code-review-2026-10-18.md made reachable (Evict now drops).
-	_ = key
-	if m.dropErr != nil {
-		return nil, m.dropErr
+	if fn != nil {
+		if err := fn(in.KbId, in.VersionId); err != nil {
+			return nil, err
+		}
+	}
+	if dropErr != nil {
+		return nil, dropErr
 	}
 	return &vecstorepb.DropIndexResponse{}, nil
 }

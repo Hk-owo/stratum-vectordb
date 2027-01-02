@@ -356,6 +356,10 @@ func (im *IndexManagerImpl) reloadAfterDrop(ctx context.Context, key indexKey) {
 		return
 	}
 	im.mu.Lock()
+	if im.deletedVersions[key] || im.deletedKBs[key.kbID] {
+		im.mu.Unlock()
+		return
+	}
 	original := im.loaded[key]
 	im.mu.Unlock()
 	if _, err := im.loadSnapshot(ctx, key); err != nil {
