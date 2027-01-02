@@ -49,8 +49,11 @@ type breaker struct {
 	opened time.Time
 
 	// Fixed-width time-bucket ring covering cfg.window so record/counts stay O(1)
-	// with zero per-call heap allocations regardless of QPS.
+	// with zero per-call heap allocations regardless of QPS. origin anchors
+	// bucket epochs via now.Sub(origin) to preserve Go's monotonic clock reading
+	// across wall-clock adjustments.
 	buckets      [breakerBucketCount]breakerBucket
+	origin       time.Time
 	headEpoch    int64
 	hasHead      bool
 	totalCount   int
@@ -333,17 +336,30 @@ func bucketSlot(epoch int64) int {
 	return int(m)
 }
 
+func (b *breaker) epochForLocked(now time.Time) int64 {
+	d := now.Sub(b.origin).Nanoseconds()
+	span := b.bucketSpan.Nanoseconds()
+	if d < 0 {
+		return (d - span + 1) / span
+	}
+	return d / span
+}
+
 func (b *breaker) addSampleLocked(now time.Time, success bool) {
-	epoch := now.UnixNano() / b.bucketSpan.Nanoseconds()
 	if !b.hasHead {
-		b.headEpoch = epoch
+		b.origin = now
+		b.headEpoch = 0
 		b.hasHead = true
-	} else if epoch > b.headEpoch {
+	}
+	epoch := b.epochForLocked(now)
+	if epoch > b.headEpoch {
 		delta := epoch - b.headEpoch
 		if delta >= breakerBucketCount {
 			b.resetWindowLocked()
-			b.headEpoch = epoch
+			b.origin = now
+			b.headEpoch = 0
 			b.hasHead = true
+			epoch = 0
 		} else {
 			for step := int64(1); step <= delta; step++ {
 				slot := bucketSlot(b.headEpoch + step)
@@ -368,6 +384,7 @@ func (b *breaker) addSampleLocked(now time.Time, success bool) {
 
 func (b *breaker) resetWindowLocked() {
 	b.buckets = [breakerBucketCount]breakerBucket{}
+	b.origin = time.Time{}
 	b.hasHead = false
 	b.headEpoch = 0
 	b.totalCount = 0

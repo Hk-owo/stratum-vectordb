@@ -42,7 +42,7 @@ func (b *breaker) snapshot(now time.Time) (state string, failures, total int) {
 	if !b.hasHead {
 		return st.String(), 0, 0
 	}
-	nowEpoch := now.UnixNano() / b.bucketSpan.Nanoseconds()
+	nowEpoch := b.epochForLocked(now)
 	if nowEpoch <= b.headEpoch {
 		return st.String(), b.failureCount, b.totalCount
 	}

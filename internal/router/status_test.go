@@ -63,6 +63,16 @@ func TestBreakerSnapshotIsReadOnlyAndFiltersWindow(t *testing.T) {
 		t.Fatalf("window snapshot = (%q, %d, %d), want (closed, 1, 2)", st, f, tot)
 	}
 
+	// Without recording new samples, snapshot itself must filter out buckets
+	// that have aged past the window during idle periods without mutating state.
+	stIdle, fIdle, totIdle := b.snapshot(t0.Add(20 * time.Second))
+	if stIdle != "closed" || fIdle != 0 || totIdle != 0 {
+		t.Fatalf("idle expired snapshot = (%q, %d, %d), want (closed, 0, 0)", stIdle, fIdle, totIdle)
+	}
+	if _, fAgain, totAgain := b.snapshot(t0); fAgain != 1 || totAgain != 2 {
+		t.Fatalf("snapshot mutated bucket counts: got (%d, %d), want (1, 2)", fAgain, totAgain)
+	}
+
 	// After cooldown elapses, snapshot reports half-open without mutating b.state.
 	b.tripLocked(t0)
 	stAfter, _, _ := b.snapshot(t0.Add(6 * time.Second))

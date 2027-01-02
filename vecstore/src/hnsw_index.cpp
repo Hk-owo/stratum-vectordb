@@ -495,9 +495,9 @@ absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::SearchTopN(
       sum_sq += static_cast<double>(x) * x;
     }
     if (sum_sq > 0.0) {
-      const float inv_norm = static_cast<float>(1.0 / std::sqrt(sum_sq));
+      const double norm = std::sqrt(sum_sq);
       for (int i = 0; i < dim_; ++i) {
-        dst[i] = vector[static_cast<size_t>(i)] * inv_norm;
+        dst[i] = static_cast<float>(vector[static_cast<size_t>(i)] / norm);
       }
     } else {
       std::copy(vector.begin(), vector.end(), dst);
