@@ -651,7 +651,11 @@ func TestMigrated_GoRuntime_ConcurrentMutatorCollectorUnderForcedSpill(t *testin
 		},
 	}
 
-	// Seed initial baseline docs.
+	// Seed initial baseline docs and track all expected live (docID -> chunkIDs)
+	// independently so post-run assertions catch any erroneous sweep deletions.
+	var expectedMu sync.Mutex
+	expectedLive := make(map[string][]string)
+
 	initDocs := make([]string, 0, 20)
 	for i := 0; i < 20; i++ {
 		docID := fmt.Sprintf("base-doc-%d", i)
@@ -659,6 +663,7 @@ func TestMigrated_GoRuntime_ConcurrentMutatorCollectorUnderForcedSpill(t *testin
 		cid := deterministicChunkHex(fmt.Sprintf("base-c-%d", i))
 		_ = cs.Write(ctx, "kb-race", cid, []float32{1})
 		_ = cdm.WriteMany(ctx, "kb-race", docID, []string{cid})
+		expectedLive[docID] = []string{cid}
 	}
 	_ = vd.WriteMany(ctx, "kb-race", 1, initDocs)
 
@@ -708,6 +713,9 @@ func TestMigrated_GoRuntime_ConcurrentMutatorCollectorUnderForcedSpill(t *testin
 					KBID:      "kb-race",
 				})
 				rn.mu.Unlock()
+				expectedMu.Lock()
+				expectedLive[docID] = cids
+				expectedMu.Unlock()
 				barrier.LeaveWrite(tok)
 				unlock()
 				time.Sleep(time.Millisecond)
@@ -733,6 +741,30 @@ func TestMigrated_GoRuntime_ConcurrentMutatorCollectorUnderForcedSpill(t *testin
 
 	if cycles == 0 {
 		t.Fatalf("expected at least 1 completed cycle")
+	}
+	// Independently verify every committed doc's chunks survive in both
+	// ChunkStore (vectors) and ChunkDocMapper (forward mappings).
+	for docID, cids := range expectedLive {
+		for _, cid := range cids {
+			exists, err := cs.Exists(ctx, "kb-race", cid)
+			if err != nil || !exists {
+				t.Fatalf("live vector lost after forced-spill concurrent GC: doc=%s chunk=%s exists=%v err=%v", docID, cid, exists, err)
+			}
+			docs, err := cdm.ListDocIDs(ctx, "kb-race", cid)
+			if err != nil {
+				t.Fatalf("ListDocIDs(%s): %v", cid, err)
+			}
+			found := false
+			for _, d := range docs {
+				if d == docID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("live chunk->doc mapping lost after forced-spill concurrent GC: doc=%s chunk=%s mapped=%v", docID, cid, docs)
+			}
+		}
 	}
 	assertTempDirClean(t, tempDir)
 }

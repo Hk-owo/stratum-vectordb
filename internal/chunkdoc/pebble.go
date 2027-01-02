@@ -244,6 +244,9 @@ func (m *PebbleChunkDocMapper) ScanChunkIDsByDocs(ctx context.Context, kbID stri
 		}
 		prefix := encodeReversePrefix(kbID, docID)
 		for iter.SeekGE(prefix); iter.Valid(); iter.Next() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			key := iter.Key()
 			if !bytes.HasPrefix(key, prefix) {
 				break

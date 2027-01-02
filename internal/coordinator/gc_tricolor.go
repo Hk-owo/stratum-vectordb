@@ -421,11 +421,13 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 		prunedDocs, err := pruner.PruneInvisibleMVCC(ctx, kbID, liveSorted, maxLive, func(v int64) bool {
 			return g.cfg.Barrier.IsVersionMarked(kbID, v)
 		})
+		if prunedDocs > 0 {
+			stats.ReclaimedDocRecords = prunedDocs
+			g.metrics.recordReclaimedDocRecords(prunedDocs)
+		}
 		if err != nil {
 			return stats, fmt.Errorf("chunk-gc: stage3b PruneInvisibleMVCC(%s): %w", kbID, err)
 		}
-		stats.ReclaimedDocRecords = prunedDocs
-		g.metrics.recordReclaimedDocRecords(prunedDocs)
 	}
 
 	// Stage 3b/3c: L2 mappings first, vectors second, batched flush.
@@ -856,6 +858,9 @@ func (g *ChunkGarbageCollectorImpl) markVersions(
 			return nil
 		}
 		err := g.scanChunksByDocs(ctx, kbID, docBatch, func(cid string) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			return blackChunks.Add(gcbarrier.ParseChunkKey(cid))
 		})
 		docBatch = docBatch[:0]
@@ -1021,8 +1026,10 @@ func (g *ChunkGarbageCollectorImpl) takePendingVecDeletes(kbID string, blackChun
 		if alive {
 			continue
 		}
-		delete(set, cid)
 		out = append(out, cid)
+	}
+	for _, cid := range out {
+		delete(set, cid)
 	}
 	if len(set) == 0 {
 		delete(g.pendingVecDeletes, kbID)

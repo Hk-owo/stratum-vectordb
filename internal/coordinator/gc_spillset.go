@@ -289,9 +289,11 @@ func (s *chunkMarkSet) containsDisk(key []byte) (bool, error) {
 			_ = closer.Close()
 			return true, nil
 		}
-		if !errors.Is(err, pebble.ErrNotFound) {
-			return false, fmt.Errorf("chunk-gc: spill chunk pending get: %w", err)
+		if errors.Is(err, pebble.ErrNotFound) {
+			// NewIndexedBatch.Get already checks both the batch and the underlying DB.
+			return false, nil
 		}
+		return false, fmt.Errorf("chunk-gc: spill chunk pending get: %w", err)
 	}
 	_, closer, err := s.db.Get(key)
 	if err == nil {
@@ -478,9 +480,11 @@ func (s *docMarkSet) containsDisk(key []byte) (bool, error) {
 			_ = closer.Close()
 			return true, nil
 		}
-		if !errors.Is(err, pebble.ErrNotFound) {
-			return false, fmt.Errorf("chunk-gc: spill doc pending get: %w", err)
+		if errors.Is(err, pebble.ErrNotFound) {
+			// NewIndexedBatch.Get already checks both the batch and the underlying DB.
+			return false, nil
 		}
+		return false, fmt.Errorf("chunk-gc: spill doc pending get: %w", err)
 	}
 	_, closer, err := s.db.Get(key)
 	if err == nil {
