@@ -141,19 +141,20 @@ func (d *LocalDataPlane) watchForDurability(ctx context.Context, kbID string, ve
 func (d *LocalDataPlane) armTakeover(kbID string, versionID int64, attempts int, delay time.Duration) {
 	key := failureKey(kbID, versionID)
 
+	// Hold takeoverMu across both timer creation and map insertion. AfterFunc runs
+	// its callback on a new goroutine (never synchronously), so holding the lock
+	// cannot deadlock, and prevents a short timer from firing before pendingTakeovers
+	// records gen — which would otherwise make attemptTakeover see a stale gen and
+	// leave a dead watch stranded in the map.
 	d.takeoverMu.Lock()
+	defer d.takeoverMu.Unlock()
 	d.takeoverGen++
 	gen := d.takeoverGen
-	d.takeoverMu.Unlock()
-
-	timer := time.AfterFunc(delay, func() { d.attemptTakeover(kbID, versionID, gen, attempts) })
-
-	d.takeoverMu.Lock()
 	if old, ok := d.pendingTakeovers[key]; ok {
 		old.timer.Stop()
 	}
+	timer := time.AfterFunc(delay, func() { d.attemptTakeover(kbID, versionID, gen, attempts) })
 	d.pendingTakeovers[key] = &takeoverWatch{timer: timer, attempts: attempts, gen: gen, delay: delay}
-	d.takeoverMu.Unlock()
 }
 
 // ConfirmVersionWrite cancels the takeover timer: the coordinator reported that
@@ -196,9 +197,22 @@ func (d *LocalDataPlane) attemptTakeover(kbID string, versionID int64, gen uint6
 	}
 	// Read while the watch is still in hand: the retry interval belongs to this
 	// watch, not to the package variable a test may be restoring right now.
+	// Keep the watch entry in pendingTakeovers while this attempt is in flight so
+	// ConfirmVersionWrite can cancel it and prevent retryTakeover from re-arming.
 	delay := w.delay
-	delete(d.pendingTakeovers, key)
 	d.takeoverMu.Unlock()
+
+	rearmed := false
+	defer func() {
+		if rearmed {
+			return
+		}
+		d.takeoverMu.Lock()
+		if cur, ok := d.pendingTakeovers[key]; ok && cur.gen == gen {
+			delete(d.pendingTakeovers, key)
+		}
+		d.takeoverMu.Unlock()
+	}()
 
 	// A fresh context: the request that delivered the data is long gone by
 	// now, and the announcement is this node's own business.
@@ -230,7 +244,7 @@ func (d *LocalDataPlane) attemptTakeover(kbID string, versionID int64, gen uint6
 	if err != nil {
 		d.logger.Warn("plane: takeover: resolve replicas",
 			zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(err))
-		d.retryTakeover(kbID, versionID, attempts, delay)
+		rearmed = d.retryTakeover(kbID, versionID, gen, attempts, delay)
 		return
 	}
 
@@ -251,7 +265,8 @@ func (d *LocalDataPlane) attemptTakeover(kbID string, versionID int64, gen uint6
 	quorum := QuorumSize(len(peers) + 1)
 	if acks < quorum {
 		// The missing replica is usually the one still copying.
-		if d.retryTakeover(kbID, versionID, attempts, delay) {
+		if d.retryTakeover(kbID, versionID, gen, attempts, delay) {
+			rearmed = true
 			return
 		}
 		// Out of attempts: better to let the version run out its retry budget
@@ -267,7 +282,7 @@ func (d *LocalDataPlane) attemptTakeover(kbID string, versionID int64, gen uint6
 	if err != nil {
 		d.logger.Warn("plane: takeover: compute digest",
 			zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(err))
-		d.retryTakeover(kbID, versionID, attempts, delay)
+		rearmed = d.retryTakeover(kbID, versionID, gen, attempts, delay)
 		return
 	}
 	if err := d.control.ReportDataDurable(ctx, kbID, versionID, digest); err != nil {
@@ -284,7 +299,7 @@ func (d *LocalDataPlane) attemptTakeover(kbID string, versionID int64, gen uint6
 		// behind, so nothing else would ever arm this check again.
 		d.logger.Warn("plane: takeover: report durable",
 			zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(err))
-		d.retryTakeover(kbID, versionID, attempts, delay)
+		rearmed = d.retryTakeover(kbID, versionID, gen, attempts, delay)
 		return
 	}
 	d.logger.Info("plane: takeover: announced a version the coordinator never announced",
@@ -292,9 +307,9 @@ func (d *LocalDataPlane) attemptTakeover(kbID string, versionID int64, gen uint6
 }
 
 // retryTakeover schedules the next quorum check with a doubling interval, so a long
-// outage costs few RPCs while a catch-up tick is still noticed promptly. false means this
-// watch has spent its attempts.
-func (d *LocalDataPlane) retryTakeover(kbID string, versionID int64, attempts int, delay time.Duration) bool {
+// outage costs few RPCs while a catch-up tick is still noticed promptly. false means
+// this watch has spent its attempts or was confirmed/superseded while in flight.
+func (d *LocalDataPlane) retryTakeover(kbID string, versionID int64, gen uint64, attempts int, delay time.Duration) bool {
 	if attempts+1 >= d.takeoverMaxAttempts {
 		return false
 	}
@@ -302,11 +317,22 @@ func (d *LocalDataPlane) retryTakeover(kbID string, versionID int64, attempts in
 	if next <= 0 || next > d.takeoverMaxRetryDelay {
 		next = d.takeoverMaxRetryDelay
 	}
+	key := failureKey(kbID, versionID)
+	d.takeoverMu.Lock()
+	defer d.takeoverMu.Unlock()
+	cur, stillPending := d.pendingTakeovers[key]
+	if !stillPending || cur.gen != gen {
+		return false
+	}
+	d.takeoverGen++
+	nextGen := d.takeoverGen
+	cur.timer.Stop()
+	timer := time.AfterFunc(next, func() { d.attemptTakeover(kbID, versionID, nextGen, attempts+1) })
+	d.pendingTakeovers[key] = &takeoverWatch{timer: timer, attempts: attempts + 1, gen: nextGen, delay: next}
 	d.logger.Debug("plane: takeover: re-checking",
 		zap.String("kb_id", kbID), zap.Int64("version_id", versionID),
 		zap.Int("attempt", attempts+1), zap.Int("max_attempts", d.takeoverMaxAttempts),
 		zap.Duration("next_check_in", next))
-	d.armTakeover(kbID, versionID, attempts+1, next)
 	return true
 }
 
