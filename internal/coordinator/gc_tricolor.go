@@ -10,10 +10,12 @@ import (
 
 	"go.uber.org/zap"
 
+	"stratum/internal/chunkdoc"
 	"stratum/internal/chunkstore"
 	"stratum/internal/docstore"
 	stratumerrors "stratum/internal/errors"
 	"stratum/internal/gcbarrier"
+	"stratum/internal/versiondoc"
 )
 
 const (
@@ -302,15 +304,20 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 	}
 
 	// Phase 1: Concurrent Mark (completely free of KB write locks).
+	// Both visitedDocs and blackChunks stay in memory for small/medium KBs and
+	// transparently spill to ephemeral PebbleDBs when exceeding
+	// MaxInMemMarkEntries so large KBs remain strictly memory-bounded.
 	markStart := time.Now()
-	visitedDocs := make(map[string]struct{})
-	blackChunks := make(map[gcbarrier.ChunkKey]struct{})
+	visitedDocs := newDocMarkSet(g.cfg.MaxInMemMarkEntries, g.cfg.TempDir)
+	defer func() { _ = visitedDocs.Close() }()
+	blackChunks := newChunkMarkSet(g.cfg.MaxInMemMarkEntries, g.cfg.TempDir)
+	defer func() { _ = blackChunks.Close() }()
 	blackVersions := make(map[int64]struct{}, len(liveVersions))
 	for _, v := range liveVersions {
 		blackVersions[v] = struct{}{}
 	}
 
-	if err := g.markVersions(ctx, kbID, liveVersions, visitedDocs, blackChunks); err != nil {
+	if err := g.markVersions(ctx, kbID, liveVersions, visitedDocs, nil, blackChunks); err != nil {
 		return stats, err
 	}
 	stats.MarkDuration = time.Since(markStart)
@@ -344,6 +351,7 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 	if len(liveVersions) > 0 {
 		prevTail = liveVersions[len(liveVersions)-1]
 	}
+	remarkSpilled := false
 	if hadPreFence || (tail != 0 && tail != prevTail) {
 		freshLive, err := g.liveVersionIDs(ctx, kbID, exceptVersionID)
 		if err != nil {
@@ -355,25 +363,34 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 		for _, v := range freshLive {
 			blackVersions[v] = struct{}{}
 		}
-		remarkDocs := make(map[string]struct{})
-		if err := g.markVersions(ctx, kbID, freshLive, remarkDocs, blackChunks); err != nil {
-			return stats, err
-		}
-		for d := range remarkDocs {
-			visitedDocs[d] = struct{}{}
+		remarkDocs := newDocMarkSet(g.cfg.MaxInMemMarkEntries, g.cfg.TempDir)
+		markErr := g.markVersions(ctx, kbID, freshLive, remarkDocs, visitedDocs, blackChunks)
+		remarkSpilled = remarkDocs.Spilled()
+		_ = remarkDocs.Close()
+		if markErr != nil {
+			return stats, markErr
 		}
 	}
 
-	barrierChunks, barrierVersions, barrierArtifacts := g.cfg.Barrier.BeginSweep(kbID)
-	for k := range barrierChunks {
-		blackChunks[k] = struct{}{}
+	barrierVersions, barrierArtifacts, err := g.cfg.Barrier.BeginSweepStream(kbID, func(k gcbarrier.ChunkKey) error {
+		return blackChunks.Add(k)
+	})
+	if err != nil {
+		return stats, fmt.Errorf("chunk-gc: phase2 BeginSweepStream(%s): %w", kbID, err)
+	}
+	if err := blackChunks.Flush(); err != nil {
+		return stats, fmt.Errorf("chunk-gc: phase2 flush mark set(%s): %w", kbID, err)
 	}
 	for v := range barrierVersions {
 		blackVersions[v] = struct{}{}
 	}
 	stats.QuiesceDuration = time.Since(quiesceStart)
-	stats.MarkedDocs = len(visitedDocs)
-	stats.MarkedChunks = len(blackChunks)
+	stats.MarkedDocs = visitedDocs.Len()
+	stats.MarkedChunks = blackChunks.Len()
+	stats.SpilledToDisk = blackChunks.Spilled() || visitedDocs.Spilled() || remarkSpilled
+
+	// visitedDocs is no longer needed during Sweep; release it immediately.
+	_ = visitedDocs.Close()
 
 	// Optional Go-style GODEBUG=gccheckmark=1 dual-mark oracle.
 	if g.cfg.CheckmarkMode {
@@ -412,25 +429,19 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 	}
 
 	// Stage 3b/3c: L2 mappings first, vectors second, batched flush.
-	allChunks, err := g.cfg.ChunkDocMapper.ListChunkIDs(ctx, kbID)
-	if err != nil {
-		return stats, fmt.Errorf("chunk-gc: phase3 ListChunkIDs(%s): %w", kbID, err)
-	}
-
-	whiteCandidates := make([]string, 0)
-	for _, chunkID := range allChunks {
-		if _, alive := blackChunks[gcbarrier.ParseChunkKey(chunkID)]; !alive {
-			whiteCandidates = append(whiteCandidates, chunkID)
-		}
-	}
-
+	// Stream chunks directly from ChunkDocMapper without materializing full
+	// allChunks or whiteCandidates slices in heap memory.
 	deletedSinceFlush := 0
 	if batchDeleter, ok := g.cfg.ChunkStore.(chunkstore.BatchDeleter); ok {
 		// Retry any vectors whose mappings were removed in an earlier cycle
 		// before a transient DeleteMapping/DeleteBatch failure prevented vector
 		// deletion. Guard every retry under WithChunkBatchDeleteGuard +
 		// ListDocIDs so a concurrently rewritten chunk is never deleted.
-		if retryCandidates := g.takePendingVecDeletes(kbID, blackChunks); len(retryCandidates) > 0 {
+		retryCandidates, err := g.takePendingVecDeletes(kbID, blackChunks)
+		if err != nil {
+			return stats, fmt.Errorf("chunk-gc: phase3 takePendingVecDeletes(%s): %w", kbID, err)
+		}
+		if len(retryCandidates) > 0 {
 			for start := 0; start < len(retryCandidates); start += sweepDeleteBatchSize {
 				if err := ctx.Err(); err != nil {
 					g.addPendingVecDeletes(kbID, retryCandidates[start:])
@@ -505,23 +516,21 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 			}
 		}
 
-		for start := 0; start < len(whiteCandidates); start += sweepDeleteBatchSize {
+		whiteBatch := make([]string, 0, sweepDeleteBatchSize)
+		flushWhiteBatch := func() error {
+			if len(whiteBatch) == 0 {
+				return nil
+			}
 			if err := ctx.Err(); err != nil {
-				return stats, err
+				return err
 			}
-			end := start + sweepDeleteBatchSize
-			if end > len(whiteCandidates) {
-				end = len(whiteCandidates)
-			}
-			batch := whiteCandidates[start:end]
 			if g.cfg.CycleHooks != nil && g.cfg.CycleHooks.OnBeforeSweepChunk != nil {
-				for _, cid := range batch {
+				for _, cid := range whiteBatch {
 					g.cfg.CycleHooks.OnBeforeSweepChunk(kbID, cid)
 				}
 			}
-
 			var batchReclaimed, batchResurrected int
-			err := g.cfg.Barrier.WithChunkBatchDeleteGuard(kbID, batch, func(toDelete []string, resurrected int) error {
+			err := g.cfg.Barrier.WithChunkBatchDeleteGuard(kbID, whiteBatch, func(toDelete []string, resurrected int) error {
 				batchResurrected = resurrected
 				if len(toDelete) == 0 {
 					return nil
@@ -567,8 +576,9 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 				batchReclaimed = len(mappedDeleted)
 				return nil
 			})
+			whiteBatch = whiteBatch[:0]
 			if err != nil {
-				return stats, err
+				return err
 			}
 			stats.ResurrectedChunks += batchResurrected
 			if batchReclaimed > 0 {
@@ -576,23 +586,52 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 				deletedSinceFlush += batchReclaimed
 				if deletedSinceFlush >= sweepFlushBatch {
 					if err := g.cfg.ChunkStore.FlushWAL(ctx); err != nil {
-						return stats, fmt.Errorf("chunk-gc: phase3 FlushWAL(%s): %w", kbID, err)
+						return fmt.Errorf("chunk-gc: phase3 FlushWAL(%s): %w", kbID, err)
 					}
 					deletedSinceFlush = 0
 				}
 			}
+			return nil
+		}
+
+		err = g.scanAllChunks(ctx, kbID, func(chunkID string) error {
+			alive, err := blackChunks.Contains(gcbarrier.ParseChunkKey(chunkID))
+			if err != nil {
+				return fmt.Errorf("chunk-gc: phase3 check mark set(%s,%s): %w", kbID, chunkID, err)
+			}
+			if alive {
+				return nil
+			}
+			whiteBatch = append(whiteBatch, chunkID)
+			if len(whiteBatch) >= sweepDeleteBatchSize {
+				return flushWhiteBatch()
+			}
+			return nil
+		})
+		if err != nil {
+			return stats, err
+		}
+		if err := flushWhiteBatch(); err != nil {
+			return stats, err
 		}
 	} else {
-		for _, chunkID := range whiteCandidates {
+		err = g.scanAllChunks(ctx, kbID, func(chunkID string) error {
 			if err := ctx.Err(); err != nil {
-				return stats, err
+				return err
+			}
+			alive, err := blackChunks.Contains(gcbarrier.ParseChunkKey(chunkID))
+			if err != nil {
+				return fmt.Errorf("chunk-gc: phase3 check mark set(%s,%s): %w", kbID, chunkID, err)
+			}
+			if alive {
+				return nil
 			}
 			if g.cfg.CycleHooks != nil && g.cfg.CycleHooks.OnBeforeSweepChunk != nil {
 				g.cfg.CycleHooks.OnBeforeSweepChunk(kbID, chunkID)
 			}
 
 			var reclaimed, resurrected bool
-			err := g.cfg.Barrier.WithChunkDeleteGuard(kbID, chunkID, func(isResurrected bool) error {
+			err = g.cfg.Barrier.WithChunkDeleteGuard(kbID, chunkID, func(isResurrected bool) error {
 				if isResurrected {
 					resurrected = true
 					return nil
@@ -617,22 +656,26 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 				return nil
 			})
 			if err != nil {
-				return stats, err
+				return err
 			}
 			if resurrected {
 				stats.ResurrectedChunks++
-				continue
+				return nil
 			}
 			if reclaimed {
 				stats.ReclaimedChunks++
 				deletedSinceFlush++
 				if deletedSinceFlush >= sweepFlushBatch {
 					if err := g.cfg.ChunkStore.FlushWAL(ctx); err != nil {
-						return stats, fmt.Errorf("chunk-gc: phase3 FlushWAL(%s): %w", kbID, err)
+						return fmt.Errorf("chunk-gc: phase3 FlushWAL(%s): %w", kbID, err)
 					}
 					deletedSinceFlush = 0
 				}
 			}
+			return nil
+		})
+		if err != nil {
+			return stats, err
 		}
 	}
 
@@ -735,50 +778,122 @@ func (g *ChunkGarbageCollectorImpl) sweepDerivedFiles(
 	return reclaimed, nil
 }
 
-// markVersions walks versions from newest to oldest, deduplicating docIDs in
-// visitedDocs, and batch-marks all referenced chunks into blackChunks.
+func (g *ChunkGarbageCollectorImpl) scanVersionDocs(ctx context.Context, kbID string, versionID int64, fn func(docID string) error) error {
+	if scanner, ok := g.cfg.VersionDocList.(versiondoc.DocIDScanner); ok {
+		return scanner.ScanDocIDs(ctx, kbID, versionID, fn)
+	}
+	docIDs, err := g.cfg.VersionDocList.ListDocIDs(ctx, kbID, versionID)
+	if err != nil {
+		return err
+	}
+	for _, docID := range docIDs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := fn(docID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *ChunkGarbageCollectorImpl) scanChunksByDocs(ctx context.Context, kbID string, docIDs []string, fn func(chunkID string) error) error {
+	if len(docIDs) == 0 {
+		return nil
+	}
+	if scanner, ok := g.cfg.ChunkDocMapper.(chunkdoc.ChunkScanner); ok {
+		return scanner.ScanChunkIDsByDocs(ctx, kbID, docIDs, fn)
+	}
+	chunkIDs, err := g.cfg.ChunkDocMapper.ListChunkIDsByDocs(ctx, kbID, docIDs)
+	if err != nil {
+		return err
+	}
+	for _, cid := range chunkIDs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := fn(cid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *ChunkGarbageCollectorImpl) scanAllChunks(ctx context.Context, kbID string, fn func(chunkID string) error) error {
+	if scanner, ok := g.cfg.ChunkDocMapper.(chunkdoc.ChunkScanner); ok {
+		return scanner.ScanChunkIDs(ctx, kbID, fn)
+	}
+	allChunks, err := g.cfg.ChunkDocMapper.ListChunkIDs(ctx, kbID)
+	if err != nil {
+		return fmt.Errorf("chunk-gc: phase3 ListChunkIDs(%s): %w", kbID, err)
+	}
+	for _, cid := range allChunks {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := fn(cid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// markVersions walks versions from newest to oldest, streaming docIDs into
+// bounded markDocBatchSize batches (deduplicated via dedupDocs) and marking
+// all referenced chunks into blackChunks. When unionDocs is non-nil, newly seen
+// docIDs are also recorded in unionDocs to maintain total cycle doc count.
 func (g *ChunkGarbageCollectorImpl) markVersions(
 	ctx context.Context,
 	kbID string,
 	versions []int64,
-	visitedDocs map[string]struct{},
-	blackChunks map[gcbarrier.ChunkKey]struct{},
+	dedupDocs *docMarkSet,
+	unionDocs *docMarkSet,
+	blackChunks *chunkMarkSet,
 ) error {
-	newDocs := make([]string, 0)
+	docBatch := make([]string, 0, markDocBatchSize)
+	flushDocBatch := func() error {
+		if len(docBatch) == 0 {
+			return nil
+		}
+		err := g.scanChunksByDocs(ctx, kbID, docBatch, func(cid string) error {
+			return blackChunks.Add(gcbarrier.ParseChunkKey(cid))
+		})
+		docBatch = docBatch[:0]
+		if err != nil {
+			return fmt.Errorf("chunk-gc: mark ListChunkIDsByDocs(%s): %w", kbID, err)
+		}
+		return nil
+	}
+
 	for i := len(versions) - 1; i >= 0; i-- {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		docIDs, err := g.cfg.VersionDocList.ListDocIDs(ctx, kbID, versions[i])
-		if err != nil {
-			return fmt.Errorf("chunk-gc: mark ListDocIDs(%s v%d): %w", kbID, versions[i], err)
-		}
-		for _, docID := range docIDs {
-			if _, seen := visitedDocs[docID]; seen {
-				continue
+		v := versions[i]
+		err := g.scanVersionDocs(ctx, kbID, v, func(docID string) error {
+			added, err := dedupDocs.Add(docID)
+			if err != nil {
+				return err
 			}
-			visitedDocs[docID] = struct{}{}
-			newDocs = append(newDocs, docID)
-		}
-	}
-
-	for start := 0; start < len(newDocs); start += markDocBatchSize {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		end := start + markDocBatchSize
-		if end > len(newDocs) {
-			end = len(newDocs)
-		}
-		chunkIDs, err := g.cfg.ChunkDocMapper.ListChunkIDsByDocs(ctx, kbID, newDocs[start:end])
+			if !added {
+				return nil
+			}
+			if unionDocs != nil && unionDocs != dedupDocs {
+				if _, err := unionDocs.Add(docID); err != nil {
+					return err
+				}
+			}
+			docBatch = append(docBatch, docID)
+			if len(docBatch) >= markDocBatchSize {
+				return flushDocBatch()
+			}
+			return nil
+		})
 		if err != nil {
-			return fmt.Errorf("chunk-gc: mark ListChunkIDsByDocs(%s): %w", kbID, err)
-		}
-		for _, cid := range chunkIDs {
-			blackChunks[gcbarrier.ParseChunkKey(cid)] = struct{}{}
+			return fmt.Errorf("chunk-gc: mark ListDocIDs(%s v%d): %w", kbID, v, err)
 		}
 	}
-	return nil
+	return flushDocBatch()
 }
 
 // verifyCheckmark is Stratum's equivalent of Go's GODEBUG=gccheckmark=1:
@@ -789,7 +904,7 @@ func (g *ChunkGarbageCollectorImpl) verifyCheckmark(
 	ctx context.Context,
 	kbID string,
 	exceptVersionID int64,
-	blackChunks map[gcbarrier.ChunkKey]struct{},
+	blackChunks *chunkMarkSet,
 ) error {
 	unlock := g.cfg.Locks.Lock(kbID)
 	defer unlock()
@@ -802,43 +917,66 @@ func (g *ChunkGarbageCollectorImpl) verifyCheckmark(
 		return nil
 	}
 
-	authDocs := make(map[string]struct{})
-	for _, v := range authLive {
-		docIDs, err := g.cfg.VersionDocList.ListDocIDs(ctx, kbID, v)
+	authDocs := newDocMarkSet(g.cfg.MaxInMemMarkEntries, g.cfg.TempDir)
+	defer func() { _ = authDocs.Close() }()
+
+	docBatch := make([]string, 0, markDocBatchSize)
+	verifyBatch := func() error {
+		if len(docBatch) == 0 {
+			return nil
+		}
+		err := g.scanChunksByDocs(ctx, kbID, docBatch, func(cid string) error {
+			key := gcbarrier.ParseChunkKey(cid)
+			alive, err := blackChunks.Contains(key)
+			if err != nil {
+				return err
+			}
+			if alive {
+				return nil
+			}
+			var protectedByBarrier bool
+			_ = g.cfg.Barrier.WithChunkDeleteGuard(kbID, cid, func(resurrected bool) error {
+				protectedByBarrier = resurrected
+				return nil
+			})
+			if !protectedByBarrier {
+				return fmt.Errorf("%w: kb=%s chunk=%s", ErrCheckmarkViolation, kbID, cid)
+			}
+			return nil
+		})
+		docBatch = docBatch[:0]
 		if err != nil {
-			return fmt.Errorf("chunk-gc: checkmark ListDocIDs(%s v%d): %w", kbID, v, err)
+			if errors.Is(err, ErrCheckmarkViolation) {
+				return err
+			}
+			return fmt.Errorf("chunk-gc: checkmark ListChunkIDsByDocs(%s): %w", kbID, err)
 		}
-		for _, d := range docIDs {
-			authDocs[d] = struct{}{}
-		}
-	}
-	if len(authDocs) == 0 {
 		return nil
 	}
 
-	docSlice := make([]string, 0, len(authDocs))
-	for d := range authDocs {
-		docSlice = append(docSlice, d)
-	}
-	authChunks, err := g.cfg.ChunkDocMapper.ListChunkIDsByDocs(ctx, kbID, docSlice)
-	if err != nil {
-		return fmt.Errorf("chunk-gc: checkmark ListChunkIDsByDocs(%s): %w", kbID, err)
-	}
-	for _, cid := range authChunks {
-		key := gcbarrier.ParseChunkKey(cid)
-		if _, ok := blackChunks[key]; ok {
-			continue
-		}
-		var protectedByBarrier bool
-		_ = g.cfg.Barrier.WithChunkDeleteGuard(kbID, cid, func(resurrected bool) error {
-			protectedByBarrier = resurrected
+	for _, v := range authLive {
+		err := g.scanVersionDocs(ctx, kbID, v, func(docID string) error {
+			added, err := authDocs.Add(docID)
+			if err != nil {
+				return err
+			}
+			if !added {
+				return nil
+			}
+			docBatch = append(docBatch, docID)
+			if len(docBatch) >= markDocBatchSize {
+				return verifyBatch()
+			}
 			return nil
 		})
-		if !protectedByBarrier {
-			return fmt.Errorf("%w: kb=%s chunk=%s", ErrCheckmarkViolation, kbID, cid)
+		if err != nil {
+			if errors.Is(err, ErrCheckmarkViolation) {
+				return err
+			}
+			return fmt.Errorf("chunk-gc: checkmark ListDocIDs(%s v%d): %w", kbID, v, err)
 		}
 	}
-	return nil
+	return verifyBatch()
 }
 
 // addPendingVecDeletes records chunk IDs whose chunk-doc mappings were already
@@ -867,16 +1005,20 @@ func (g *ChunkGarbageCollectorImpl) addPendingVecDeletes(kbID string, chunkIDs [
 // not currently shaded black, keeping black-shaded entries in the pending set
 // so a concurrent writer that fails after MarkChunk cannot permanently leak
 // the vector.
-func (g *ChunkGarbageCollectorImpl) takePendingVecDeletes(kbID string, blackChunks map[gcbarrier.ChunkKey]struct{}) []string {
+func (g *ChunkGarbageCollectorImpl) takePendingVecDeletes(kbID string, blackChunks *chunkMarkSet) ([]string, error) {
 	g.pendingMu.Lock()
 	defer g.pendingMu.Unlock()
 	set := g.pendingVecDeletes[kbID]
 	if len(set) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make([]string, 0, len(set))
 	for cid := range set {
-		if _, alive := blackChunks[gcbarrier.ParseChunkKey(cid)]; alive {
+		alive, err := blackChunks.Contains(gcbarrier.ParseChunkKey(cid))
+		if err != nil {
+			return nil, err
+		}
+		if alive {
 			continue
 		}
 		delete(set, cid)
@@ -886,5 +1028,5 @@ func (g *ChunkGarbageCollectorImpl) takePendingVecDeletes(kbID string, blackChun
 		delete(g.pendingVecDeletes, kbID)
 	}
 	sort.Strings(out)
-	return out
+	return out, nil
 }

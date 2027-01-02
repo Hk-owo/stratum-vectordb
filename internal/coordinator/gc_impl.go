@@ -66,6 +66,12 @@ func NewChunkGarbageCollectorImpl(cfg ChunkGarbageCollectorConfig) *ChunkGarbage
 	if cfg.StorageMutationGuard != nil {
 		g.mutationGuard.Store(&gcMutationGuard{enter: cfg.StorageMutationGuard})
 	}
+	if cfg.TempDir != "" {
+		if err := CleanupStaleGCTempDirs(cfg.TempDir); err != nil && cfg.Logger != nil {
+			cfg.Logger.Warn("chunk-gc: failed to clean stale spill temp dirs on startup",
+				zap.String("temp_dir", cfg.TempDir), zap.Error(err))
+		}
+	}
 	return g
 }
 

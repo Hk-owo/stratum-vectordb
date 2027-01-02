@@ -81,3 +81,17 @@ type ChunkDocMapper interface {
 type ChunkDocBatchMapper interface {
 	MapChunksByDocs(ctx context.Context, kbID string, docIDs []string) (chunkIDs []string, chunkToDocs map[string][]uint32, err error)
 }
+
+// ChunkScanner is an optional streaming extension of ChunkDocMapper that visits
+// chunk IDs via callbacks without materializing full []string slices in memory.
+type ChunkScanner interface {
+	// ScanChunkIDs visits every distinct chunk ID in kbID via a forward-prefix
+	// scan without allocating a full []string slice.
+	ScanChunkIDs(ctx context.Context, kbID string, fn func(chunkID string) error) error
+
+	// ScanChunkIDsByDocs reverse-scans each document in docIDs and invokes fn
+	// for every mapped chunk ID. A chunk referenced by multiple documents in
+	// docIDs may be visited more than once; callers deduplicate into their own
+	// mark set to keep scanner memory O(1).
+	ScanChunkIDsByDocs(ctx context.Context, kbID string, docIDs []string, fn func(chunkID string) error) error
+}

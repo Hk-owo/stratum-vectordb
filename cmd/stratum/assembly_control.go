@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"time"
 
 	"go.uber.org/zap"
@@ -193,11 +194,16 @@ func (a *nodeAssembly) wireNodeComponents() {
 	if vv := stor.versionViewsIfNonNil(); vv != nil {
 		gcVersionViews = vv
 	}
+	var gcTempDir string
+	if cfg.DataDir != "" {
+		gcTempDir = filepath.Join(cfg.DataDir, "gc-tmp")
+	}
 	gcImpl := coordinator.NewChunkGarbageCollectorImpl(coordinator.ChunkGarbageCollectorConfig{
 		SweepIntervalSec:     cfg.GCSweepIntervalSec,
 		Locks:                kbLocks,
 		Barrier:              h.gcBarrier,
 		MaintenanceBudget:    h.maintenanceBudget,
+		TempDir:              gcTempDir,
 		RaftNode:             rn,
 		ChunkDocMapper:       h.chunkDocMapper,
 		DocStore:             h.docStore,

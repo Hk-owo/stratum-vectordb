@@ -176,31 +176,91 @@ func (m *PebbleChunkDocMapper) WriteMany(_ context.Context, kbID, docID string, 
 // de-duplicated. Consecutive keys sharing a chunkID (same chunk mapped to
 // multiple documents) are adjacent in key order, so de-dup only needs to
 // compare against the previously emitted chunkID.
-func (m *PebbleChunkDocMapper) ListChunkIDs(_ context.Context, kbID string) ([]string, error) {
+func (m *PebbleChunkDocMapper) ListChunkIDs(ctx context.Context, kbID string) ([]string, error) {
+	var out []string
+	err := m.ScanChunkIDs(ctx, kbID, func(chunkID string) error {
+		out = append(out, chunkID)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ScanChunkIDs implements ChunkScanner: forward-prefix-scans kbID and streams
+// every distinct chunk ID to fn in O(1) memory.
+func (m *PebbleChunkDocMapper) ScanChunkIDs(ctx context.Context, kbID string, fn func(chunkID string) error) error {
 	prefix := []byte{dirForward}
 	prefix = append(prefix, pebbleutil.EncodeString(kbID)...)
 	upperBound := pebbleutil.PrefixSuccessor(prefix)
 
 	iter, err := m.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: upperBound})
 	if err != nil {
-		return nil, fmt.Errorf("chunkdoc: ListChunkIDs(%s): new iterator: %w", kbID, err)
+		return fmt.Errorf("chunkdoc: ScanChunkIDs(%s): new iterator: %w", kbID, err)
 	}
 	defer iter.Close()
 
-	var out []string
+	var prev string
+	hasPrev := false
 	for iter.First(); iter.Valid(); iter.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		chunkID, err := decodeSuffixString(iter.Key(), prefix)
 		if err != nil {
-			return nil, fmt.Errorf("chunkdoc: ListChunkIDs(%s): %w", kbID, err)
+			return fmt.Errorf("chunkdoc: ScanChunkIDs(%s): %w", kbID, err)
 		}
-		if len(out) == 0 || out[len(out)-1] != chunkID {
-			out = append(out, chunkID)
+		if !hasPrev || chunkID != prev {
+			prev = chunkID
+			hasPrev = true
+			if err := fn(chunkID); err != nil {
+				return err
+			}
 		}
 	}
 	if err := iter.Error(); err != nil {
-		return nil, fmt.Errorf("chunkdoc: ListChunkIDs(%s): iterator error: %w", kbID, err)
+		return fmt.Errorf("chunkdoc: ScanChunkIDs(%s): iterator error: %w", kbID, err)
 	}
-	return out, nil
+	return nil
+}
+
+// ScanChunkIDsByDocs implements ChunkScanner: reverse-scans each document in
+// docIDs with a single reused Pebble iterator and streams mapped chunk IDs to
+// fn without allocating a seen map or output slice.
+func (m *PebbleChunkDocMapper) ScanChunkIDsByDocs(ctx context.Context, kbID string, docIDs []string, fn func(chunkID string) error) error {
+	if len(docIDs) == 0 {
+		return nil
+	}
+	iter, err := m.db.NewIter(nil)
+	if err != nil {
+		return fmt.Errorf("chunkdoc: ScanChunkIDsByDocs(%s): new iterator: %w", kbID, err)
+	}
+	defer iter.Close()
+
+	for _, docID := range docIDs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		prefix := encodeReversePrefix(kbID, docID)
+		for iter.SeekGE(prefix); iter.Valid(); iter.Next() {
+			key := iter.Key()
+			if !bytes.HasPrefix(key, prefix) {
+				break
+			}
+			chunkID, decErr := decodeSuffixString(key, prefix)
+			if decErr != nil {
+				return fmt.Errorf("chunkdoc: ScanChunkIDsByDocs(%s): %w", kbID, decErr)
+			}
+			if err := fn(chunkID); err != nil {
+				return err
+			}
+		}
+		if iterErr := iter.Error(); iterErr != nil {
+			return fmt.Errorf("chunkdoc: ScanChunkIDsByDocs(%s): iterator error for doc %s: %w", kbID, docID, iterErr)
+		}
+	}
+	return nil
 }
 
 // ListChunkIDsByDocs implements ChunkDocMapper: reverse-prefix-scans each
@@ -386,4 +446,5 @@ func decodeSuffixString(key, prefix []byte) (string, error) {
 var (
 	_ ChunkDocMapper      = (*PebbleChunkDocMapper)(nil)
 	_ ChunkDocBatchMapper = (*PebbleChunkDocMapper)(nil)
+	_ ChunkScanner        = (*PebbleChunkDocMapper)(nil)
 )
