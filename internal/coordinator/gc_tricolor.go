@@ -147,10 +147,18 @@ func (m *gcMetrics) recordSuccess(st CycleStats) {
 	m.reclaimedChunksTotal += uint64(st.ReclaimedChunks)
 	m.resurrectedChunksTotal += uint64(st.ResurrectedChunks)
 	m.reclaimedDerivedTotal += uint64(st.ReclaimedDerivedFiles)
-	m.reclaimedDocTotal += uint64(st.ReclaimedDocRecords)
 	m.lastMarkDurationSec = st.MarkDuration.Seconds()
 	m.lastQuiesceDurationSec = st.QuiesceDuration.Seconds()
 	m.lastSweepDurationSec = st.SweepDuration.Seconds()
+	m.mu.Unlock()
+}
+
+func (m *gcMetrics) recordReclaimedDocRecords(n int) {
+	if n <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.reclaimedDocTotal += uint64(n)
 	m.mu.Unlock()
 }
 
@@ -400,6 +408,7 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 			return stats, fmt.Errorf("chunk-gc: stage3b PruneInvisibleMVCC(%s): %w", kbID, err)
 		}
 		stats.ReclaimedDocRecords = prunedDocs
+		g.metrics.recordReclaimedDocRecords(prunedDocs)
 	}
 
 	// Stage 3b/3c: L2 mappings first, vectors second, batched flush.

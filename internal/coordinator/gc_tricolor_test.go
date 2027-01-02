@@ -988,6 +988,24 @@ func TestTriColorGC_Stage3b_PrunesInvisibleMVCCDocRecords(t *testing.T) {
 	if _, err := pds.ReadAt(ctx, h.kbID, "doc-c", 5); err == nil {
 		t.Fatal("doc-c@5 must remain tombstoned")
 	}
+
+	// Partial progress on failure: when PruneInvisibleMVCC succeeds and a later
+	// sweep stage fails (e.g. DeleteBatch error), ReclaimedDocRecordsTotal must
+	// still account for the already-committed doc pruning.
+	bcs := &batchCountingChunkStore{
+		faultableGCChunkStore: h.cs,
+		batchErr:              errors.New("injected DeleteBatch failure after doc prune"),
+	}
+	h.gc.cfg.ChunkStore = bcs
+	_ = pds.Write(ctx, h.kbID, "doc-a", 3, []byte("a-v3-invisible"))
+	_ = bcs.Write(ctx, h.kbID, "orphan-after-prune", []float32{1})
+	_ = h.cdm.Write(ctx, h.kbID, "orphan-after-prune", "doc-dead")
+	if _, err := h.gc.RunCycle(ctx, h.kbID); err == nil {
+		t.Fatal("expected DeleteBatch error after doc prune")
+	}
+	if snap := h.gc.MetricsSnapshot(); snap.ReclaimedDocRecordsTotal != 3 {
+		t.Fatalf("ReclaimedDocRecordsTotal after partial failure = %d, want 3", snap.ReclaimedDocRecordsTotal)
+	}
 }
 
 // TestTriColorGC_PendingVecDeleteDeferredWhenTemporarilyShadedBlack verifies
