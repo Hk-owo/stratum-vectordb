@@ -339,24 +339,31 @@ func (b *Barrier) WaitQuiesce(ctx context.Context, kbID string, fenceEpoch uint6
 // objects shaded black by the write barrier so far. The write barrier remains
 // active throughout PhaseSweeping.
 func (b *Barrier) BeginSweep(kbID string) (chunks map[ChunkKey]struct{}, versions map[int64]struct{}, artifacts map[int64]struct{}) {
+	chunks = make(map[ChunkKey]struct{})
+	versions, artifacts, _ = b.BeginSweepStream(kbID, func(k ChunkKey) error {
+		chunks[k] = struct{}{}
+		return nil
+	})
+	if versions == nil && artifacts == nil && len(chunks) == 0 {
+		return nil, nil, nil
+	}
+	return chunks, versions, artifacts
+}
+
+// BeginSweepStream transitions kbID to PhaseSweeping and streams every
+// barrier-marked chunk key to onChunk one shard at a time (releasing each
+// shard mutex before invoking onChunk so disk-spilling callbacks never stall
+// concurrent MarkChunk calls).
+func (b *Barrier) BeginSweepStream(
+	kbID string,
+	onChunk func(ChunkKey) error,
+) (versions map[int64]struct{}, artifacts map[int64]struct{}, err error) {
 	kb := b.getKB(kbID)
 	if kb == nil {
 		return nil, nil, nil
 	}
 	kb.mu.Lock()
-	defer kb.mu.Unlock()
-
 	kb.phase.Store(uint32(PhaseSweeping))
-
-	chunks = make(map[ChunkKey]struct{})
-	for i := range kb.shards {
-		sh := &kb.shards[i]
-		sh.mu.Lock()
-		for k := range sh.marked {
-			chunks[k] = struct{}{}
-		}
-		sh.mu.Unlock()
-	}
 
 	versions = make(map[int64]struct{}, len(kb.markedVersions))
 	for v := range kb.markedVersions {
@@ -366,7 +373,27 @@ func (b *Barrier) BeginSweep(kbID string) (chunks map[ChunkKey]struct{}, version
 	for v := range kb.markedArtifacts {
 		artifacts[v] = struct{}{}
 	}
-	return chunks, versions, artifacts
+	kb.mu.Unlock()
+
+	if onChunk != nil {
+		var shardBuf []ChunkKey
+		for i := range kb.shards {
+			sh := &kb.shards[i]
+			sh.mu.Lock()
+			shardBuf = shardBuf[:0]
+			for k := range sh.marked {
+				shardBuf = append(shardBuf, k)
+			}
+			sh.mu.Unlock()
+
+			for _, k := range shardBuf {
+				if err := onChunk(k); err != nil {
+					return versions, artifacts, err
+				}
+			}
+		}
+	}
+	return versions, artifacts, nil
 }
 
 // WithChunkDeleteGuard serializes a white chunk's deletion against concurrent

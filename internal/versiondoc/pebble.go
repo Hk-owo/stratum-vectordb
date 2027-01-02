@@ -105,28 +105,46 @@ func (v *PebbleVersionDocList) WriteMany(_ context.Context, kbID string, version
 
 // ListDocIDs implements VersionDocList: prefix-scans by kbID + versionID
 // and returns every document ID belonging to that version.
-func (v *PebbleVersionDocList) ListDocIDs(_ context.Context, kbID string, versionID int64) ([]string, error) {
+func (v *PebbleVersionDocList) ListDocIDs(ctx context.Context, kbID string, versionID int64) ([]string, error) {
+	var docIDs []string
+	err := v.ScanDocIDs(ctx, kbID, versionID, func(docID string) error {
+		docIDs = append(docIDs, docID)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return docIDs, nil
+}
+
+// ScanDocIDs implements DocIDScanner: streams every document ID belonging to
+// (kbID, versionID) to fn without materializing the full slice in memory.
+func (v *PebbleVersionDocList) ScanDocIDs(ctx context.Context, kbID string, versionID int64, fn func(docID string) error) error {
 	prefix := encodeVersionPrefix(kbID, versionID)
 	upperBound := pebbleutil.PrefixSuccessor(prefix)
 
 	iter, err := v.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: upperBound})
 	if err != nil {
-		return nil, fmt.Errorf("versiondoc: ListDocIDs(%s,%d): new iterator: %w", kbID, versionID, err)
+		return fmt.Errorf("versiondoc: ScanDocIDs(%s,%d): new iterator: %w", kbID, versionID, err)
 	}
 	defer iter.Close()
 
-	var docIDs []string
 	for iter.First(); iter.Valid(); iter.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		docID, decErr := decodeVDLSuffixString(iter.Key(), prefix)
 		if decErr != nil {
-			return nil, fmt.Errorf("versiondoc: ListDocIDs(%s,%d): %w", kbID, versionID, decErr)
+			return fmt.Errorf("versiondoc: ScanDocIDs(%s,%d): %w", kbID, versionID, decErr)
 		}
-		docIDs = append(docIDs, docID)
+		if err := fn(docID); err != nil {
+			return err
+		}
 	}
 	if err := iter.Error(); err != nil {
-		return nil, fmt.Errorf("versiondoc: ListDocIDs(%s,%d): iterator error: %w", kbID, versionID, err)
+		return fmt.Errorf("versiondoc: ScanDocIDs(%s,%d): iterator error: %w", kbID, versionID, err)
 	}
-	return docIDs, nil
+	return nil
 }
 
 // ListVersions implements VersionDocList: prefix-scans by kbID and returns the
@@ -232,4 +250,7 @@ func decodeVDLSuffixString(key, prefix []byte) (string, error) {
 	return string(suffix[4 : 4+strLen]), nil
 }
 
-var _ VersionDocList = (*PebbleVersionDocList)(nil)
+var (
+	_ VersionDocList = (*PebbleVersionDocList)(nil)
+	_ DocIDScanner   = (*PebbleVersionDocList)(nil)
+)

@@ -63,6 +63,7 @@ type CycleStats struct {
 	ResurrectedChunks     int
 	ReclaimedDerivedFiles int
 	ReclaimedDocRecords   int
+	SpilledToDisk         bool
 	MarkDuration          time.Duration
 	QuiesceDuration       time.Duration
 	SweepDuration         time.Duration
@@ -136,6 +137,16 @@ type ChunkGarbageCollectorConfig struct {
 	// CheckmarkMode enables Go-style GODEBUG=gccheckmark=1 dual-mark
 	// verification before Phase 3 Sweep. Intended for tests and audits.
 	CheckmarkMode bool
+
+	// TempDir is the root directory used for ephemeral PebbleDB spill sets when
+	// a large KB's mark/dedup set exceeds MaxInMemMarkEntries. When empty,
+	// os.TempDir() is used.
+	TempDir string
+
+	// MaxInMemMarkEntries caps how many entries a GC mark or doc-dedup set
+	// keeps in heap memory before spilling to a temporary PebbleDB.
+	// <= 0 defaults to DefaultMaxInMemMarkEntries (256K).
+	MaxInMemMarkEntries int
 
 	// CycleHooks injects deterministic test callbacks at GC phase boundaries.
 	CycleHooks *GCCycleHooks

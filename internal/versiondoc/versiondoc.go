@@ -62,3 +62,10 @@ type VersionDocList interface {
 	// knowledge base deletion. Idempotent (prefix-scan based).
 	DeleteByKB(ctx context.Context, kbID string) error
 }
+
+// DocIDScanner is an optional streaming extension of VersionDocList that visits
+// every document ID in (kbID, versionID) without materializing the full
+// []string slice in memory.
+type DocIDScanner interface {
+	ScanDocIDs(ctx context.Context, kbID string, versionID int64, fn func(docID string) error) error
+}
