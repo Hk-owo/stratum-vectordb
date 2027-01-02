@@ -54,6 +54,11 @@ func (d *LocalDataPlane) FetchVersionData(ctx context.Context, kbID string, vers
 		return fmt.Errorf("plane: FetchVersionData(%s, %d): resolve data source: %w", kbID, versionID, err)
 	}
 	if !ok {
+		if addrs, found := d.PeerHoldersForVersion(ctx, kbID, versionID); found {
+			addr, ok = addrs[0], true
+		}
+	}
+	if !ok {
 		return nil
 	}
 	if err := d.puller.PullVersionData(ctx, addr, kbID, versionID); err != nil {
@@ -249,7 +254,7 @@ func (d *LocalDataPlane) pickBackfillSource(ctx context.Context, kbID string, ne
 	if !d.sourceAllowed(ctx, kbID, fallback) {
 		fallback = ""
 	}
-	if d.cursorQuerier == nil || !d.hasReplicaResolver() {
+	if (d.presence == nil && d.cursorQuerier == nil) || !d.hasReplicaResolver() {
 		return fallback
 	}
 	peers, err := d.replicaPeers(ctx, kbID)
@@ -260,10 +265,17 @@ func (d *LocalDataPlane) pickBackfillSource(ctx context.Context, kbID string, ne
 		if peer == fallback {
 			continue // already the default source
 		}
-		// Bounded for the same reason as SafeDurableVersion's peer queries: this can
-		// run while a peer is not serving yet, and an unbounded wait would turn a
-		// backfill choice into a hang.
 		peerCtx, cancel := context.WithTimeout(ctx, d.peerCursorTimeout)
+		if d.presence != nil {
+			holds, err := d.presence.HasVersion(peerCtx, peer, kbID, need)
+			cancel()
+			if err == nil && holds {
+				d.logger.Info("plane: backfill source selected via VersionPresence",
+					zap.String("peer", peer), zap.String("kb_id", kbID), zap.Int64("need_version", need))
+				return peer
+			}
+			continue
+		}
 		cursor, err := d.cursorQuerier.LocalVersionOf(peerCtx, peer, kbID)
 		cancel()
 		if err != nil {
@@ -278,24 +290,14 @@ func (d *LocalDataPlane) pickBackfillSource(ctx context.Context, kbID string, ne
 	return fallback
 }
 
-// pickTransferSource returns a replica whose contiguous cursor already reaches need, and
-// whether one exists. Candidates are the resolved replicas plus the caller's own default
+// pickTransferSource returns a replica holding version need, and whether one
+// exists. Candidates are the resolved replicas plus the caller's own default
 // source, which may be a replica resolveReplicas does not list.
-//
-// It deliberately has NO fallback, unlike pickBackfillSource: a full-state transfer asks
-// for the version being applied, and "the default source" is not evidence that anyone
-// holds it. When nothing does, the caller must fail rather than transfer from a replica
-// that will answer with an empty stream — on the wire, "this source has no data for that
-// version" and "that version has no data" are the same thing.
-//
-// An unwired cursorQuerier leaves the caller's source as the only one there is. That is
-// the pre-existing behaviour for a plane assembled without one, and it keeps those
-// deployments and tests working unchanged.
 func (d *LocalDataPlane) pickTransferSource(ctx context.Context, kbID string, need int64, also string) (string, bool) {
 	if !d.sourceAllowed(ctx, kbID, also) {
 		also = ""
 	}
-	if d.cursorQuerier == nil {
+	if d.presence == nil && d.cursorQuerier == nil {
 		if also == "" {
 			return "", false
 		}
@@ -316,10 +318,17 @@ func (d *LocalDataPlane) pickTransferSource(ctx context.Context, kbID string, ne
 			continue
 		}
 		seen[peer] = true
-		// Bounded for the same reason as pickBackfillSource's query: this can run
-		// while a peer is not serving yet, and an unbounded wait would turn a source
-		// choice into a hang.
 		peerCtx, cancel := context.WithTimeout(ctx, d.peerCursorTimeout)
+		if d.presence != nil {
+			holds, err := d.presence.HasVersion(peerCtx, peer, kbID, need)
+			cancel()
+			if err == nil && holds {
+				d.logger.Info("plane: full-state transfer source selected via VersionPresence",
+					zap.String("peer", peer), zap.String("kb_id", kbID), zap.Int64("need_version", need))
+				return peer, true
+			}
+			continue
+		}
 		cursor, err := d.cursorQuerier.LocalVersionOf(peerCtx, peer, kbID)
 		cancel()
 		if err != nil {
@@ -333,6 +342,50 @@ func (d *LocalDataPlane) pickTransferSource(ctx context.Context, kbID string, ne
 		}
 	}
 	return "", false
+}
+
+// PeerHoldersForVersion probes replica peers for the exact version (kbID, versionID)
+// using VersionPresence (falling back to cursorQuerier in legacy unit tests).
+// Safe only on off-apply paths (catch-up, EnsureData, FetchVersionData); never
+// call from the Raft apply path.
+func (d *LocalDataPlane) PeerHoldersForVersion(ctx context.Context, kbID string, versionID int64) ([]string, bool) {
+	if kbID == "" || versionID <= 0 {
+		return nil, false
+	}
+	var bindErr error
+	ctx, bindErr = d.bindPlacement(ctx, kbID)
+	if bindErr != nil {
+		return nil, false
+	}
+	if (d.presence == nil && d.cursorQuerier == nil) || !d.hasReplicaResolver() {
+		return nil, false
+	}
+	peers, err := d.replicaPeers(ctx, kbID)
+	if err != nil {
+		return nil, false
+	}
+	var addrs []string
+	for _, peer := range peers {
+		peerCtx, cancel := context.WithTimeout(ctx, d.peerCursorTimeout)
+		if d.presence != nil {
+			holds, probeErr := d.presence.HasVersion(peerCtx, peer, kbID, versionID)
+			cancel()
+			if probeErr == nil && holds {
+				addrs = append(addrs, peer)
+			}
+			continue
+		}
+		cursor, probeErr := d.cursorQuerier.LocalVersionOf(peerCtx, peer, kbID)
+		cancel()
+		if probeErr == nil && cursor >= versionID {
+			addrs = append(addrs, peer)
+		}
+	}
+	if len(addrs) == 0 {
+		return nil, false
+	}
+	sort.Strings(addrs)
+	return addrs, true
 }
 
 // PeerHolders asks the replicas how far they have reached for kbID, and returns the

@@ -77,6 +77,14 @@ func (d *LocalDataPlane) ensureData(ctx context.Context, kbID string, versionID 
 		return fmt.Errorf("plane: %s(%s, %d): resolve data source: %w", op, kbID, versionID, err)
 	}
 	if !ok {
+		// Off-apply path: when no holder was announced or cached (e.g., after a
+		// storage node restart in two-tier topology), probe replica peers for
+		// the exact version via VersionPresence.
+		if addrs, found := d.PeerHoldersForVersion(ctx, kbID, versionID); found {
+			addr, ok = addrs[0], true
+		}
+	}
+	if !ok {
 		return fmt.Errorf("%w: %s(%s, %d): no data source known yet "+
 			"(no replica has announced this version, and no leader is a usable data source in this topology)",
 			stratumerrors.ErrIndexNotReady, op, kbID, versionID)

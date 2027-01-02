@@ -127,19 +127,12 @@ func (h *LeaderHandler) PullVersionDiff(
 		if err := h.streamDocStore(kbID, versionID, docIDs, sink); err != nil {
 			return fmt.Errorf("sync: diff stream DocStore: %w", err)
 		}
-		chunkSet, err := h.streamChunkDocReverse(kbID, docIDs, sink)
-		if err != nil {
+		// Follower.applyEntry writes both forward and reverse ChunkDocMapper
+		// indexes atomically when applying CHUNK_DOC_REVERSE, so streaming
+		// CHUNK_DOC_FORWARD here is redundant and would amplify shared chunks
+		// across doc batches.
+		if _, err := h.streamChunkDocReverse(kbID, docIDs, sink); err != nil {
 			return fmt.Errorf("sync: diff stream ChunkDocMapper reverse: %w", err)
-		}
-		if len(chunkSet) > 0 {
-			fwdChunks := make([]string, 0, len(chunkSet))
-			for cid := range chunkSet {
-				fwdChunks = append(fwdChunks, cid)
-			}
-			sort.Strings(fwdChunks)
-			if err := h.streamChunkDocForward(kbID, fwdChunks, sink); err != nil {
-				return fmt.Errorf("sync: diff stream ChunkDocMapper forward: %w", err)
-			}
 		}
 	}
 

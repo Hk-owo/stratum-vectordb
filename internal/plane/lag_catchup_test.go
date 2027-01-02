@@ -327,3 +327,71 @@ func TestLagCatchup_SyncActiveOnCaughtUpAndAfterCatchUp(t *testing.T) {
 		t.Fatal("timed out waiting for SyncActive after catchUp on kb-2")
 	}
 }
+
+func TestLagCatchup_SetChainTailsDoesNotBlockOnSlowMissingHistory(t *testing.T) {
+	histRelease := make(chan struct{})
+	defer close(histRelease)
+	ensuredP1 := make(chan int64, 4)
+
+	lc := NewLagCatchup(LagCatchupConfig{
+		MinLagVersions:   1,
+		MaxConcurrentKBs: 2,
+		Cursor:           func() map[string]int64 { return map[string]int64{"kb-1": 10} },
+		HasVersion: func(_ context.Context, _ string, v int64) bool {
+			return v == 10
+		},
+		MissingHistory: func(ctx context.Context, _ string, _ int64) []int64 {
+			select {
+			case <-histRelease:
+				return []int64{7}
+			case <-ctx.Done():
+				return nil
+			}
+		},
+		Ensure: func(_ context.Context, _ string, versionID int64) error {
+			ensuredP1 <- versionID
+			return nil
+		},
+	})
+
+	start := time.Now()
+	lc.SetChainTails(map[string]int64{"kb-1": 10})
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("SetChainTails blocked for %s waiting on slow MissingHistory", elapsed)
+	}
+
+	// Unblock async MissingHistory and verify P1 v7 is dispatched automatically.
+	histRelease <- struct{}{}
+	select {
+	case got := <-ensuredP1:
+		if got != 7 {
+			t.Fatalf("ensured P1 version = %d, want 7", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async MissingHistory P1 dispatch")
+	}
+}
+
+func TestLagCatchup_HasVersionSkipsAlreadyCommittedTailAfterRestart(t *testing.T) {
+	ensured := make(chan int64, 4)
+	lc := NewLagCatchup(LagCatchupConfig{
+		MinLagVersions: 1,
+		// Simulated restarted node: in-memory cursor is empty, but Pebble commit
+		// store reports v10 is already committed.
+		Cursor: func() map[string]int64 { return map[string]int64{} },
+		HasVersion: func(_ context.Context, kbID string, v int64) bool {
+			return kbID == "kb-1" && v == 10
+		},
+		Ensure: func(_ context.Context, _ string, versionID int64) error {
+			ensured <- versionID
+			return nil
+		},
+	})
+
+	lc.SetChainTails(map[string]int64{"kb-1": 10})
+	select {
+	case v := <-ensured:
+		t.Fatalf("unexpected Ensure(v%d) for tail already committed on disk", v)
+	case <-time.After(150 * time.Millisecond):
+	}
+}

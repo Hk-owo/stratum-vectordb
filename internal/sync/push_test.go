@@ -17,6 +17,7 @@ import (
 
 	pb "stratum/api/proto/stratum"
 	"stratum/internal/chunkstore"
+	"stratum/internal/versiondoc"
 	"stratum/testutil"
 )
 
@@ -390,5 +391,82 @@ func TestPushRejectsIncompleteSF16BeforeCommit(t *testing.T) {
 				t.Fatalf("published incomplete version: %v %v %v", docs, adv.got(), err)
 			}
 		})
+	}
+}
+
+type stubVersionTombstones struct {
+	deletedVersions map[string]map[int64]bool
+	deletedKBs      map[string]bool
+}
+
+func (s *stubVersionTombstones) Contains(_ context.Context, kbID string, versionID int64) (bool, error) {
+	return s.deletedVersions[kbID][versionID], nil
+}
+
+func (s *stubVersionTombstones) ContainsKB(_ context.Context, kbID string) (bool, error) {
+	return s.deletedKBs[kbID], nil
+}
+
+func (s *stubVersionTombstones) Note(_ context.Context, kbID string, versionID int64, _ time.Time) error {
+	if s.deletedVersions == nil {
+		s.deletedVersions = map[string]map[int64]bool{}
+	}
+	if s.deletedVersions[kbID] == nil {
+		s.deletedVersions[kbID] = map[int64]bool{}
+	}
+	s.deletedVersions[kbID][versionID] = true
+	return nil
+}
+
+func (s *stubVersionTombstones) MarkDone(_ context.Context, _ string, _ int64, _ time.Time) error {
+	return nil
+}
+
+// TestPushHandler_EmptyVersionRespectsTombstone verifies that a 0-frame push
+// (empty document set, version identity carried via gRPC metadata) still checks
+// version and KB tombstones and does NOT write a commit marker for a deleted
+// version or deleted KB.
+func TestPushHandler_EmptyVersionRespectsTombstone(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	leader := newLeaderFixture(t)
+	if err := versiondoc.CommitVersion(ctx, leader.versionDoc, "kb-ver-gone", 5, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := versiondoc.CommitVersion(ctx, leader.versionDoc, "kb-gone", 2, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	tombs := &stubVersionTombstones{
+		deletedVersions: map[string]map[int64]bool{
+			"kb-ver-gone": {5: true},
+		},
+		deletedKBs: map[string]bool{
+			"kb-gone": true,
+		},
+	}
+	adv := &recordingAdvancer{}
+	follower, _, addr := startPushServer(t, 2, WithVersionTombstones(tombs), WithLocalVersionAdvancer(adv))
+	pusher := NewPusher(PusherConfig{Exporter: leader.handler, NodeID: 1})
+
+	// 1. Tombstoned empty version must ACK without committing.
+	if _, err := pusher.PushVersion(ctx, addr, "kb-ver-gone", 5); err != nil {
+		t.Fatalf("PushVersion(tombstoned empty version): %v", err)
+	}
+	if ok, err := versiondoc.HasCommittedVersion(ctx, follower.versionDoc, "kb-ver-gone", 5); err != nil || ok {
+		t.Fatalf("HasCommittedVersion(kb-ver-gone, 5) = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	// 2. Tombstoned KB with empty version must ACK without committing.
+	if _, err := pusher.PushVersion(ctx, addr, "kb-gone", 2); err != nil {
+		t.Fatalf("PushVersion(tombstoned KB empty version): %v", err)
+	}
+	if ok, err := versiondoc.HasCommittedVersion(ctx, follower.versionDoc, "kb-gone", 2); err != nil || ok {
+		t.Fatalf("HasCommittedVersion(kb-gone, 2) = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	if len(adv.got()) != 0 {
+		t.Fatalf("advancer recorded %v for tombstoned empty pushes, want none", adv.got())
 	}
 }

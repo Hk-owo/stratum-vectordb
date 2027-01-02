@@ -92,7 +92,15 @@ func (w *FileWAL) Compact(ctx context.Context) error {
 	defer in.Close()
 	reader := bufio.NewReader(in)
 
-	pending := make(map[string]*rawRecord)
+	type compactEntry struct {
+		rec  parsedRecord
+		raw  *rawRecord
+		drop bool
+	}
+
+	var entries []compactEntry
+	pendingBegin := make(map[string]int)
+	pendingVersionID := make(map[string]int)
 	var readOffset int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -107,63 +115,80 @@ func (w *FileWAL) Compact(ctx context.Context) error {
 		}
 		readOffset += int64(len(raw.raw))
 
+		idx := len(entries)
+		entries = append(entries, compactEntry{rec: rec, raw: raw})
+
 		switch rec.kind {
 		case recordTypeBegin:
-			if prev, ok := pending[raw.kbID]; ok {
-				if _, err := buf.Write(prev.raw); err != nil {
-					return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
+			// Mirror rebuildIndex's bidirectional pairing: in dispatch topology
+			// VERSION_ID precedes BEGIN, so pair with a waiting VERSION_ID first.
+			if vidIdx, ok := pendingVersionID[raw.kbID]; ok {
+				delete(pendingVersionID, raw.kbID)
+				vid := entries[vidIdx].rec.versionID
+				if w.committedVersions[vid] {
+					entries[vidIdx].drop = true
+					entries[idx].drop = true
+					reclaimed[vid] = true
 				}
+			} else {
+				pendingBegin[raw.kbID] = idx
 			}
-			pending[raw.kbID] = raw
 
 		case recordTypeVersionID:
-			paired := takePendingBegin(pending, rec.kbID)
-			if w.committedVersions[rec.versionID] {
-				reclaimed[rec.versionID] = true
-				break
-			}
-			if paired != nil {
-				if _, err := buf.Write(paired.raw); err != nil {
-					return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
+			if beginIdx, ok := takePendingBeginIdx(pendingBegin, rec.kbID); ok {
+				if w.committedVersions[rec.versionID] {
+					entries[beginIdx].drop = true
+					entries[idx].drop = true
+					reclaimed[rec.versionID] = true
 				}
-			}
-			if _, err := buf.Write(raw.raw); err != nil {
-				return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
+			} else if rec.kbID != "" {
+				// Wait for a following BEGIN (dispatch order) before deciding
+				// whether this VERSION_ID is unpaired.
+				if prevIdx, exists := pendingVersionID[rec.kbID]; exists {
+					if w.committedVersions[entries[prevIdx].rec.versionID] {
+						entries[prevIdx].drop = true
+						reclaimed[entries[prevIdx].rec.versionID] = true
+					}
+				}
+				pendingVersionID[rec.kbID] = idx
+			} else if w.committedVersions[rec.versionID] {
+				entries[idx].drop = true
+				reclaimed[rec.versionID] = true
 			}
 
 		case recordTypeCommit:
 			if w.committedVersions[rec.versionID] {
+				entries[idx].drop = true
 				reclaimed[rec.versionID] = true
-				break
-			}
-			if _, err := buf.Write(raw.raw); err != nil {
-				return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
 			}
 
 		case recordTypeDeleteMark, recordTypeDeleteComplete:
 			if w.deleteCompleted[rec.kbID] {
-				break
-			}
-			if _, err := buf.Write(raw.raw); err != nil {
-				return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
+				entries[idx].drop = true
 			}
 
 		case recordTypeVersionDeleteMark, recordTypeVersionDeleteComplete:
 			if w.versionDeleteDone[rec.versionID] {
-				break
-			}
-			if _, err := buf.Write(raw.raw); err != nil {
-				return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
-			}
-
-		default:
-			if _, err := buf.Write(raw.raw); err != nil {
-				return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
+				entries[idx].drop = true
 			}
 		}
 	}
-	for _, p := range pending {
-		if _, err := buf.Write(p.raw); err != nil {
+
+	// Any remaining unpaired VERSION_ID that is already committed can be dropped.
+	for _, vidIdx := range pendingVersionID {
+		vid := entries[vidIdx].rec.versionID
+		if w.committedVersions[vid] {
+			entries[vidIdx].drop = true
+			reclaimed[vid] = true
+		}
+	}
+
+	// Pass 2: write all surviving records verbatim in original log order.
+	for _, e := range entries {
+		if e.drop {
+			continue
+		}
+		if _, err := buf.Write(e.raw.raw); err != nil {
 			return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
 		}
 	}
@@ -445,30 +470,24 @@ type rawRecord struct {
 // readRawRecord reads one framed record and returns it decoded alongside its raw
 // bytes. readRecord cannot be reused here because it discards the bytes, and
 // compaction must not re-encode a payload it did not author.
-// takePendingBegin returns (and removes) the BEGIN record a VERSION_ID belongs to,
-// pairing by knowledge base.
-//
-// A VERSION_ID written since M7 carries its kbID, so the pairing is exact. One
-// written before that carries only the version id, and those came from a
-// serialized write path — "the single unpaired BEGIN" was unambiguous then, so that
-// remains the fallback for them. Anything ambiguous returns nil on purpose: the
-// caller then keeps the records as they are, which is the direction that costs
-// nothing (a version whose pairing is lost reads as MISSING to ChangesInRange, and a
-// lagging peer falls back to a full-state transfer).
-func takePendingBegin(pending map[string]*rawRecord, kbID string) *rawRecord {
+// takePendingBeginIdx returns (and removes) the index of the BEGIN record a
+// VERSION_ID belongs to, pairing by knowledge base.
+func takePendingBeginIdx(pending map[string]int, kbID string) (int, bool) {
 	if kbID != "" {
-		paired := pending[kbID]
-		delete(pending, kbID)
-		return paired
+		idx, ok := pending[kbID]
+		if ok {
+			delete(pending, kbID)
+		}
+		return idx, ok
 	}
 	if len(pending) != 1 {
-		return nil
+		return 0, false
 	}
-	for kb, paired := range pending {
+	for kb, idx := range pending {
 		delete(pending, kb)
-		return paired
+		return idx, true
 	}
-	return nil
+	return 0, false
 }
 
 // readRawRecord is readRecord for the rewrite paths: the same framing, the same

@@ -73,23 +73,41 @@ func newCatchupScheduler(wrrRatio int, agingThreshold time.Duration) *catchupSch
 	}
 }
 
-// UpdateKB refreshes the pending P0 (targetVersion > 0 if missing) and P1
-// (missingHistory, sorted descending automatically) tasks for kbID.
+// UpdateKB refreshes both P0 and P1 pending tasks for kbID.
 func (s *catchupScheduler) UpdateKB(kbID string, targetVersion int64, missingHistory []int64, now time.Time) {
+	s.UpdateP0(kbID, targetVersion)
+	s.UpdateP1(kbID, missingHistory, now)
+}
+
+// UpdateP0 refreshes only the pending P0 target for kbID without disturbing
+// existing P1 history queues or their aging timestamps.
+func (s *catchupScheduler) UpdateP0(kbID string, targetVersion int64) {
 	if kbID == "" {
 		return
 	}
-	if !s.kbPresent[kbID] && (targetVersion > 0 || len(missingHistory) > 0) {
+	if !s.kbPresent[kbID] && targetVersion > 0 {
 		s.kbPresent[kbID] = true
 		s.kbOrder = append(s.kbOrder, kbID)
 	}
-
 	if targetVersion > 0 {
 		s.p0Pending[kbID] = targetVersion
 	} else {
 		delete(s.p0Pending, kbID)
 	}
+}
 
+// UpdateP1 refreshes only the pending P1 historical versions for kbID,
+// preserving existing p1FirstSeen timestamps for versions that remain missing.
+func (s *catchupScheduler) UpdateP1(kbID string, missingHistory []int64, now time.Time) {
+	if kbID == "" {
+		return
+	}
+	if !s.kbPresent[kbID] && len(missingHistory) > 0 {
+		s.kbPresent[kbID] = true
+		s.kbOrder = append(s.kbOrder, kbID)
+	}
+
+	targetVersion := s.p0Pending[kbID]
 	liveP1 := make(map[int64]struct{}, len(missingHistory))
 	var cleaned []int64
 	for _, v := range missingHistory {
@@ -149,23 +167,17 @@ func (s *catchupScheduler) Complete(kbID string, versionID int64) {
 // Next selects the next task to dispatch whose KB is not currently inFlight.
 //
 // Selection order:
-//  1. Aged P1 task (waiting >= agingThreshold), promoted to P0.
-//  2. WRR quota P1 task when p0Streak >= wrrRatio.
-//  3. P0 task (round-robin across KBs).
-//  4. Fallback P1 task (round-robin across KBs).
+//  1. WRR quota P1 task when p0Streak >= wrrRatio.
+//  2. High-priority lane (round-robin across KBs): for the next idle KB in
+//     kbOrder, pick its oldest aged P1 (promoted to P0) or its normal P0, so
+//     aged P1s on one KB cannot starve another KB's fresh P0.
+//  3. Fallback P1 task (round-robin across KBs).
 func (s *catchupScheduler) Next(now time.Time, inFlight func(kbID string) bool) (catchupTask, bool) {
 	if len(s.kbOrder) == 0 {
 		return catchupTask{}, false
 	}
 
-	// 1. Aging promotion: pick the oldest aged P1 version among idle KBs.
-	if task, idx, ok := s.pickAgedP1(now, inFlight); ok {
-		s.rotateKB(idx)
-		s.p0Streak = 0
-		return task, true
-	}
-
-	// 2. WRR quota: guarantee P1 makes progress after wrrRatio consecutive P0s.
+	// 1. WRR quota: guarantee P1 makes progress after wrrRatio consecutive P0s.
 	if s.p0Streak >= s.wrrRatio {
 		if task, idx, ok := s.pickP1(inFlight); ok {
 			s.rotateKB(idx)
@@ -174,14 +186,18 @@ func (s *catchupScheduler) Next(now time.Time, inFlight func(kbID string) bool) 
 		}
 	}
 
-	// 3. Normal P0 dispatch.
-	if task, idx, ok := s.pickP0(inFlight); ok {
+	// 2. High-priority dispatch (fair round-robin across KBs for P0 & aged P1).
+	if task, idx, ok := s.pickHighPriority(now, inFlight); ok {
 		s.rotateKB(idx)
-		s.p0Streak++
+		if task.Aged {
+			s.p0Streak = 0
+		} else {
+			s.p0Streak++
+		}
 		return task, true
 	}
 
-	// 4. Fallback P1 dispatch when no P0 is runnable.
+	// 3. Fallback P1 dispatch when no P0 or aged P1 is runnable.
 	if task, idx, ok := s.pickP1(inFlight); ok {
 		s.rotateKB(idx)
 		s.p0Streak = 0
@@ -191,42 +207,36 @@ func (s *catchupScheduler) Next(now time.Time, inFlight func(kbID string) bool) 
 	return catchupTask{}, false
 }
 
-func (s *catchupScheduler) pickAgedP1(now time.Time, inFlight func(string) bool) (catchupTask, int, bool) {
-	bestIdx := -1
+func (s *catchupScheduler) oldestAgedP1ForKB(kbID string, now time.Time) (int64, bool) {
 	var bestVersion int64
 	var oldest time.Time
-
-	for idx, kbID := range s.kbOrder {
-		if inFlight != nil && inFlight(kbID) {
+	found := false
+	for _, v := range s.p1Pending[kbID] {
+		seenAt, ok := s.p1FirstSeen[kbVersionKey{kbID: kbID, versionID: v}]
+		if !ok || now.Sub(seenAt) < s.agingThreshold {
 			continue
 		}
-		for _, v := range s.p1Pending[kbID] {
-			seenAt, ok := s.p1FirstSeen[kbVersionKey{kbID: kbID, versionID: v}]
-			if !ok || now.Sub(seenAt) < s.agingThreshold {
-				continue
-			}
-			if bestIdx < 0 || seenAt.Before(oldest) {
-				bestIdx = idx
-				bestVersion = v
-				oldest = seenAt
-			}
+		if !found || seenAt.Before(oldest) {
+			found = true
+			bestVersion = v
+			oldest = seenAt
 		}
 	}
-	if bestIdx < 0 {
-		return catchupTask{}, -1, false
-	}
-	return catchupTask{
-		KBID:      s.kbOrder[bestIdx],
-		VersionID: bestVersion,
-		Priority:  catchupPriorityP0,
-		Aged:      true,
-	}, bestIdx, true
+	return bestVersion, found
 }
 
-func (s *catchupScheduler) pickP0(inFlight func(string) bool) (catchupTask, int, bool) {
+func (s *catchupScheduler) pickHighPriority(now time.Time, inFlight func(string) bool) (catchupTask, int, bool) {
 	for idx, kbID := range s.kbOrder {
 		if inFlight != nil && inFlight(kbID) {
 			continue
+		}
+		if v, ok := s.oldestAgedP1ForKB(kbID, now); ok {
+			return catchupTask{
+				KBID:      kbID,
+				VersionID: v,
+				Priority:  catchupPriorityP0,
+				Aged:      true,
+			}, idx, true
 		}
 		if v := s.p0Pending[kbID]; v > 0 {
 			return catchupTask{KBID: kbID, VersionID: v, Priority: catchupPriorityP0}, idx, true

@@ -133,3 +133,57 @@ func TestFileWAL_CompactHighFrequencyRollover(t *testing.T) {
 		}
 	}
 }
+
+// TestFileWAL_CompactDispatchOrderVersionIDBeforeBegin pins the dispatch
+// topology record order (VERSION_ID -> BEGIN -> COMMIT): compacting a committed
+// v1 must drop v1's VERSION_ID, BEGIN, and COMMIT together without letting v1's
+// BEGIN bleed into a subsequent uncommitted v2.
+func TestFileWAL_CompactDispatchOrderVersionIDBeforeBegin(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "dispatch-order.wal")
+	w := mustOpenFileWAL(t, path)
+
+	// v1 committed in dispatch order: VERSION_ID -> BEGIN -> COMMIT.
+	if err := w.WriteVersionID(ctx, "kb-1", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.WriteBegin(ctx, "kb-1", 0, changesFixture("doc-v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.WriteCommit(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	// v2 uncommitted in dispatch order: VERSION_ID -> BEGIN (no COMMIT).
+	if err := w.WriteVersionID(ctx, "kb-1", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.WriteBegin(ctx, "kb-1", 1, changesFixture("doc-v2")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := w.Compact(ctx); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened := mustOpenFileWAL(t, path)
+	defer mustCloseFileWAL(t, reopened)
+
+	recs, err := reopened.Recover(ctx)
+	if err != nil {
+		t.Fatalf("Recover after Compact: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("Recover returned %d records (%+v), want 1 uncommitted v2", len(recs), recs)
+	}
+	got := recs[0]
+	if got.KBID != "kb-1" || got.VersionID != 2 || got.ParentVersionID != 1 {
+		t.Fatalf("recovered record = %+v, want kb-1 v2 parent=1", got)
+	}
+	if len(got.Changes) != 1 || got.Changes[0].DocID != "doc-v2" {
+		t.Fatalf("recovered changes = %+v, want [doc-v2] (v1 BEGIN bled into v2!)", got.Changes)
+	}
+}

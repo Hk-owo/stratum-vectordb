@@ -58,6 +58,11 @@ type LagCatchup struct {
 	// syncingActive tracks in-flight background active-artifact pre-staging per KB.
 	syncingActive map[string]bool
 
+	// histRefreshing / histInFlight bound and deduplicate asynchronous
+	// MissingHistory RPCs so SetChainTails never performs network IO under mu.
+	histRefreshing map[string]bool
+	histInFlight   int
+
 	// sched provides starvation-free P0/P1 scheduling (WRR + Aging + round-robin KBs).
 	sched *catchupScheduler
 }
@@ -126,6 +131,16 @@ type LagCatchupConfig struct {
 	// until Ensure returns, because that lookup runs on the Raft apply path and cannot
 	// ask for itself. Optional.
 	FindHolders func(ctx context.Context, kbID string)
+
+	// FindHoldersForVersion probes peers for the exact target version via
+	// VersionPresence and populates the holders cache. When set, catch-up
+	// prefers it over FindHolders. Optional.
+	FindHoldersForVersion func(ctx context.Context, kbID string, versionID int64)
+
+	// HasVersion optionally checks durable local commit state for (kbID, versionID).
+	// When set, SetChainTails avoids re-dispatching tails already committed on disk
+	// after a restart even while the in-memory cursor is still 0.
+	HasVersion func(ctx context.Context, kbID string, versionID int64) bool
 
 	// NodeState is the node state machine, which OWNS the catch-up set
 	// (docs/已实施/storage-node-state-machine-plan.md §3.3). Optional: a catch-up built
@@ -258,13 +273,15 @@ func (l *LagCatchup) SetChainTails(tails map[string]int64) {
 	}
 	sort.Strings(kbIDs)
 
+	maxHist := max(maxKBs, 2)
 	for _, kbID := range kbIDs {
 		tail := tails[kbID]
 		if tail <= 0 {
 			continue
 		}
 		var p0Target int64
-		if cursor[kbID]+l.lagThreshold() <= tail {
+		alreadyHeld := l.cfg.HasVersion != nil && l.cfg.HasVersion(context.Background(), kbID, tail)
+		if !alreadyHeld && cursor[kbID]+l.lagThreshold() <= tail {
 			p0Target = tail
 		} else if l.cfg.SyncActive != nil && !l.syncingActive[kbID] && len(l.syncingActive) < maxKBs {
 			if l.syncingActive == nil {
@@ -273,15 +290,28 @@ func (l *LagCatchup) SetChainTails(tails map[string]int64) {
 			l.syncingActive[kbID] = true
 			go l.runSyncActive(kbID)
 		}
-		var missingHist []int64
-		if l.cfg.MissingHistory != nil && !l.cfg.NodeState.IsCatchingUp(kbID) {
-			histCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			missingHist = l.cfg.MissingHistory(histCtx, kbID, tail)
-			cancel()
+		// Update P0 only so P1 queues and aging timestamps are preserved across
+		// heartbeats until an asynchronous MissingHistory refresh completes.
+		l.sched.UpdateP0(kbID, p0Target)
+
+		if l.cfg.MissingHistory != nil && !l.cfg.NodeState.IsCatchingUp(kbID) && !l.histRefreshing[kbID] && l.histInFlight < maxHist {
+			if l.histRefreshing == nil {
+				l.histRefreshing = make(map[string]bool)
+			}
+			l.histRefreshing[kbID] = true
+			l.histInFlight++
+			go l.refreshMissingHistory(kbID, tail, maxKBs)
 		}
-		l.sched.UpdateKB(kbID, p0Target, missingHist, now)
 	}
 
+	started := l.dispatchLocked(now, maxKBs)
+	if started == 0 {
+		l.cfg.Logger.Debug("plane: lag catch-up: nothing behind the chain tail",
+			zap.Int("tails_received", len(tails)))
+	}
+}
+
+func (l *LagCatchup) dispatchLocked(now time.Time, maxKBs int) int {
 	started := 0
 	for l.cfg.NodeState.CatchingUpCount() < maxKBs {
 		task, ok := l.sched.Next(now, l.cfg.NodeState.IsCatchingUp)
@@ -292,10 +322,21 @@ func (l *LagCatchup) SetChainTails(tails map[string]int64) {
 		started++
 		go l.catchUp(task.KBID, task.VersionID)
 	}
-	if started == 0 {
-		l.cfg.Logger.Debug("plane: lag catch-up: nothing behind the chain tail",
-			zap.Int("tails_received", len(tails)))
-	}
+	return started
+}
+
+func (l *LagCatchup) refreshMissingHistory(kbID string, tail int64, maxKBs int) {
+	histCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	missingHist := l.cfg.MissingHistory(histCtx, kbID, tail)
+	cancel()
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.histRefreshing, kbID)
+	l.histInFlight--
+	now := l.cfg.now()
+	l.sched.UpdateP1(kbID, missingHist, now)
+	l.dispatchLocked(now, maxKBs)
 }
 
 // lagThreshold is the smallest gap that counts as left behind. With the default of 1
@@ -325,7 +366,10 @@ func (l *LagCatchup) catchUp(kbID string, target int64) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), l.cfg.Timeout)
 	defer cancel()
-	if l.cfg.FindHolders != nil {
+	if l.cfg.FindHoldersForVersion != nil {
+		l.cfg.FindHoldersForVersion(ctx, kbID, target)
+		go l.refreshHoldersForVersion(ctx, kbID, target)
+	} else if l.cfg.FindHolders != nil {
 		l.cfg.FindHolders(ctx, kbID)
 		go l.refreshHolders(ctx, kbID)
 	}
@@ -340,6 +384,19 @@ func (l *LagCatchup) catchUp(kbID string, target int64) {
 		if err := l.cfg.SyncActive(ctx, kbID); err != nil {
 			l.cfg.Logger.Debug("plane: active artifact sync after catch-up skipped/failed",
 				zap.String("kb_id", kbID), zap.Error(err))
+		}
+	}
+}
+
+func (l *LagCatchup) refreshHoldersForVersion(ctx context.Context, kbID string, versionID int64) {
+	ticker := time.NewTicker(l.cfg.HoldersRefreshInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			l.cfg.FindHoldersForVersion(ctx, kbID, versionID)
 		}
 	}
 }

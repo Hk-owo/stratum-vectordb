@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"sync"
 	"testing"
 )
 
@@ -266,6 +267,119 @@ func TestCommitStore_StatefulPropertyModel(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// TestCommitStore_CacheConcurrencyAndReopenConsistency hammers the in-memory
+// commit marker cache with concurrent writers (CommitVersion, DeleteByVersion,
+// DeleteByKB) and readers (HasCommittedVersion, MaxCommittedVersion,
+// ListCommittedVersions), then verifies the final cached view matches a fresh
+// reopen from PebbleDB byte-for-byte.
+func TestCommitStore_CacheConcurrencyAndReopenConsistency(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "vdl-cache-race")
+	db, err := NewPebbleVersionDocList(dir)
+	if err != nil {
+		t.Fatalf("NewPebbleVersionDocList: %v", err)
+	}
+
+	kbs := []string{"kb-1", "kb-2", "kb-3"}
+	var wg sync.WaitGroup
+
+	// Concurrent writers.
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 1; i <= 40; i++ {
+				kb := kbs[(worker+i)%len(kbs)]
+				v := int64((worker*10+i)%15 + 1)
+				switch i % 7 {
+				case 0:
+					if err := db.DeleteByVersion(ctx, kb, v); err != nil {
+						t.Errorf("DeleteByVersion(%s,%d): %v", kb, v, err)
+					}
+				case 6:
+					if worker == 0 && i == 20 {
+						if err := db.DeleteByKB(ctx, "kb-3"); err != nil {
+							t.Errorf("DeleteByKB(kb-3): %v", err)
+						}
+					} else if err := db.CommitVersion(ctx, kb, v, nil); err != nil {
+						t.Errorf("CommitVersion(%s,%d,nil): %v", kb, v, err)
+					}
+				default:
+					if err := db.CommitVersion(ctx, kb, v, []string{"d1", "d2"}); err != nil {
+						t.Errorf("CommitVersion(%s,%d): %v", kb, v, err)
+					}
+				}
+			}
+		}(w)
+	}
+
+	// Concurrent readers hitting the in-memory commit cache.
+	for r := 0; r < 6; r++ {
+		wg.Add(1)
+		go func(reader int) {
+			defer wg.Done()
+			for i := 0; i < 120; i++ {
+				kb := kbs[(reader+i)%len(kbs)]
+				v := int64(i%15 + 1)
+				if _, err := db.HasCommittedVersion(ctx, kb, v); err != nil {
+					t.Errorf("HasCommittedVersion(%s,%d): %v", kb, v, err)
+				}
+				if _, err := db.MaxCommittedVersion(ctx, kb); err != nil {
+					t.Errorf("MaxCommittedVersion(%s): %v", kb, err)
+				}
+				if _, err := db.ListCommittedVersions(ctx, kb); err != nil {
+					t.Errorf("ListCommittedVersions(%s): %v", kb, err)
+				}
+			}
+		}(r)
+	}
+	wg.Wait()
+
+	// Snapshot cached view before closing.
+	cachedVersions := make(map[string][]int64, len(kbs))
+	cachedMax := make(map[string]int64, len(kbs))
+	for _, kb := range kbs {
+		vs, err := db.ListCommittedVersions(ctx, kb)
+		if err != nil {
+			t.Fatalf("ListCommittedVersions(%s) before close: %v", kb, err)
+		}
+		mx, err := db.MaxCommittedVersion(ctx, kb)
+		if err != nil {
+			t.Fatalf("MaxCommittedVersion(%s) before close: %v", kb, err)
+		}
+		cachedVersions[kb] = vs
+		cachedMax[kb] = mx
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen from disk and verify exact equivalence with the pre-close cached view.
+	reopened, err := NewPebbleVersionDocList(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	for _, kb := range kbs {
+		gotVS, err := reopened.ListCommittedVersions(ctx, kb)
+		if err != nil {
+			t.Fatalf("reopened ListCommittedVersions(%s): %v", kb, err)
+		}
+		gotMax, err := reopened.MaxCommittedVersion(ctx, kb)
+		if err != nil {
+			t.Fatalf("reopened MaxCommittedVersion(%s): %v", kb, err)
+		}
+		if !reflect.DeepEqual(gotVS, cachedVersions[kb]) {
+			t.Fatalf("kb %s: cached versions %v != disk versions %v", kb, cachedVersions[kb], gotVS)
+		}
+		if gotMax != cachedMax[kb] {
+			t.Fatalf("kb %s: cached max %d != disk max %d", kb, cachedMax[kb], gotMax)
 		}
 	}
 }

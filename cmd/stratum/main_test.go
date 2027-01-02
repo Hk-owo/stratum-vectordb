@@ -460,6 +460,7 @@ func (r *reconcileRaftNode) ProposeMarkVersionDataDurable(_ context.Context, ver
 }
 
 func (r *reconcileRaftNode) ProposeUpdateVersionSummary(_ context.Context, versionID int64, docIDSetHash string) error {
+	r.durableMarked = append(r.durableMarked, versionID)
 	return nil
 }
 func (r *reconcileRaftNode) ProposeRollback(_ context.Context, kbID string, targetVersionID int64) error {
@@ -518,7 +519,7 @@ func TestReconcileIndexStatus(t *testing.T) {
 	dp := plane.NewLocalDataPlane(plane.LocalDataPlaneConfig{IndexManager: im})
 	cp := plane.NewLocalControlPlane(rn)
 	durable := reconcileIndexStatus(ctx, logger, dp, cp, rn, 0)
-	reportEpoch(ctx, logger, dp, cp, durable)
+	reportEpoch(ctx, logger, dp, cp, rn, durable)
 
 	if len(durable) != 2 || durable[0].VersionID != 1 || durable[1].VersionID != 2 {
 		t.Errorf("durable = %+v, want versions 1 and 2", durable)
@@ -568,7 +569,7 @@ func TestReconcileIndexStatus_ReadsTheCursorBackBeforeAnythingElse(t *testing.T)
 	cp := plane.NewLocalControlPlane(rn)
 
 	durable := reconcileIndexStatus(ctx, logger, dp, cp, rn, 0)
-	reportEpoch(ctx, logger, dp, cp, durable)
+	reportEpoch(ctx, logger, dp, cp, rn, durable)
 
 	if !dp.HasCommittedVersion(ctx, kbID, 3) {
 		t.Fatalf("HasCommittedVersion(v3) = false after startup reconcile, want true")
@@ -609,12 +610,77 @@ func TestReportEpoch_ChecksQuorumForPendingOnlyKBWithRecoveredCursor(t *testing.
 		t.Fatalf("ReconcileIndexes returned %v for PENDING-only KB, want empty", durable)
 	}
 
-	skipped := reportEpoch(ctx, logger, dp, cp, durable)
+	skipped := reportEpoch(ctx, logger, dp, cp, rn, durable)
 	if skipped != 0 {
 		t.Fatalf("reportEpoch skipped = %d, want 0", skipped)
 	}
 	if len(rn.durableMarked) != 1 || rn.durableMarked[0] != 1 {
 		t.Fatalf("ReportEpoch marked data durable = %v, want [1]", rn.durableMarked)
+	}
+}
+
+type staticPresenceStub struct {
+	has map[string]bool
+	err error
+}
+
+func (s staticPresenceStub) HasVersion(_ context.Context, peerAddr, _ string, _ int64) (bool, error) {
+	if s.err != nil {
+		return false, s.err
+	}
+	return s.has[peerAddr], nil
+}
+
+// TestReportEpoch_PromotesPendingViaVersionPresenceWithoutCursorQuerier pins
+// production startup recovery after removing CursorQuerier: a restarted storage
+// node with empty in-memory DataVersionsSnapshot discovers locally committed
+// DATA_PENDING versions via CommitStore and promotes them to DATA_DURABLE once
+// VersionPresence confirms quorum.
+func TestReportEpoch_PromotesPendingViaVersionPresenceWithoutCursorQuerier(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+
+	const kbID = "kb-pending-presence"
+	rn := &reconcileRaftNode{
+		kbs: []types.KnowledgeBaseMeta{{KBID: kbID, ActiveVersionID: 0}},
+		versions: map[string][]types.VersionMeta{
+			kbID: {
+				{VersionID: 3, KBID: kbID, DataStatus: types.DataStatusPending},
+			},
+		},
+	}
+	vdl := versiondoc.NewMockVersionDocList()
+	if err := vdl.CommitVersion(ctx, kbID, 3, []string{"doc-1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Peer unreachable during boot -> skippedCount > 0 so startup retry continues.
+	dpBooting := plane.NewLocalDataPlane(plane.LocalDataPlaneConfig{
+		LocalVersions:   vdl,
+		ResolveReplicas: func(context.Context) ([]string, error) { return []string{"peer-2:9000"}, nil },
+		ReplicaCount:    2,
+		Presence:        staticPresenceStub{err: context.DeadlineExceeded},
+	})
+	cp := plane.NewLocalControlPlane(rn)
+	if skipped := reportEpoch(ctx, logger, dpBooting, cp, rn, nil); skipped == 0 {
+		t.Fatalf("reportEpoch while peer unreachable: skipped = 0, want > 0 to keep retrying")
+	}
+	if len(rn.durableMarked) != 0 {
+		t.Fatalf("durableMarked while peer unreachable = %v, want empty", rn.durableMarked)
+	}
+
+	// 2. Peer comes up and confirms v3 -> promoted to DATA_DURABLE, skipped = 0.
+	dpReady := plane.NewLocalDataPlane(plane.LocalDataPlaneConfig{
+		LocalVersions:   vdl,
+		ResolveReplicas: func(context.Context) ([]string, error) { return []string{"peer-2:9000"}, nil },
+		ReplicaCount:    2,
+		Presence:        staticPresenceStub{has: map[string]bool{"peer-2:9000": true}},
+	})
+	if skipped := reportEpoch(ctx, logger, dpReady, cp, rn, nil); skipped != 0 {
+		t.Fatalf("reportEpoch with quorum: skipped = %d, want 0", skipped)
+	}
+	if len(rn.durableMarked) != 1 || rn.durableMarked[0] != 3 {
+		t.Fatalf("durableMarked = %v, want [3]", rn.durableMarked)
 	}
 }
 

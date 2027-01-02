@@ -137,38 +137,32 @@ func (c *WriteCoordinatorImpl) writeVersionStorage(ctx context.Context, kbID str
 		return nil, err
 	}
 
-	// Step 4: VersionDocList.Write — compute the full document set for
-	// the new version from the parent's set + this version's changes.
-	stepStart = time.Now()
-	docIDs, err := c.writeVersionDocList(ctx, kbID, parentVersionID, versionID, changes)
-	st.docList = time.Since(stepStart)
-	if err != nil {
-		return nil, err
-	}
-
-	// Last step before returning: the durability barrier for step 3's chunk
-	// writes, which the caller's WAL COMMIT is about to vouch for.
+	// Step 4: Durability barrier for step 3's chunk writes MUST precede both
+	// versiondoc.CommitVersion (whose commit marker vouches for local version
+	// completeness on Query / VersionPresence) and the caller's WAL COMMIT.
 	//
-	// The ordering is the whole point. COMMIT is fsynced, and it is the record
-	// that says "this version's data has landed" — recovery reads a present
-	// COMMIT as proof that no replay is needed. The vecstore writes that step 3
-	// issued are sync=false (one fsync per chunk would dominate the write), so
-	// without this call a power loss can keep the COMMIT and drop the vectors it
-	// vouches for. That loss is silent and permanent: chunk vectors are the only
-	// copy (the Go side stores none) and nothing reconciles a mapping that points
-	// at a vector that is no longer there. One FlushWAL covers the version's whole
-	// chunk set, so the cost is a single fsync amortised over every chunk in it.
-	//
-	// Failing here fails the write before the COMMIT is written, which is the safe
-	// direction: the version's VERSION_ID-without-COMMIT record makes it
-	// replayable, and the replay rewrites the chunks idempotently. Reporting
-	// success instead would be the same lie as committing unflushed data.
+	// The vecstore writes that step 3 issued are sync=false (one fsync per chunk
+	// would dominate the write), so without flushing before CommitVersion and
+	// WAL COMMIT a power loss or flush failure could leave a durable commit
+	// marker pointing at vectors that never reached disk. Failing here aborts
+	// before either CommitVersion or WAL COMMIT is written, leaving the version
+	// safely uncommitted and replayable.
 	if c.cfg.ChunkStore != nil {
 		flushStart := time.Now()
 		if err := c.cfg.ChunkStore.FlushWAL(ctx); err != nil {
 			return nil, fmt.Errorf("coordinator: ChunkStore.FlushWAL for %s v%d: %w", kbID, versionID, err)
 		}
 		st.flush = time.Since(flushStart)
+	}
+
+	// Step 5: VersionDocList.CommitVersion — compute and atomically commit the
+	// full document set + commit marker for the new version strictly after the
+	// chunk vectors are durable.
+	stepStart = time.Now()
+	docIDs, err := c.writeVersionDocList(ctx, kbID, parentVersionID, versionID, changes)
+	st.docList = time.Since(stepStart)
+	if err != nil {
+		return nil, err
 	}
 
 	return docIDs, nil

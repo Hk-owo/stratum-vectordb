@@ -518,31 +518,54 @@ func (f *Follower) pullVersionByDiff(ctx context.Context, client pb.DataSyncServ
 		return f.flushAndCommitVersionDocList(ctx, kbID, versionID, nil)
 	}
 
+	verifiedChunks := make(map[string]struct{}, len(chunkIDs))
+	plannedMissing := make(map[string]struct{})
 	missingChunks := make([]string, 0, len(chunkIDs))
-	for _, cid := range chunkIDs {
+	queueIfMissing := func(cid string) {
+		if cid == "" {
+			return
+		}
+		if _, ok := verifiedChunks[cid]; ok {
+			return
+		}
+		if _, ok := plannedMissing[cid]; ok {
+			return
+		}
 		// Shade black BEFORE checking Exists so a concurrent tri-color GC pass
 		// cannot reclaim a chunk that Exists reports as already present.
 		f.gcBarrier.MarkChunk(kbID, cid)
 		if f.chunkStore != nil {
 			exists, err := f.chunkStore.Exists(ctx, kbID, cid)
 			if err == nil && exists {
-				continue
+				verifiedChunks[cid] = struct{}{}
+				return
 			}
 		}
+		plannedMissing[cid] = struct{}{}
 		missingChunks = append(missingChunks, cid)
 	}
+	for _, cid := range chunkIDs {
+		queueIfMissing(cid)
+	}
 
-	// Fetch missing docs and missing chunks in bounded batches to stay well
-	// under gRPC message size limits for very large versions.
+	// Fetch missing docs first and collect every chunk ID referenced by the
+	// streamed ChunkDocMapper entries. A concurrent UPDATE on the source
+	// between PullVersionManifest and PullVersionDiff can attach a new chunk to
+	// a doc in this version; folding discovered chunk IDs into missingChunks
+	// closes that TOCTOU window before we fetch vectors and commit.
+	discoveredChunks := make(map[string]struct{})
 	for i := 0; i < len(docIDs); i += diffBatchSize {
 		end := min(i+diffBatchSize, len(docIDs))
-		if err := f.pullDiffBatch(ctx, client, kbID, versionID, docIDs[i:end], nil); err != nil {
+		if err := f.pullDiffBatch(ctx, client, kbID, versionID, docIDs[i:end], nil, discoveredChunks); err != nil {
 			return err
 		}
 	}
+	for cid := range discoveredChunks {
+		queueIfMissing(cid)
+	}
 	for i := 0; i < len(missingChunks); i += diffBatchSize {
 		end := min(i+diffBatchSize, len(missingChunks))
-		if err := f.pullDiffBatch(ctx, client, kbID, versionID, nil, missingChunks[i:end]); err != nil {
+		if err := f.pullDiffBatch(ctx, client, kbID, versionID, nil, missingChunks[i:end], nil); err != nil {
 			return err
 		}
 	}
@@ -557,6 +580,7 @@ func (f *Follower) pullDiffBatch(
 	versionID int64,
 	docIDs []string,
 	chunkIDs []string,
+	discoveredChunks map[string]struct{},
 ) error {
 	stream, err := client.PullVersionDiff(ctx, &pb.PullVersionDiffRequest{
 		KnowledgeBaseId: kbID,
@@ -596,6 +620,10 @@ func (f *Follower) pullDiffBatch(
 			delete(needChunks, entry.GetChunkId())
 		case pb.SyncEntryType_SYNC_ENTRY_TYPE_DOC_STORE:
 			delete(needDocs, entry.GetDocId())
+		case pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_DOC_REVERSE, pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_DOC_FORWARD:
+			if discoveredChunks != nil && entry.GetChunkId() != "" {
+				discoveredChunks[entry.GetChunkId()] = struct{}{}
+			}
 		}
 		if err := f.applyEntry(ctx, entry); err != nil {
 			return fmt.Errorf("sync: apply diff %s entry: %w", entry.GetEntryType(), err)

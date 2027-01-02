@@ -404,3 +404,69 @@ func (d *LocalDataPlane) SafeDurableVersion(ctx context.Context, kbID string) (i
 	sort.Slice(reports, func(i, j int) bool { return reports[i] > reports[j] })
 	return reports[quorum-1], true, nil
 }
+
+// ConfirmVersionQuorum checks whether a quorum of replicas holds the exact
+// version (kbID, versionID), assuming this node itself has committed it locally.
+// Used during startup recovery to promote DATA_PENDING versions to DATA_DURABLE
+// without relying on a contiguous cursor.
+//
+// Returns (true, nil) if quorum holds the version, (false, nil) if a quorum of
+// replicas answered and fewer than quorum hold it, or (false, err) when peers
+// were unreachable so quorum could not yet be determined (caller should retry).
+func (d *LocalDataPlane) ConfirmVersionQuorum(ctx context.Context, kbID string, versionID int64) (bool, error) {
+	var bindErr error
+	ctx, bindErr = d.bindPlacement(ctx, kbID)
+	if bindErr != nil {
+		return false, bindErr
+	}
+	if !d.HasCommittedVersion(ctx, kbID, versionID) {
+		return false, nil
+	}
+	if !d.hasReplicaResolver() {
+		// Single-node deployment: local commit is quorum.
+		return true, nil
+	}
+	peers, err := d.replicaPeers(ctx, kbID)
+	if err != nil {
+		return false, fmt.Errorf("plane: ConfirmVersionQuorum: resolve replicas: %w", err)
+	}
+	if len(peers) == 0 {
+		return true, nil
+	}
+	if d.presence == nil {
+		return false, nil
+	}
+
+	quorum := QuorumSize(len(peers) + 1)
+	holders := 1
+	answered := 1
+	for _, peer := range peers {
+		peerCtx, cancel := context.WithTimeout(ctx, d.peerCursorTimeout)
+		holds, probeErr := d.presence.HasVersion(peerCtx, peer, kbID, versionID)
+		cancel()
+		if probeErr != nil {
+			continue
+		}
+		answered++
+		if holds {
+			holders++
+			if holders >= quorum {
+				return true, nil
+			}
+		}
+	}
+	if answered < quorum {
+		return false, fmt.Errorf("plane: ConfirmVersionQuorum(%s, v%d): only %d of %d replicas answered",
+			kbID, versionID, answered, quorum)
+	}
+	return false, nil
+}
+
+// VersionDigestOf returns this node's computed DocIDSetHash for (kbID, versionID)
+// when a VersionDigest provider is wired, or ("", nil) otherwise.
+func (d *LocalDataPlane) VersionDigestOf(ctx context.Context, kbID string, versionID int64) (string, error) {
+	if d.digest == nil {
+		return "", nil
+	}
+	return d.digest.DigestOf(ctx, kbID, versionID)
+}

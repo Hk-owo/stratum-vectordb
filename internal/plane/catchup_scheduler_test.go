@@ -99,3 +99,51 @@ func TestCatchupScheduler_RoundRobinAcrossKBsNoStarvation(t *testing.T) {
 		t.Fatalf("visited %d distinct KBs in %d dispatches, want all %d (got %v)", len(seen), numKBs, numKBs, seen)
 	}
 }
+
+func TestCatchupScheduler_AgedP1SharesFairRoundRobinWithOtherKBsP0(t *testing.T) {
+	s := newCatchupScheduler(4, 5*time.Minute)
+	t0 := time.Unix(1000, 0)
+
+	// KB-A accumulates 20 aged P1 versions.
+	var hist []int64
+	for v := int64(1); v <= 20; v++ {
+		hist = append(hist, v)
+	}
+	s.UpdateKB("kb-a", 0, hist, t0)
+
+	// 6 minutes later, KB-B receives a fresh P0 tail.
+	t1 := t0.Add(6 * time.Minute)
+	s.UpdateP0("kb-b", 100)
+
+	first, ok := s.Next(t1, nil)
+	if !ok {
+		t.Fatal("expected first task")
+	}
+	s.Complete(first.KBID, first.VersionID)
+
+	second, ok := s.Next(t1, nil)
+	if !ok {
+		t.Fatal("expected second task")
+	}
+	// KB-B's P0 must run within the first 2 slots rather than starving behind all 20 aged P1s on KB-A.
+	if first.KBID != "kb-b" && second.KBID != "kb-b" {
+		t.Fatalf("kb-b P0 starved behind kb-a aged P1s: first=%+v, second=%+v", first, second)
+	}
+}
+
+func TestCatchupScheduler_UpdateP0PreservesP1AndAgingTimestamps(t *testing.T) {
+	s := newCatchupScheduler(100, 5*time.Minute)
+	t0 := time.Unix(1000, 0)
+
+	s.UpdateKB("kb-a", 50, []int64{10, 20}, t0)
+
+	// Repeated P0-only updates (e.g., while catching up skips history refresh)
+	// must NOT clear P1 versions or reset their first-seen aging timestamps.
+	s.UpdateP0("kb-a", 51)
+	s.UpdateP0("kb-a", 52)
+
+	task, ok := s.Next(t0.Add(6*time.Minute), nil)
+	if !ok || !task.Aged || (task.VersionID != 10 && task.VersionID != 20) {
+		t.Fatalf("expected preserved aged P1 after UpdateP0, got %+v (ok=%v)", task, ok)
+	}
+}

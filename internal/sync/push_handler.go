@@ -294,6 +294,35 @@ func NewPushHandler(follower *Follower, nodeID int64, opts ...PushHandlerOption)
 
 var _ pb.DataSyncServiceServer = (*PushHandler)(nil)
 
+func (h *PushHandler) isTombstoned(ctx context.Context, kbID string, versionID int64) bool {
+	if h.tombstones == nil || kbID == "" || versionID == 0 {
+		return false
+	}
+	if kbGone, kbErr := h.tombstones.ContainsKB(ctx, kbID); kbErr == nil && kbGone {
+		h.logger.Info("sync: refusing a pushed version of a knowledge base this node knows was deleted",
+			zap.String("kb_id", kbID), zap.Int64("version_id", versionID))
+		return true
+	}
+	gone, tombErr := h.tombstones.Contains(ctx, kbID, versionID)
+	switch {
+	case tombErr != nil:
+		// "I could not read the table" is not "the version is alive". An
+		// unreadable answer must not silently turn into a refusal (the push is
+		// a legitimate arrival in every case but the one it could not check),
+		// and it must not be silent either — the reverse reconciliation still
+		// covers this node, which is exactly what that pass is for.
+		h.logger.Warn("sync: could not read the tombstone table; accepting the pushed version",
+			zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(tombErr))
+		return false
+	case gone:
+		h.logger.Info("sync: refusing a pushed version this node knows was deleted",
+			zap.String("kb_id", kbID), zap.Int64("version_id", versionID))
+		return true
+	default:
+		return false
+	}
+}
+
 // PushVersionData implements DataSyncService.PushVersionData.
 func (h *PushHandler) PushVersionData(stream pb.DataSyncService_PushVersionDataServer) error {
 	// Applying a pushed version needs the local stores. A control node has none,
@@ -345,6 +374,9 @@ func (h *PushHandler) PushVersionData(stream pb.DataSyncService_PushVersionDataS
 					prevRelease()
 				}
 			}
+			// Check tombstones immediately once metadata names the version so
+			// 0-frame empty-doc-set pushes cannot bypass deletion checks.
+			deletedHere = h.isTombstoned(ctx, kbID, versionID)
 		}
 	}
 	for {
@@ -388,29 +420,8 @@ func (h *PushHandler) PushVersionData(stream pb.DataSyncService_PushVersionDataS
 			// set named this transfer's target, these rows cannot change it.
 			versionID = v
 		}
-		if !deletedHere && versionID != 0 && h.tombstones != nil {
-			if kbGone, kbErr := h.tombstones.ContainsKB(ctx, kbID); kbErr == nil && kbGone {
-				deletedHere = true
-				h.logger.Info("sync: refusing a pushed version of a knowledge base this node knows was deleted",
-					zap.String("kb_id", kbID), zap.Int64("version_id", versionID))
-			}
-		}
-		if !deletedHere && versionID != 0 && h.tombstones != nil {
-			gone, tombErr := h.tombstones.Contains(ctx, kbID, versionID)
-			switch {
-			case tombErr != nil:
-				// "I could not read the table" is not "the version is alive". An
-				// unreadable answer must not silently turn into a refusal (the push is
-				// a legitimate arrival in every case but the one it could not check),
-				// and it must not be silent either — the reverse reconciliation still
-				// covers this node, which is exactly what that pass is for.
-				h.logger.Warn("sync: could not read the tombstone table; accepting the pushed version",
-					zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(tombErr))
-			case gone:
-				deletedHere = true
-				h.logger.Info("sync: refusing a pushed version this node knows was deleted",
-					zap.String("kb_id", kbID), zap.Int64("version_id", versionID))
-			}
+		if !deletedHere && versionID != 0 {
+			deletedHere = h.isTombstoned(ctx, kbID, versionID)
 		}
 		if deletedHere {
 			continue

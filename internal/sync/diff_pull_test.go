@@ -211,3 +211,144 @@ func TestDiffPull_EmptyDocSetAndTOCTOUFailureNeverCommits(t *testing.T) {
 		t.Fatalf("HasCommittedVersion(v3 after retry) = (%v, %v), want (true, nil)", ok, err)
 	}
 }
+
+type manifestHookServer struct {
+	pb.UnimplementedDataSyncServiceServer
+	inner           *LeaderHandler
+	afterManifestFn func()
+}
+
+func (s *manifestHookServer) PullVersionManifest(req *pb.PullVersionManifestRequest, stream pb.DataSyncService_PullVersionManifestServer) error {
+	if err := s.inner.PullVersionManifest(req, stream); err != nil {
+		return err
+	}
+	if s.afterManifestFn != nil {
+		s.afterManifestFn()
+	}
+	return nil
+}
+
+func (s *manifestHookServer) PullVersionDiff(req *pb.PullVersionDiffRequest, stream pb.DataSyncService_PullVersionDiffServer) error {
+	return s.inner.PullVersionDiff(req, stream)
+}
+
+// TestDiffPull_ConcurrentUpdateClosurePullsNewlyReferencedChunk exercises the
+// Dolt/Noms TOCTOU pattern: between PullVersionManifest and PullVersionDiff,
+// a concurrent UPDATE on the source adds a new chunk to a document in the
+// manifest. The follower must pull that newly referenced chunk vector before
+// committing, or refuse to commit if the vector is missing.
+func TestDiffPull_ConcurrentUpdateClosurePullsNewlyReferencedChunk(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	leaderDoc, _ := docstore.NewPebbleDocStore(filepath.Join(dir, "doc"))
+	defer leaderDoc.Close()
+	leaderCDM, _ := chunkdoc.NewPebbleChunkDocMapper(filepath.Join(dir, "cdm"))
+	defer leaderCDM.Close()
+	leaderVDL, _ := versiondoc.NewPebbleVersionDocList(filepath.Join(dir, "vdl"))
+	defer leaderVDL.Close()
+
+	kb := "kb-toctou"
+	_ = leaderDoc.Write(ctx, kb, "doc-1", 1, []byte("v1"))
+	_ = leaderCDM.WriteMany(ctx, kb, "doc-1", []string{"c1"})
+	_ = leaderVDL.CommitVersion(ctx, kb, 1, []string{"doc-1"})
+
+	v1 := testSF16(0x3c00, 0x0000)
+	vNew := testSF16(0x0000, 0x3c00)
+	vecReader := &countingEncodedReader{
+		vectors: map[string][]byte{
+			chunkstore.EncodeKey(kb, "c1"): v1,
+		},
+	}
+
+	// Case A: concurrent UPDATE adds c-new to doc-1 after manifest, WITH vector present.
+	var hooked atomic.Bool
+	srv := &manifestHookServer{
+		inner: NewLeaderHandler(leaderDoc.DB(), leaderCDM.DB(), leaderVDL.DB(), vecReader),
+		afterManifestFn: func() {
+			if hooked.CompareAndSwap(false, true) {
+				_ = leaderCDM.Write(ctx, kb, "c-new", "doc-1")
+				vecReader.mu.Lock()
+				vecReader.vectors[chunkstore.EncodeKey(kb, "c-new")] = vNew
+				vecReader.mu.Unlock()
+			}
+		},
+	}
+	addr := startDiffTestServer(t, srv)
+
+	fCS := chunkstore.NewMockChunkStore()
+	fVDL := versiondoc.NewMockVersionDocList()
+	follower := NewFollower(docstore.NewMockDocStore(), chunkdoc.NewMockChunkDocMapper(), fVDL, fCS, nil)
+	if err := follower.PullVersionData(ctx, addr, kb, 1); err != nil {
+		t.Fatalf("PullVersionData with concurrent UPDATE: %v", err)
+	}
+	if ok, err := fCS.Exists(ctx, kb, "c-new"); err != nil || !ok {
+		t.Fatalf("follower ChunkStore.Exists(c-new) = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := fVDL.HasCommittedVersion(ctx, kb, 1); err != nil || !ok {
+		t.Fatalf("HasCommittedVersion(v1) = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	// Case B: concurrent UPDATE adds c-missing-vec WITHOUT vector on source -> must NOT commit.
+	var hooked2 atomic.Bool
+	srv.afterManifestFn = func() {
+		if hooked2.CompareAndSwap(false, true) {
+			_ = leaderCDM.Write(ctx, kb, "c-missing-vec", "doc-1")
+		}
+	}
+	fVDL2 := versiondoc.NewMockVersionDocList()
+	follower2 := NewFollower(docstore.NewMockDocStore(), chunkdoc.NewMockChunkDocMapper(), fVDL2, chunkstore.NewMockChunkStore(), nil)
+	if err := follower2.PullVersionData(ctx, addr, kb, 1); err == nil {
+		t.Fatalf("PullVersionData with missing concurrent chunk vector succeeded, want error")
+	}
+	if ok, err := fVDL2.HasCommittedVersion(ctx, kb, 1); err != nil || ok {
+		t.Fatalf("HasCommittedVersion(failed concurrent v1) = (%v, %v), want (false, nil)", ok, err)
+	}
+}
+
+// TestDiffPull_DoesNotEmitRedundantForwardChunkDocEntries ensures PullVersionDiff
+// streams only reverse ChunkDocMapper entries (which Follower.applyEntry writes
+// bidirectionally), avoiding O(batches * shared_docs) forward amplification.
+func TestDiffPull_DoesNotEmitRedundantForwardChunkDocEntries(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	leaderDoc, _ := docstore.NewPebbleDocStore(filepath.Join(dir, "doc"))
+	defer leaderDoc.Close()
+	leaderCDM, _ := chunkdoc.NewPebbleChunkDocMapper(filepath.Join(dir, "cdm"))
+	defer leaderCDM.Close()
+	leaderVDL, _ := versiondoc.NewPebbleVersionDocList(filepath.Join(dir, "vdl"))
+	defer leaderVDL.Close()
+
+	kb := "kb-nofwd"
+	_ = leaderDoc.Write(ctx, kb, "doc-1", 1, []byte("a"))
+	_ = leaderDoc.Write(ctx, kb, "doc-2", 1, []byte("b"))
+	_ = leaderCDM.WriteMany(ctx, kb, "doc-1", []string{"c-shared"})
+	_ = leaderCDM.WriteMany(ctx, kb, "doc-2", []string{"c-shared"})
+	_ = leaderVDL.CommitVersion(ctx, kb, 1, []string{"doc-1", "doc-2"})
+
+	vecReader := &countingEncodedReader{
+		vectors: map[string][]byte{chunkstore.EncodeKey(kb, "c-shared"): testSF16(0x3c00)},
+	}
+	leader := NewLeaderHandler(leaderDoc.DB(), leaderCDM.DB(), leaderVDL.DB(), vecReader)
+	addr := startDiffTestServer(t, leader)
+
+	client := dialSyncServer(t, addr)
+	stream, err := client.PullVersionDiff(ctx, &pb.PullVersionDiffRequest{
+		KnowledgeBaseId: kb,
+		VersionId:       1,
+		DocIds:          []string{"doc-1"},
+	})
+	if err != nil {
+		t.Fatalf("PullVersionDiff: %v", err)
+	}
+	for {
+		entry, err := stream.Recv()
+		if err != nil {
+			break
+		}
+		if entry.GetEntryType() == pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_DOC_FORWARD {
+			t.Fatalf("unexpected SYNC_ENTRY_TYPE_CHUNK_DOC_FORWARD entry for (%s, %s)", entry.GetChunkId(), entry.GetDocId())
+		}
+	}
+}

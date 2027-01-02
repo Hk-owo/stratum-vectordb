@@ -269,15 +269,63 @@ func reconcileIndexStatus(ctx context.Context, logger *zap.Logger, dp *plane.Loc
 //     last one. Every version then sat at DATA_STATUS_PENDING, which in turn made
 //     cursor recovery overclaim a node's position — see
 //     docs/已实施/active-lag-detection-design.md.
-func reportEpoch(ctx context.Context, logger *zap.Logger, dp *plane.LocalDataPlane, cp plane.ControlPlane, durable []plane.VersionRef) int {
-	// §7.9: the payload keeps the two sides separate — a scalar cursor per KB for
-	// the data side (linearization makes a scalar sufficient), an explicit version
-	// set for the index side (readiness cannot be collapsed).
-	//
-	// One cursor query per knowledge base, not per version.
+func reportEpoch(ctx context.Context, logger *zap.Logger, dp *plane.LocalDataPlane, cp plane.ControlPlane, meta plane.MetadataLister, durable []plane.VersionRef) int {
+	// 1. Exact per-version quorum recovery for DATA_PENDING versions committed
+	// locally in PebbleDB (no contiguous cursor required).
+	promoted := 0
+	skippedCount := 0
+	if meta != nil {
+		kbs, err := meta.ListKnowledgeBases(ctx)
+		if err != nil {
+			logger.Warn("index reconcile: list KBs for pending durable check failed", zap.Error(err))
+			skippedCount++
+		} else {
+			for _, kb := range kbs {
+				versions, vErr := meta.ListVersions(ctx, kb.KBID)
+				if vErr != nil {
+					logger.Warn("index reconcile: list versions for pending durable check failed",
+						zap.String("kb_id", kb.KBID), zap.Error(vErr))
+					skippedCount++
+					continue
+				}
+				for _, v := range versions {
+					if v.DataStatus != types.DataStatusPending {
+						continue
+					}
+					if !dp.HasCommittedVersion(ctx, kb.KBID, v.VersionID) {
+						continue
+					}
+					quorumReached, qErr := dp.ConfirmVersionQuorum(ctx, kb.KBID, v.VersionID)
+					if qErr != nil {
+						logger.Warn("index reconcile: no quorum yet for pending version; will retry",
+							zap.String("kb_id", kb.KBID), zap.Int64("version_id", v.VersionID), zap.Error(qErr))
+						skippedCount++
+						continue
+					}
+					if !quorumReached {
+						continue
+					}
+					digest := v.DocIDSetHash
+					if digest == "" {
+						if computed, dErr := dp.VersionDigestOf(ctx, kb.KBID, v.VersionID); dErr == nil {
+							digest = computed
+						}
+					}
+					if err := cp.ReportDataDurable(ctx, kb.KBID, v.VersionID, digest); err != nil {
+						logger.Warn("index reconcile: ReportDataDurable failed",
+							zap.String("kb_id", kb.KBID), zap.Int64("version_id", v.VersionID), zap.Error(err))
+						skippedCount++
+						continue
+					}
+					promoted++
+				}
+			}
+		}
+	}
+
+	// 2. Legacy cursor-based epoch path (retained for tests using CursorQuerier).
 	cursors := make(map[string]int64)
 	queried := make(map[string]bool)
-	skippedCount := 0
 	checkKB := func(kbID string) {
 		if queried[kbID] {
 			return
@@ -293,8 +341,6 @@ func reportEpoch(ctx context.Context, logger *zap.Logger, dp *plane.LocalDataPla
 			cursors[kbID] = safe
 		}
 	}
-	// Check every KB with a recovered local data cursor — including KBs whose
-	// only version is still DATA_PENDING and was therefore excluded from durable.
 	for kbID, localVer := range dp.DataVersionsSnapshot() {
 		if localVer > 0 {
 			checkKB(kbID)
@@ -304,10 +350,13 @@ func reportEpoch(ctx context.Context, logger *zap.Logger, dp *plane.LocalDataPla
 		checkKB(ref.KBID)
 	}
 
-	if err := cp.ReportEpoch(ctx, 0, cursors); err != nil {
-		logger.Warn("index reconcile: ReportEpoch failed", zap.Error(err))
+	if len(cursors) > 0 {
+		if err := cp.ReportEpoch(ctx, 0, cursors); err != nil {
+			logger.Warn("index reconcile: ReportEpoch failed", zap.Error(err))
+		}
 	}
 	logger.Info("index reconcile: reported epoch",
+		zap.Int("promoted_pending", promoted),
 		zap.Int("data_cursors", len(cursors)),
 		zap.Int("skipped_kbs", skippedCount))
 	return skippedCount
@@ -332,10 +381,10 @@ const (
 // peer inside its own reconcile. Giving up quietly would leave the data side
 // unpublished for the whole life of the process, which is exactly the failure this
 // replaces.
-func reportEpochWhenPeersAreUp(ctx context.Context, logger *zap.Logger, dp *plane.LocalDataPlane, cp plane.ControlPlane, durable []plane.VersionRef, retryInterval, retryWindow time.Duration) {
+func reportEpochWhenPeersAreUp(ctx context.Context, logger *zap.Logger, dp *plane.LocalDataPlane, cp plane.ControlPlane, meta plane.MetadataLister, durable []plane.VersionRef, retryInterval, retryWindow time.Duration) {
 	deadline := time.Now().Add(retryWindow)
 	for {
-		skipped := reportEpoch(ctx, logger, dp, cp, durable)
+		skipped := reportEpoch(ctx, logger, dp, cp, meta, durable)
 		if skipped == 0 {
 			return
 		}
