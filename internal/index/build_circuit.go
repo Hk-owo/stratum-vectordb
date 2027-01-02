@@ -1,10 +1,21 @@
 package index
 
 import (
+	"context"
 	"sort"
 	"sync/atomic"
 	"time"
 )
+
+// activeBuild is the per-(kbID, versionID) lifecycle handle minted at
+// triggerBuild admission. It pairs the admission generation with a cancellable
+// context so Discard, InstallIndex, and DeleteFilesByKB can supersede and
+// cancel a queued or in-flight build in one place.
+type activeBuild struct {
+	gen    uint64
+	ctx    context.Context
+	cancel context.CancelFunc
+}
 
 // BuildFailureSnapshot is a read-only copy of a version's local in-memory
 // index build circuit-breaker entry. Exposed by IndexManager.FailedBuilds for
@@ -92,6 +103,28 @@ func (im *IndexManagerImpl) advanceBuildGenLocked(key indexKey) uint64 {
 	}
 	im.buildGen[key]++
 	return im.buildGen[key]
+}
+
+// supersedeBuildLocked advances key's build generation and cancels any queued
+// or in-flight build handle for key. Caller holds im.mu.
+func (im *IndexManagerImpl) supersedeBuildLocked(key indexKey) {
+	im.advanceBuildGenLocked(key)
+	if ab, ok := im.activeBuilds[key]; ok {
+		ab.cancel()
+		delete(im.activeBuilds, key)
+	}
+}
+
+// supersedeBuildsByKBLocked cancels and supersedes all queued or in-flight
+// builds belonging to kbID. Caller holds im.mu.
+func (im *IndexManagerImpl) supersedeBuildsByKBLocked(kbID string) {
+	for key, ab := range im.activeBuilds {
+		if key.kbID == kbID {
+			im.advanceBuildGenLocked(key)
+			ab.cancel()
+			delete(im.activeBuilds, key)
+		}
+	}
 }
 
 // clearBuildFailuresByKBLocked drops all circuit breaker entries for kbID.

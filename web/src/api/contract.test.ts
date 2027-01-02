@@ -83,7 +83,6 @@ describe('与真实 gateway 的契约', () => {
       'gc_blocked_versions',
       'wal_alerts',
       'delete_failed_kbs',
-      'index_build_failures',
     ] as const) {
       expect(Array.isArray(s[k]), `${k} 应是数组`).toBe(true)
     }

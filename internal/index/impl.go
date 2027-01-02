@@ -516,9 +516,13 @@ type IndexManagerImpl struct {
 	deletedVersions map[indexKey]bool
 
 	// buildFailures tracks local per-(kbID, versionID) index build circuit
-	// breaker state in memory (never replicated to Raft). Guarded by mu.
+	// breaker state in memory (never replicated to Raft). activeBuilds holds the
+	// per-key cancellable handle for the currently queued or running build so
+	// Discard / InstallIndex / DeleteFilesByKB can cancel it immediately instead
+	// of patching every downstream side-effect boundary. Guarded by mu.
 	buildFailures  map[indexKey]*buildFailureEntry
 	buildGen       map[indexKey]uint64
+	activeBuilds   map[indexKey]*activeBuild
 	buildsOKTotal  uint64
 	buildsErrTotal uint64
 
@@ -643,6 +647,7 @@ func NewIndexManager(cfg IndexManagerConfig, opts ...IndexManagerOption) *IndexM
 		startedAt:       time.Now(),
 		deletedKBs:      make(map[string]bool),
 		deletedVersions: make(map[indexKey]bool),
+		activeBuilds:    make(map[indexKey]*activeBuild),
 		maintenance:     make(map[indexKey]bool),
 		compactBlocked:  make(map[indexKey]*compactBlockedState),
 		logger:          zap.NewNop(),

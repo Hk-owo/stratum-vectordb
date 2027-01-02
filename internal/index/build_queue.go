@@ -30,6 +30,7 @@ type buildRequest struct {
 	versionID int64
 	graphFree bool
 	priority  BuildPriority
+	handle    *activeBuild
 
 	// enqueuedAt is when this request was handed to the pool. The pool carries it
 	// rather than letting the worker read the clock on pickup, because the

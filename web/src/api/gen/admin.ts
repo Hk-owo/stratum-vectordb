@@ -54,21 +54,6 @@ export interface FailedVersion {
   failure_count: number;
 }
 
-/**
- * IndexBuildFailure is a storage node's local in-memory circuit-breaker record
- * for a version whose index build failed. It is never stored in Raft; an
- * operator can reset it and re-trigger a build via RebuildIndex.
- */
-export interface IndexBuildFailure {
-  kb_id: string;
-  version_id: string;
-  failure_count: number;
-  last_error: string;
-  retry_after_unix: string;
-  deterministic: boolean;
-  node_id: string;
-}
-
 export interface WALAlert {
   /** human-readable summary of the stuck PendingRecord */
   description: string;
@@ -121,11 +106,6 @@ export interface GetSystemStatusResponse {
   reclaim: ReclaimDiagnostics | undefined;
   node_state: NodeState | undefined;
   version_states: VersionStateEntry[];
-  /**
-   * index_build_failures lists this storage node's local in-memory index build
-   * circuit-breaker entries. Resettable via RebuildIndex.
-   */
-  index_build_failures: IndexBuildFailure[];
 }
 
 /**

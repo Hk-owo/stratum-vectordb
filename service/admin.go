@@ -402,33 +402,9 @@ func (s *AdminServiceImpl) GetSystemStatus(ctx context.Context, req *pb.GetSyste
 			JudgementAvailable: reclaimJudgeable,
 			Blocked:            reclaimBlocked,
 		},
-		NodeState:          s.nodeStatePayload(),
-		VersionStates:      s.versionStatePayload(),
-		IndexBuildFailures: s.indexBuildFailuresPayload(),
+		NodeState:     s.nodeStatePayload(),
+		VersionStates: s.versionStatePayload(),
 	}, nil
-}
-
-func (s *AdminServiceImpl) indexBuildFailuresPayload() []*pb.IndexBuildFailure {
-	if s.indexManager == nil {
-		return nil
-	}
-	snaps := s.indexManager.FailedBuilds()
-	if len(snaps) == 0 {
-		return nil
-	}
-	out := make([]*pb.IndexBuildFailure, 0, len(snaps))
-	for _, f := range snaps {
-		out = append(out, &pb.IndexBuildFailure{
-			KbId:           f.KBID,
-			VersionId:      f.VersionID,
-			FailureCount:   f.FailureCount,
-			LastError:      f.LastError,
-			RetryAfterUnix: f.RetryAfter.Unix(),
-			Deterministic:  f.Deterministic,
-			NodeId:         s.nodeID,
-		})
-	}
-	return out
 }
 
 // nodeStatePayload maps the state machine's node layer onto the status

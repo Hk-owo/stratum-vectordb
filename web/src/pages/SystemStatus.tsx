@@ -8,7 +8,6 @@ import {
   useForceAbandonVersion,
   useManageStorageNode,
   useMigrateKB,
-  useRebuildIndex,
   useStorageDirectory,
   useSystemStatus,
 } from '../api/queries'
@@ -22,7 +21,6 @@ export function SystemStatus() {
   const status = useSystemStatus(pollMs > 0 ? pollMs : undefined)
   const storageDir = useStorageDirectory(true)
 
-  const rebuild = useRebuildIndex()
   const abandon = useForceAbandonVersion()
   const manageNode = useManageStorageNode()
   const drainNode = useDrainStorageNode()
@@ -257,41 +255,6 @@ export function SystemStatus() {
       </Section>
 
       <h3>观察与诊断</h3>
-
-      <Section
-        title="本机索引构建异常 / 熔断（index_build_failures）"
-        count={s.index_build_failures?.length ?? 0}
-        tone={(s.index_build_failures?.length ?? 0) > 0 ? 'warn' : ''}
-        hint="存储节点本地内存记录的索引构建退避/熔断状态（不进 Raft）；点重建索引可立即清除熔断并重跑。"
-      >
-        {(s.index_build_failures ?? []).map((f) => (
-          <li key={`${f.kb_id}-${f.version_id}`}>
-            <code>{f.kb_id}</code> <code>v{f.version_id}</code>{' '}
-            {f.deterministic && <span className="chip bad">确定性失败</span>}{' '}
-            <span className="muted small">
-              失败 {f.failure_count} 次 · {f.last_error}
-              {Number(f.retry_after_unix) > 0
-                ? ` · 冷却至 ${new Date(Number(f.retry_after_unix) * 1000).toLocaleTimeString()}`
-                : ''}
-            </span>{' '}
-            <button
-              type="button"
-              className="btn-sm"
-              disabled={rebuild.isPending}
-              onClick={() =>
-                rebuild.mutate({
-                  knowledge_base_id: f.kb_id,
-                  version_id: f.version_id,
-                  target_node_id: f.node_id,
-                })
-              }
-            >
-              重建索引
-            </button>
-          </li>
-        ))}
-        {rebuild.isError && <p className="muted small">重建失败：{String(rebuild.error)}</p>}
-      </Section>
 
       {(s.version_states?.length ?? 0) > 0 && (
         <Section title="节点非稳态构建（version_states）" count={s.version_states.length} tone="">

@@ -228,7 +228,7 @@ func (im *IndexManagerImpl) InstallIndex(ctx context.Context, kbID string, versi
 	// on this call's ack. invokeCallback covers its own retries.
 	im.mu.Lock()
 	im.clearBuildFailureLocked(key)
-	im.advanceBuildGenLocked(key)
+	im.supersedeBuildLocked(key)
 	hasCallbacks := len(im.callbacks)+len(im.contextCallbacks) > 0
 	im.mu.Unlock()
 	if hasCallbacks {

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # status.sh — Stratum 系统状态总览。
 #
-# 汇总 AdminService.GetSystemStatus 的输出，把需要人处置的东西都列出来：
+# 汇总 AdminService.GetSystemStatus 的集群级输出，把需要人处置的东西都列出来：
 #   - 健康（三态）
-#   - 索引构建失败（节点本地熔断）：可用 kb-rebuild.sh [--target-node-id N] 清除熔断并重建
 #   - 永久失败的版本：控制层判了 DATA_FAILED_PERMANENT（§10.1），没有东西会自动重试，
 #     只能由人用同一幂等键重发或放弃（kb-discard-version.sh）
+#   - 注：索引构建熔断为存储节点本地内存状态，监控请逐节点采集 /metrics 的
+#     stratum_index_build_circuit_open，定向重建用 kb-rebuild.sh --target-node-id <节点ID>
 #   - 数据缺失的版本：PENDING 且没有任何候选副本持有它的数据（§7.12）——自己
 #     好不了，只有写入方用同一个幂等键重发才能救（kb-version-create.sh
 #     --client-request-id）
@@ -47,17 +48,6 @@ health_status=$(echo "$raw" | jq -r '.health.status // "未知"')
 health_details=$(echo "$raw" | jq -r '.health.details // empty')
 echo "== 健康状态: $(proto_enum_short "$health_status")"
 [[ -n "$health_details" ]] && echo "   详情: $health_details"
-
-echo
-echo "== 索引构建失败（节点本地熔断，可用 kb-rebuild.sh [--target-node-id N] 重建）"
-build_failures=$(echo "$raw" | jq -r '[.index_build_failures[]?] | length')
-if [[ "$build_failures" -eq 0 ]]; then
-  echo "  无"
-else
-  echo "$raw" | jq -r '
-    .index_build_failures[]? |
-    "  节点: \(.node_id // 0)  KB: \(.kb_id)  版本: \(.version_id)  失败 \(.failure_count // 0) 次  重试时间(Unix): \(.retry_after_unix // 0)  错误: \(.last_error // "")"'
-fi
 
 echo
 echo "== 永久失败的版本（§10.1：控制层已判定 DATA_FAILED_PERMANENT，不会自动重试）"
@@ -131,6 +121,6 @@ echo "$raw" | jq -r '
 
 # 有需要人处置的条目就给非零退出码，方便监控脚本感知。FAILED_PERMANENT 与
 # data_missing 也算：它们不会自愈，不报出来就等于没人知道。
-if [[ "$build_failures" -gt 0 || "$deleted_failed" -gt 0 || "$permanent" -gt 0 || "$data_missing" -gt 0 ]]; then
+if [[ "$deleted_failed" -gt 0 || "$permanent" -gt 0 || "$data_missing" -gt 0 ]]; then
   exit 1
 fi

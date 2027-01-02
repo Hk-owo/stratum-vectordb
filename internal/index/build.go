@@ -66,6 +66,10 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 		im.mu.Unlock()
 		return stratumerrors.ErrIndexMaintenance
 	}
+	if im.deletedVersions[key] || im.deletedKBs[kbID] {
+		im.mu.Unlock()
+		return fmt.Errorf("index: trigger build %s/%d: %w", kbID, versionID, stratumerrors.ErrVersionNotFound)
+	}
 	if im.loading[key] {
 		im.mu.Unlock()
 		return nil // build already in progress
@@ -75,6 +79,16 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 		return fmt.Errorf("%w: %s: version %d index build circuit open until %s: %s",
 			stratumerrors.ErrVersionFailed, kbID, versionID, snap.RetryAfter.Format(time.RFC3339), snap.LastError)
 	}
+	reqCtx, cancel := context.WithCancel(context.Background())
+	handle := &activeBuild{
+		gen:    im.buildGen[key],
+		ctx:    reqCtx,
+		cancel: cancel,
+	}
+	if im.activeBuilds == nil {
+		im.activeBuilds = make(map[indexKey]*activeBuild)
+	}
+	im.activeBuilds[key] = handle
 	im.loading[key] = true
 	im.mu.Unlock()
 
@@ -91,6 +105,7 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 		versionID:  versionID,
 		graphFree:  graphFree,
 		priority:   priority,
+		handle:     handle,
 		enqueuedAt: time.Now(),
 	}) {
 		// The pool is shut down and will never run this. Clear the in-progress marker
@@ -98,8 +113,12 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 		// look like one that is, or EnsureIndex would wait for a build that will never
 		// arrive.
 		im.mu.Lock()
+		if im.activeBuilds[key] == handle {
+			delete(im.activeBuilds, key)
+		}
 		delete(im.loading, key)
 		im.mu.Unlock()
+		cancel()
 		// The state machine needs the same correction, and it is exactly the case a
 		// callback-based report would miss: no build ever ran, so no completion
 		// callback will fire, and the version would read BUILDING forever.
@@ -127,21 +146,50 @@ func (im *IndexManagerImpl) submitBuild(req buildRequest) bool {
 }
 
 func (im *IndexManagerImpl) doBuild(req buildRequest) {
+	kbID, versionID, graphFree := req.kbID, req.versionID, req.graphFree
+	key := indexKey{kbID, versionID}
+	clearActiveLocked := func() {
+		if req.handle != nil && im.activeBuilds[key] == req.handle {
+			delete(im.activeBuilds, key)
+		}
+		delete(im.loading, key)
+	}
+	if req.handle != nil {
+		defer req.handle.cancel()
+	}
+
 	lease := im.serviceLease.Load()
-	buildCtx, release, guardErr := lease.Enter(context.Background())
+	leaseCtx, release, guardErr := lease.Enter(context.Background())
 	if guardErr != nil {
 		im.mu.Lock()
-		delete(im.loading, indexKey{req.kbID, req.versionID})
+		clearActiveLocked()
 		im.cond.Broadcast()
 		im.mu.Unlock()
 		return
 	}
 	defer release()
-	kbID, versionID, graphFree := req.kbID, req.versionID, req.graphFree
-	key := indexKey{kbID, versionID}
+
+	buildCtx, cancelBuild := context.WithCancel(leaseCtx)
+	defer cancelBuild()
+	if req.handle != nil {
+		stop := context.AfterFunc(req.handle.ctx, cancelBuild)
+		defer stop()
+	}
 
 	im.mu.Lock()
 	startGen := im.buildGen[key]
+	if req.handle != nil {
+		startGen = req.handle.gen
+	}
+	if im.deletedVersions[key] || im.deletedKBs[kbID] || im.buildGen[key] != startGen || buildCtx.Err() != nil {
+		clearActiveLocked()
+		im.cond.Broadcast()
+		im.mu.Unlock()
+		if hook := im.onBuildDone; hook != nil {
+			hook(kbID, versionID)
+		}
+		return
+	}
 	im.mu.Unlock()
 
 	buildOK := true
@@ -167,9 +215,9 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 			buildErrMsg = fmt.Sprintf("panic: %v", r)
 		}
 
-		if im.serviceLease.Load() != lease || lease.CheckContext(buildCtx) != nil {
+		if im.serviceLease.Load() != lease || lease.CheckContext(leaseCtx) != nil {
 			im.mu.Lock()
-			delete(im.loading, key)
+			clearActiveLocked()
 			im.cond.Broadcast()
 			im.mu.Unlock()
 			return
@@ -190,7 +238,7 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 		}
 
 		im.mu.Lock()
-		delete(im.loading, key)
+		clearActiveLocked()
 		deleted := im.deletedVersions[key] || im.deletedKBs[kbID]
 		superseded := im.buildGen[key] != startGen
 		if deleted || superseded {
@@ -244,7 +292,7 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 		} else {
 			im.recordBuildFailureLocked(key, buildErrMsg, deterministicFail, time.Now())
 		}
-		callbacks := im.callbacksLocked(buildCtx)
+		callbacks := im.callbacksLocked(leaseCtx)
 		im.cond.Broadcast()
 		im.mu.Unlock()
 		im.dropEvicted(evicted)
@@ -254,7 +302,7 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 			im.recordInterestNow(kbID, versionID)
 			im.reportBuildSucceeded(kbID, versionID)
 			for _, cb := range callbacks {
-				im.invokeCallback(cb, kbID, versionID, buildCtx)
+				im.invokeCallback(cb, kbID, versionID, leaseCtx)
 			}
 		} else {
 			im.reportBuildFailed(kbID, versionID, buildErrMsg)
@@ -264,7 +312,7 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 	var err error
 	sizeBytes, err = im.buildWithRetry(kbID, versionID, graphFree, buildCtx)
 	buildUs = time.Since(buildStart)
-	if lease.CheckContext(buildCtx) != nil {
+	if lease.CheckContext(leaseCtx) != nil {
 		return
 	}
 	if err != nil {

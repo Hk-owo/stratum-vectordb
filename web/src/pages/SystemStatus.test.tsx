@@ -38,17 +38,6 @@ function status(): GetSystemStatusResponse {
     reclaim: undefined,
     node_state: undefined,
     version_states: [],
-    index_build_failures: [
-      {
-        kb_id: 'kb-index-circuit',
-        version_id: '7',
-        failure_count: 3,
-        last_error: 'vecstore rejected vector dimension',
-        retry_after_unix: '1900000000',
-        deterministic: true,
-        node_id: '11',
-      },
-    ],
   }
 }
 
@@ -63,19 +52,15 @@ function render(): string {
 }
 
 describe('SystemStatus', () => {
-  it('把判死的数据版本与本机索引构建熔断画出来', () => {
+  it('把判死的数据版本画出来', () => {
     const html = render()
     expect(html).toContain('永久失败')
     expect(html).toContain('kb-data-side')
     expect(html).toContain('no reachable replica holds the data')
-    expect(html).toContain('kb-index-circuit')
-    expect(html).toContain('vecstore rejected vector dimension')
-    expect(html).toContain('确定性失败')
   })
 
-  it('给出运维动作：重建索引与放弃', () => {
+  it('给出运维动作：放弃', () => {
     const html = render()
-    expect(html).toContain('重建索引')
     expect(html).toContain('放弃')
   })
 

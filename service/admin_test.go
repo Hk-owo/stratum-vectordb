@@ -196,12 +196,10 @@ func TestAdmin_GetSystemStatus_StuckAndFailed(t *testing.T) {
 		t.Fatal("expected health in system status")
 	}
 
-	// Index build failures: exactly the failed one.
-	if len(resp.IndexBuildFailures) != 1 || resp.IndexBuildFailures[0].KbId != "kb-stuck" || resp.IndexBuildFailures[0].VersionId != stuckV {
-		t.Errorf("index_build_failures = %+v, want [kb-stuck v%d]", resp.IndexBuildFailures, stuckV)
-	}
-	if resp.IndexBuildFailures[0].FailureCount != 2 || resp.IndexBuildFailures[0].LastError != "vecstore unavailable" {
-		t.Errorf("index_build_failures[0] = %+v, want failure_count=2 last_error='vecstore unavailable'", resp.IndexBuildFailures[0])
+	// Node-local index build failures are exported per storage node via /metrics
+	// rather than mixed into single-node-forwarded GetSystemStatus.
+	if snaps := h.svc.indexManager.FailedBuilds(); len(snaps) != 1 || snaps[0].KBID != "kb-stuck" || snaps[0].VersionID != stuckV {
+		t.Errorf("FailedBuilds = %+v, want [kb-stuck v%d]", snaps, stuckV)
 	}
 
 	// Delete-failed KBs.

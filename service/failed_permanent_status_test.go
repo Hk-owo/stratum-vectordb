@@ -57,8 +57,8 @@ func TestGetSystemStatus_ReportsFailedPermanentVersions(t *testing.T) {
 	}
 }
 
-// A local index build failure is not reported as a permanent data failure:
-// it is surfaced in index_build_failures instead.
+// A local index build failure is never reported as a permanent data failure
+// in GetSystemStatus; node-local circuit state is observed per node via /metrics.
 func TestGetSystemStatus_RetryableFailureIsNotPermanent(t *testing.T) {
 	ctx := context.Background()
 
@@ -91,8 +91,5 @@ func TestGetSystemStatus_RetryableFailureIsNotPermanent(t *testing.T) {
 	}
 	if n := len(resp.GetFailedPermanentVersions()); n != 0 {
 		t.Errorf("failed_permanent_versions = %d, want 0 for a local index build failure", n)
-	}
-	if n := len(resp.GetIndexBuildFailures()); n != 1 {
-		t.Errorf("index_build_failures = %d, want 1", n)
 	}
 }

@@ -41,19 +41,6 @@ message FailedVersion {
   int32 failure_count = 4; // failed attempts before the verdict
 }
 
-// IndexBuildFailure is a storage node's local in-memory circuit-breaker record
-// for a version whose index build failed. It is never stored in Raft; an
-// operator can reset it and re-trigger a build via RebuildIndex.
-message IndexBuildFailure {
-  string kb_id = 1;
-  int64 version_id = 2;
-  int32 failure_count = 3;
-  string last_error = 4;
-  int64 retry_after_unix = 5;
-  bool deterministic = 6;
-  int64 node_id = 7;
-}
-
 message WALAlert {
   string description = 1; // human-readable summary of the stuck PendingRecord
   int32 retry_count = 2;
@@ -105,9 +92,11 @@ message GetSystemStatusResponse {
   ReclaimDiagnostics reclaim = 10;
   NodeState node_state = 11;
   repeated VersionStateEntry version_states = 12;
-  // index_build_failures lists this storage node's local in-memory index build
-  // circuit-breaker entries. Resettable via RebuildIndex.
-  repeated IndexBuildFailure index_build_failures = 13;
+  // Local per-node index build circuit-breaker state is exported per storage
+  // node via /metrics (stratum_index_build_circuit_open) rather than mixed into
+  // GetSystemStatus, which the router forwards to a single node.
+  reserved 13;
+  reserved "index_build_failures";
 }
 
 // NodeState is the storage node's own lifecycle phase and local view

@@ -328,6 +328,53 @@ func TestMigrated_Milvus_DiscardDuringInFlightSucceedingBuildLeavesZeroDiskArtif
 		}
 	}
 
+	mapChunksFromDocSource := func(ds *docSource) func(context.Context, string, []string) ([]string, map[string][]uint32, error) {
+		return func(_ context.Context, _ string, docIDs []string) ([]string, map[string][]uint32, error) {
+			ds.mu.Lock()
+			defer ds.mu.Unlock()
+			seen := make(map[string]struct{})
+			var chunks []string
+			chunkToDocs := make(map[string][]uint32)
+			for i, docID := range docIDs {
+				idx := uint32(i)
+				for _, cid := range ds.chunks[docID] {
+					if _, ok := seen[cid]; !ok {
+						seen[cid] = struct{}{}
+						chunks = append(chunks, cid)
+					}
+					chunkToDocs[cid] = append(chunkToDocs[cid], idx)
+				}
+			}
+			return chunks, chunkToDocs, nil
+		}
+	}
+
+	t.Run("NormalBuildWarmsVersionViewControl", func(t *testing.T) {
+		vc := newMockVectorIndexClient()
+		ds := newDocSource()
+		ds.addDoc(1, "doc-1", []string{"chunk-a"}, map[string][]float32{"chunk-a": {0.1, 0.2}})
+
+		viewSink := &recordingViewSink{}
+		im := newTestManager(t, vc, ds, IndexManagerConfig{
+			LRUCapacity:     4,
+			LoadWaitTimeout: 5 * time.Second,
+			IndexDataDir:    t.TempDir(),
+			VersionView:     viewSink,
+			MapChunksByDocs: mapChunksFromDocSource(ds),
+			VecstoreAddr:    "unused",
+		})
+		if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
+			t.Fatalf("TriggerBuild: %v", err)
+		}
+		waitIndexLoaded(t, im, "kb-1", 1)
+		viewSink.mu.Lock()
+		warmCount := len(viewSink.warms)
+		viewSink.mu.Unlock()
+		if warmCount != 1 {
+			t.Fatalf("control build VersionView.Warm calls = %d, want 1", warmCount)
+		}
+	})
+
 	t.Run("DiscardBeforeSave", func(t *testing.T) {
 		vc := newMockVectorIndexClient()
 		var saveCalls atomic.Int32
@@ -350,6 +397,7 @@ func TestMigrated_Milvus_DiscardDuringInFlightSucceedingBuildLeavesZeroDiskArtif
 			LoadWaitTimeout: 5 * time.Second,
 			IndexDataDir:    t.TempDir(),
 			VersionView:     viewSink,
+			MapChunksByDocs: mapChunksFromDocSource(ds),
 			VecstoreAddr:    "unused",
 		})
 		done := make(chan struct{}, 1)
@@ -527,5 +575,79 @@ func TestMigrated_Qdrant_SupersededDropRacesWithConcurrentReload(t *testing.T) {
 	}
 	if loadCalls != 2 {
 		t.Fatalf("vecstore Load calls = %d, want 2 (1 concurrent loadFromDisk + 1 reloadAfterDrop)", loadCalls)
+	}
+}
+
+// TestMigrated_GoBreaker_QueuedBuildSupersededByInstallBeforeDequeue verifies
+// that a build request enqueued BEFORE InstallIndex cannot reopen the circuit
+// breaker if InstallIndex completes while that request is still waiting in the
+// build queue (before a worker dequeues it).
+func TestMigrated_GoBreaker_QueuedBuildSupersededByInstallBeforeDequeue(t *testing.T) {
+	vc := newMockVectorIndexClient()
+	ds := newDocSource()
+	ds.addDoc(1, "doc-1", []string{"chunk-a"}, map[string][]float32{"chunk-a": {0.1, 0.2}})
+
+	blockerStarted := make(chan struct{})
+	releaseBlocker := make(chan struct{})
+	targetDone := make(chan struct{}, 1)
+
+	im := newTestManager(t, vc, ds, IndexManagerConfig{
+		LRUCapacity:      4,
+		LoadWaitTimeout:  5 * time.Second,
+		BuildConcurrency: 1,
+		IndexDataDir:     t.TempDir(),
+		VecstoreAddr:     "unused",
+	})
+	im.onBuildDone = func(kbID string, versionID int64) {
+		if kbID == "kb-target" && versionID == 1 {
+			targetDone <- struct{}{}
+		}
+	}
+	origList := im.listDocIDs
+	im.listDocIDs = func(ctx context.Context, kbID string, versionID int64) ([]string, error) {
+		if kbID == "kb-blocker" {
+			close(blockerStarted)
+			<-releaseBlocker
+		}
+		return origList(ctx, kbID, versionID)
+	}
+
+	// Occupy the single build worker with kb-blocker so kb-target stays queued.
+	if err := im.TriggerBuild(context.Background(), "kb-blocker", 1); err != nil {
+		t.Fatalf("TriggerBuild blocker: %v", err)
+	}
+	<-blockerStarted
+
+	// Enqueue kb-target while the worker is busy.
+	if err := im.TriggerBuild(context.Background(), "kb-target", 1); err != nil {
+		t.Fatalf("TriggerBuild target: %v", err)
+	}
+
+	// InstallIndex completes for kb-target while its build is still queued.
+	if err := im.InstallIndex(context.Background(), "kb-target", 1, []byte("installed-idx"), []byte("installed-ids")); err != nil {
+		t.Fatalf("InstallIndex target: %v", err)
+	}
+
+	// Inject a deterministic failure for the queued stale build, then unblock the worker.
+	vc.mu.Lock()
+	vc.buildErr = errors.New("stale queued build failure")
+	vc.mu.Unlock()
+	close(releaseBlocker)
+
+	select {
+	case <-targetDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued target build did not finish")
+	}
+
+	if _, open := im.BuildCircuitOpen("kb-target", 1); open {
+		t.Fatal("queued build superseded by InstallIndex reopened the circuit breaker")
+	}
+	if got := im.FailedBuilds(); len(got) != 0 {
+		for _, f := range got {
+			if f.KBID == "kb-target" {
+				t.Fatalf("queued build superseded by InstallIndex recorded failure: %+v", got)
+			}
+		}
 	}
 }

@@ -246,6 +246,8 @@ func (im *IndexManagerImpl) DeleteFilesByKB(_ context.Context, kbID string) erro
 	}
 	im.mu.Lock()
 	im.deletedKBs[kbID] = true
+	im.clearBuildFailuresByKBLocked(kbID)
+	im.supersedeBuildsByKBLocked(kbID)
 	for k := range im.loaded {
 		if k.kbID == kbID {
 			delete(im.loaded, k)
