@@ -80,7 +80,6 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 		im.mu.Unlock()
 		return fmt.Errorf("index: trigger build %s/%d: %w", kbID, versionID, stratumerrors.ErrVersionNotFound)
 	}
-	var prevDone <-chan struct{}
 	if existing, ok := im.activeBuilds[key]; ok {
 		if !existing.superseded {
 			if !replaceable {
@@ -89,21 +88,14 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 			im.mu.Unlock()
 			return nil // build already in progress
 		}
-		// Previous build for the exact same key was superseded: if it already
-		// started executing, chain this new build behind its done channel so
-		// their vecstore operations never overlap. If it never started, inherit
-		// its own prevDone barrier (in case an even earlier build A is still
-		// finishing cleanup across an A -> B -> C replacement chain).
-		if existing.started {
-			prevDone = existing.done
-		} else {
-			prevDone = existing.prevDone
-		}
 	} else if im.loading[key] {
 		// A loadFromDisk is in progress for this key.
 		im.mu.Unlock()
 		return nil
 	}
+	// Independently of activeBuilds, check if an earlier started build for the
+	// exact same key is still executing or running vecstore Drop cleanup.
+	prevDone := im.cleaning[key]
 	if snap, open := im.buildCircuitOpenLocked(key, time.Now()); open {
 		im.mu.Unlock()
 		return fmt.Errorf("%w: %s: version %d index build circuit open until %s: %s",
@@ -116,7 +108,6 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 		ctx:         reqCtx,
 		cancel:      cancel,
 		replaceable: replaceable,
-		prevDone:    prevDone,
 		done:        make(chan struct{}),
 	}
 	if im.activeBuilds == nil {
@@ -198,7 +189,14 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 		}
 	}
 	if req.handle != nil {
-		defer close(req.handle.done)
+		defer func() {
+			im.mu.Lock()
+			if im.cleaning[key] == req.handle.done {
+				delete(im.cleaning, key)
+			}
+			im.mu.Unlock()
+			close(req.handle.done)
+		}()
 		defer req.handle.cancel()
 	}
 
@@ -242,7 +240,10 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 		return
 	}
 	if req.handle != nil {
-		req.handle.started = true
+		if im.cleaning == nil {
+			im.cleaning = make(map[indexKey]chan struct{})
+		}
+		im.cleaning[key] = req.handle.done
 	}
 	im.mu.Unlock()
 

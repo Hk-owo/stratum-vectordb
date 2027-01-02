@@ -567,7 +567,8 @@ func (s *QueryServiceImpl) Query(ctx context.Context, req *pb.QueryRequest) (*pb
 		scanErr    error
 	)
 	if ws, ok := s.indexManager.(warmHintSearcher); ok {
-		scanned, answered, shouldWarm, scanErr = ws.TrySearchWithWarmHint(ctx, kbID, versionID, req.Vector, searchTopK)
+		searchCtx := index.WithTargetDocDigest(ctx, targetVersion.DocIDSetHash)
+		scanned, answered, shouldWarm, scanErr = ws.TrySearchWithWarmHint(searchCtx, kbID, versionID, req.Vector, searchTopK)
 	} else {
 		scanned, answered, scanErr = s.indexManager.TrySearch(ctx, kbID, versionID, req.Vector, searchTopK)
 		shouldWarm = true

@@ -229,7 +229,13 @@ func buildStorageStack(
 		VersionView:                stack.VersionViews,
 		MapChunksByDocs:            cdm.MapChunksByDocs,
 		TargetChunkAlive: func(ctx context.Context, kbID string, versionID int64, candidates []string) (map[string]struct{}, error) {
-			view, err := stack.VersionViews.Get(ctx, kbID, versionID, "")
+			digest := index.TargetDocDigestFromContext(ctx)
+			if digest == "" && rn != nil {
+				if v, err := rn.GetVersion(ctx, kbID, versionID); err == nil {
+					digest = v.DocIDSetHash
+				}
+			}
+			view, err := stack.VersionViews.Get(ctx, kbID, versionID, digest)
 			if err != nil {
 				return nil, err
 			}

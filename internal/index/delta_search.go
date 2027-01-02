@@ -46,6 +46,27 @@ const (
 	vecstoreMaxSearchTopK = 4096
 )
 
+type targetDocDigestCtxKey struct{}
+
+// WithTargetDocDigest attaches the authoritative document-set digest for the
+// target version to ctx so TargetChunkAlive can reuse verified VersionView
+// L0/L1 caches without triggering an uncached full L2 rebuild.
+func WithTargetDocDigest(ctx context.Context, digest string) context.Context {
+	if digest == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, targetDocDigestCtxKey{}, digest)
+}
+
+// TargetDocDigestFromContext extracts the target version's document-set digest
+// attached by WithTargetDocDigest, or returns "" if absent.
+func TargetDocDigestFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(targetDocDigestCtxKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
 type deltaCacheKey struct {
 	kbID            string
 	baseVersionID   int64

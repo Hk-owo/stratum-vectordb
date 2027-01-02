@@ -576,6 +576,9 @@ func TestTriggerBuildReplaceable_ChainedSupersedePreservesPrevDoneBarrier(t *tes
 	})
 	im.vectorIndexClient = wrapped
 	defer func() { _ = im.Close() }()
+	var closeDropOnce sync.Once
+	closeDrop := func() { closeDropOnce.Do(func() { close(releaseDrop) }) }
+	defer closeDrop()
 
 	// Build A (v1, replaceable) enters Save.
 	if err := im.TriggerBuildReplaceable(context.Background(), "kb-1", 1); err != nil {
@@ -589,27 +592,32 @@ func TestTriggerBuildReplaceable_ChainedSupersedePreservesPrevDoneBarrier(t *tes
 	}
 	<-dropStarted
 
-	// Build B (v1, replaceable) chains behind A.done (started=false while waiting).
+	// Build B (v1, replaceable) chains behind A.done, then v3 supersedes B
+	// before B starts and we wait briefly so B can exit and clear activeBuilds.
 	if err := im.TriggerBuildReplaceable(context.Background(), "kb-1", 1); err != nil {
 		t.Fatalf("TriggerBuildReplaceable v1 (B): %v", err)
 	}
-	// v3 supersedes B before B starts.
 	if err := im.TriggerBuildReplaceable(context.Background(), "kb-1", 3); err != nil {
 		t.Fatalf("TriggerBuildReplaceable v3: %v", err)
 	}
-	// Build C (v1, non-replaceable) must inherit A.done from B.
+	time.Sleep(30 * time.Millisecond)
+
+	// Build C (v1, non-replaceable) must still find A's barrier in im.cleaning
+	// even after B has exited.
 	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
 		t.Fatalf("TriggerBuild v1 (C): %v", err)
 	}
 	time.Sleep(50 * time.Millisecond)
 
 	mu.Lock()
-	if v1BuildCount != 1 {
-		t.Fatalf("build C started before build A's Drop finished! events=%v", events)
-	}
+	gotCount := v1BuildCount
+	gotEvents := append([]string(nil), events...)
 	mu.Unlock()
+	if gotCount != 1 {
+		t.Fatalf("build C started before build A's Drop finished! events=%v", gotEvents)
+	}
 
-	close(releaseDrop)
+	closeDrop()
 	waitIndexLoaded(t, im, "kb-1", 1)
 
 	mu.Lock()
@@ -864,6 +872,9 @@ func TestTriggerBuildReplaceable_SameKeyRebuildSerializesBehindSupersededDrop(t 
 	})
 	im.vectorIndexClient = wrapped
 	defer func() { _ = im.Close() }()
+	var closeDropOnce sync.Once
+	closeDrop := func() { closeDropOnce.Do(func() { close(releaseDrop) }) }
+	defer closeDrop()
 
 	if err := im.TriggerBuildReplaceable(context.Background(), "kb-1", 1); err != nil {
 		t.Fatalf("TriggerBuildReplaceable v1: %v", err)
@@ -884,12 +895,14 @@ func TestTriggerBuildReplaceable_SameKeyRebuildSerializesBehindSupersededDrop(t 
 
 	// New build-2 must NOT have started before drop-1 finishes.
 	mu.Lock()
-	if v1BuildCount != 1 {
-		t.Fatalf("v1 build-2 started before superseded drop-1 finished! events=%v", events)
-	}
+	gotCount := v1BuildCount
+	gotEvents := append([]string(nil), events...)
 	mu.Unlock()
+	if gotCount != 1 {
+		t.Fatalf("v1 build-2 started before superseded drop-1 finished! events=%v", gotEvents)
+	}
 
-	close(releaseDrop)
+	closeDrop()
 	waitIndexLoaded(t, im, "kb-1", 1)
 	waitIndexLoaded(t, im, "kb-1", 2)
 

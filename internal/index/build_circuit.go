@@ -17,9 +17,7 @@ type activeBuild struct {
 	cancel         context.CancelFunc
 	replaceable    bool
 	superseded     bool
-	started        bool
 	stateScheduled bool
-	prevDone       <-chan struct{}
 	done           chan struct{}
 }
 

@@ -72,7 +72,12 @@ func (im *IndexManagerImpl) reportBuildCancelledForHandle(kbID string, versionID
 
 	key := indexKey{kbID, versionID}
 	im.mu.Lock()
-	shouldReport := handle != nil && handle.stateScheduled && im.activeBuilds[key] == handle
+	cur, exists := im.activeBuilds[key]
+	// Allow cancellation reporting if this handle is still the active entry OR
+	// has already cleaned itself up without any newer build taking over the key
+	// (supersedeStaleReplaceableBuildsLocked advanced buildGen by exactly 1).
+	stillOwner := cur == handle || (!exists && handle != nil && im.buildGen[key] == handle.gen+1)
+	shouldReport := handle != nil && handle.stateScheduled && stillOwner
 	if shouldReport {
 		handle.stateScheduled = false
 	}

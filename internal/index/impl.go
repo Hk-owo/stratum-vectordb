@@ -400,6 +400,12 @@ type IndexManagerImpl struct {
 	cond    *sync.Cond
 	loaded  map[indexKey]*loadedIndex
 	loading map[indexKey]bool // builds or loads currently in progress
+	// cleaning tracks the completion channel of any started build for key until
+	// ALL of its vecstore work and cleanup (including abortRewrite/dropEvicted
+	// Drop RPCs) have finished. Stored independently of activeBuilds so an
+	// intermediate cancelled build exiting cannot erase an earlier in-flight
+	// cleanup barrier. Guarded by mu.
+	cleaning map[indexKey]chan struct{}
 
 	// buildStateMu serializes BuildScheduled/BuildCancelled notifications bound
 	// to specific activeBuild handles so concurrent admission and superseding
