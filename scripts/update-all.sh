@@ -103,14 +103,15 @@ else
 fi
 
 # ---------- 2. Go 二进制 ----------
-echo "==> [构建] Go 二进制(stratum / stratum-gateway / stratum-router / mock-embed)…"
+echo "==> [构建] Go 二进制(stratum / stratum-gateway / stratum-router / stratumctl / mock-embed)…"
 go build -o "$BIN/stratum" ./cmd/stratum/
 go build -o "$BIN/stratum-gateway" ./cmd/stratum-gateway/
 go build -o "$BIN/stratum-router" ./cmd/stratum-router/
+go build -o "$BIN/stratumctl" ./cmd/stratumctl/
 go build -o "$BIN/mock-embed" ./integration/docker/mock_embed_server.go
 
 echo "==> [构建] 完成,二进制时间戳:"
-ls -la --time-style=+%Y-%m-%d_%H:%M:%S "$BIN"/stratum "$BIN"/stratum-gateway "$BIN"/stratum-router "$BIN"/mock-embed
+ls -la --time-style=+%Y-%m-%d_%H:%M:%S "$BIN"/stratum "$BIN"/stratum-gateway "$BIN"/stratum-router "$BIN"/stratumctl "$BIN"/mock-embed
 
 # ---------- 2b. 前端(web/dist) ----------
 # gateway 的 -static 指向 web/dist,控制台页面(含「运维」页)就是它。少了这一步,

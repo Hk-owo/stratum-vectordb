@@ -3,9 +3,12 @@ package client
 import (
 	"context"
 	"fmt"
+	"net"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 
 	pb "stratum/api/proto/stratum"
 	"stratum/internal/rpcpool"
@@ -18,10 +21,13 @@ import (
 // that only the caller can make (docs/参考/client-integration-guide.md §1).
 type Client struct {
 	conn  *grpc.ClientConn
+	addr  string
 	kb    pb.KnowledgeBaseServiceClient
 	query pb.QueryServiceClient
 	admin pb.AdminServiceClient
 	store *Store
+	token string
+	cache QueryCache
 
 	// now and newID are injectable so tests can hold the clock and the key
 	// generator still.
@@ -29,8 +35,69 @@ type Client struct {
 	newID func() string
 }
 
+// DialOption customizes a Client created by Dial.
+type DialOption func(*dialConfig)
+
+type dialConfig struct {
+	token              string
+	allowInsecureToken bool
+	cache              QueryCache
+}
+
+// WithToken attaches a service-station credential to every outbound RPC.
+// Accepts either a raw token or a "Bearer <token>" value.
+//
+// Because rpcpool.DefaultDialer currently uses plaintext gRPC, Dial refuses to
+// send a token to non-loopback addresses unless WithAllowInsecureToken(true) is
+// explicitly set (CWE-319 protection).
+func WithToken(token string) DialOption {
+	return func(cfg *dialConfig) {
+		cfg.token = strings.TrimSpace(token)
+	}
+}
+
+// WithAllowInsecureToken explicitly permits sending a Bearer token over a
+// plaintext connection to a non-loopback address (e.g. inside a trusted private
+// network or behind an external TLS tunnel).
+func WithAllowInsecureToken(allow bool) DialOption {
+	return func(cfg *dialConfig) {
+		cfg.allowInsecureToken = allow
+	}
+}
+
+// WithQueryCache attaches an optional client-side query cache for immutable
+// versioned queries.
+func WithQueryCache(cache QueryCache) DialOption {
+	return func(cfg *dialConfig) {
+		cfg.cache = cache
+	}
+}
+
+// isLoopbackAddr reports whether addr targets the local loopback interface.
+func isLoopbackAddr(addr string) bool {
+	host := strings.TrimSpace(addr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // Dial connects to addr and records this client's work under stateDir.
-func Dial(addr, stateDir string) (*Client, error) {
+func Dial(addr, stateDir string, opts ...DialOption) (*Client, error) {
+	var cfg dialConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if cfg.token != "" && !cfg.allowInsecureToken && !isLoopbackAddr(addr) {
+		return nil, fmt.Errorf("client: refusing to send auth token over plaintext connection to remote address %q (use a loopback address, TLS tunnel, or WithAllowInsecureToken(true))", addr)
+	}
 	conn, err := rpcpool.DefaultDialer().Dial(addr)
 	if err != nil {
 		return nil, fmt.Errorf("client: dial %s: %w", addr, err)
@@ -42,14 +109,41 @@ func Dial(addr, stateDir string) (*Client, error) {
 	}
 	return &Client{
 		conn:  conn,
+		addr:  strings.TrimSpace(addr),
 		kb:    pb.NewKnowledgeBaseServiceClient(conn),
 		query: pb.NewQueryServiceClient(conn),
 		admin: pb.NewAdminServiceClient(conn),
 		store: store,
+		token: cfg.token,
+		cache: cfg.cache,
 		now:   time.Now,
 		newID: newRequestID,
 	}, nil
 }
+
+// AuthContext returns ctx with the client's station credential attached (if set).
+func (c *Client) AuthContext(ctx context.Context) context.Context {
+	if c.token == "" {
+		return ctx
+	}
+	val := c.token
+	if !strings.HasPrefix(strings.ToLower(val), "bearer ") {
+		val = "Bearer " + val
+	}
+	return metadata.AppendToOutgoingContext(ctx, "authorization", val)
+}
+
+// QueryCache returns the configured query cache, or nil if caching is disabled.
+func (c *Client) QueryCache() QueryCache { return c.cache }
+
+// KBClient exposes the underlying KnowledgeBaseService gRPC client.
+func (c *Client) KBClient() pb.KnowledgeBaseServiceClient { return c.kb }
+
+// QueryClient exposes the underlying QueryService gRPC client.
+func (c *Client) QueryClient() pb.QueryServiceClient { return c.query }
+
+// AdminClient exposes the underlying AdminService gRPC client.
+func (c *Client) AdminClient() pb.AdminServiceClient { return c.admin }
 
 // Close releases the connection. The local records stay on disk, which is the
 // point: they outlive this process.
@@ -85,7 +179,7 @@ func (c *Client) CreateKnowledgeBase(ctx context.Context, name, embedAddr, model
 	for _, opt := range opts {
 		opt(req)
 	}
-	resp, err := c.kb.CreateKnowledgeBase(ctx, req)
+	resp, err := c.kb.CreateKnowledgeBase(c.AuthContext(ctx), req)
 	if err != nil {
 		return "", fmt.Errorf("client: CreateKnowledgeBase: %w", err)
 	}
@@ -96,7 +190,7 @@ func (c *Client) CreateKnowledgeBase(ctx context.Context, name, embedAddr, model
 // kbID (0 = unbounded). It returns the version IDs immediately marked Deleting
 // (cleaned up asynchronously) and the remaining live version count.
 func (c *Client) UpdateKnowledgeBaseMaxVersions(ctx context.Context, kbID string, maxVersions int32) ([]int64, int32, error) {
-	resp, err := c.kb.UpdateKnowledgeBaseMaxVersions(ctx, &pb.UpdateKnowledgeBaseMaxVersionsRequest{
+	resp, err := c.kb.UpdateKnowledgeBaseMaxVersions(c.AuthContext(ctx), &pb.UpdateKnowledgeBaseMaxVersionsRequest{
 		KnowledgeBaseId: kbID,
 		MaxVersions:     maxVersions,
 	})
@@ -116,6 +210,16 @@ func (c *Client) UpdateKnowledgeBaseMaxVersions(ctx context.Context, kbID string
 //     it even if the response never arrives (the server echoes it back as well,
 //     §7 Step 4 — both ends now agree on the same value).
 func (c *Client) Submit(ctx context.Context, kbID string, changes []Change) (PendingWrite, error) {
+	return c.SubmitWithParent(ctx, kbID, 0, changes)
+}
+
+// SubmitWithParent sends one batch anchored on parentVersionID (0 for root) and
+// records it locally so a subsequent Resend preserves both the idempotency key
+// and the chosen parent version.
+func (c *Client) SubmitWithParent(ctx context.Context, kbID string, parentVersionID int64, changes []Change) (PendingWrite, error) {
+	if parentVersionID < 0 {
+		return PendingWrite{}, fmt.Errorf("client: invalid negative parent_version_id %d", parentVersionID)
+	}
 	if len(changes) == 0 {
 		return PendingWrite{}, fmt.Errorf("client: Submit with no changes: the server refuses an empty batch (empty_changes)")
 	}
@@ -129,6 +233,8 @@ func (c *Client) Submit(ctx context.Context, kbID string, changes []Change) (Pen
 	record := PendingWrite{
 		ID:              key,
 		KnowledgeBaseID: kbID,
+		TargetAddr:      c.addr,
+		ParentVersionID: parentVersionID,
 		ClientRequestID: key,
 		Changes:         changes,
 		SubmittedAt:     c.now(),
@@ -162,8 +268,9 @@ func (c *Client) createVersion(ctx context.Context, w PendingWrite) (int64, erro
 		}
 		pbChanges = append(pbChanges, out)
 	}
-	resp, err := c.kb.CreateVersion(ctx, &pb.CreateVersionRequest{
+	resp, err := c.kb.CreateVersion(c.AuthContext(ctx), &pb.CreateVersionRequest{
 		KnowledgeBaseId: w.KnowledgeBaseID,
+		ParentVersionId: w.ParentVersionID,
 		ClientRequestId: w.ClientRequestID,
 		Changes:         pbChanges,
 	})
@@ -182,6 +289,9 @@ func (c *Client) Resend(ctx context.Context, id string) (PendingWrite, error) {
 	}
 	if !ok {
 		return PendingWrite{}, fmt.Errorf("client: no pending write %s", id)
+	}
+	if w.Settled {
+		return w, fmt.Errorf("client: %s is already settled (discarded or completed) and cannot be re-sent", id)
 	}
 	if len(w.Changes) == 0 {
 		// Not an error the caller can retry through: without the changes there is
@@ -219,7 +329,7 @@ func (c *Client) AwaitOnce(ctx context.Context, id string) (PendingWrite, *pb.Aw
 	if w.VersionID == 0 {
 		return w, nil, fmt.Errorf("client: %s has no version yet; its submission did not come back — re-send it (same key) first", id)
 	}
-	resp, err := c.kb.AwaitVersion(ctx, &pb.AwaitVersionRequest{
+	resp, err := c.kb.AwaitVersion(c.AuthContext(ctx), &pb.AwaitVersionRequest{
 		KnowledgeBaseId: w.KnowledgeBaseID,
 		VersionId:       w.VersionID,
 		Target:          pb.AwaitTarget_AWAIT_TARGET_QUERYABLE,
@@ -291,14 +401,16 @@ func (c *Client) Discard(ctx context.Context, id string) error {
 	if w.VersionID == 0 {
 		return fmt.Errorf("client: %s has no version to discard (its submission never came back)", id)
 	}
-	if _, err := c.kb.DiscardVersion(ctx, &pb.DiscardVersionRequest{
+	if _, err := c.kb.DiscardVersion(c.AuthContext(ctx), &pb.DiscardVersionRequest{
 		KnowledgeBaseId: w.KnowledgeBaseID,
 		VersionId:       w.VersionID,
 	}); err != nil {
 		return fmt.Errorf("client: DiscardVersion(%s/%d): %w", w.KnowledgeBaseID, w.VersionID, err)
 	}
-	w.Settled = true
-	return c.store.Upsert(w)
+	return c.store.Update(id, func(rec *PendingWrite) error {
+		rec.Settled = true
+		return nil
+	})
 }
 
 // ForgetChanges drops the local copy of a batch's changes while keeping the key
@@ -309,29 +421,75 @@ func (c *Client) Discard(ctx context.Context, id string) error {
 // after this call the record still identifies the version, but no re-send is
 // possible, which is exactly the state Decide's haveChanges argument describes.
 func (c *Client) ForgetChanges(id string) error {
-	w, ok, err := c.store.Get(id)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("client: no pending write %s", id)
-	}
-	w.Changes = nil
-	return c.store.Upsert(w)
+	return c.store.Update(id, func(w *PendingWrite) error {
+		w.Changes = nil
+		return nil
+	})
 }
 
 // MarkSettled records that a batch is finished with, so it stops showing up as
 // work in progress.
 func (c *Client) MarkSettled(id string) error {
-	w, ok, err := c.store.Get(id)
+	return c.store.Update(id, func(w *PendingWrite) error {
+		w.Settled = true
+		return nil
+	})
+}
+
+// QueryOptions configures a vector query executed through QueryWithOptions.
+type QueryOptions struct {
+	KnowledgeBaseID string
+	VersionID       int64 // 0 means active version (never served from cache before RPC)
+	Vector          []float32
+	TopK            int32
+	Threshold       *float32
+	Aggregation     pb.AggregationMethod
+	BypassCache     bool
+}
+
+// QueryWithOptions executes a vector query with optional client-side caching.
+//
+// Cache semantics:
+//   - Only requests explicitly pinned to VersionID > 0 may hit the local cache.
+//   - Unpinned queries (VersionID == 0) always go to the service station, then
+//     populate the cache under the concrete resp.VersionId returned by the server.
+//   - Responses flagged storage_degraded are never cached.
+func (c *Client) QueryWithOptions(ctx context.Context, opts QueryOptions) (*pb.QueryResponse, bool, error) {
+	if opts.VersionID < 0 {
+		return nil, false, fmt.Errorf("client: invalid negative version_id %d", opts.VersionID)
+	}
+	req := &pb.QueryRequest{
+		KnowledgeBaseId: opts.KnowledgeBaseID,
+		Vector:          opts.Vector,
+		TopK:            opts.TopK,
+		Aggregation:     opts.Aggregation,
+	}
+	if opts.VersionID > 0 {
+		v := opts.VersionID
+		req.VersionId = &v
+	}
+	if opts.Threshold != nil {
+		t := *opts.Threshold
+		req.Threshold = &t
+	}
+
+	if c.cache != nil && !opts.BypassCache && opts.VersionID > 0 {
+		key := NewQueryCacheKey(req, opts.VersionID)
+		if cached, ok, err := c.cache.Get(ctx, key); err == nil && ok {
+			return cached, true, nil
+		}
+	}
+
+	resp, err := c.query.Query(c.AuthContext(ctx), req)
 	if err != nil {
-		return err
+		return nil, false, fmt.Errorf("client: Query(%s): %w", opts.KnowledgeBaseID, err)
 	}
-	if !ok {
-		return fmt.Errorf("client: no pending write %s", id)
+
+	if c.cache != nil && !opts.BypassCache && !resp.GetStorageDegraded() && resp.GetVersionId() > 0 {
+		key := NewQueryCacheKey(req, resp.GetVersionId())
+		_ = c.cache.Put(ctx, key, resp)
 	}
-	w.Settled = true
-	return c.store.Upsert(w)
+	return resp, false, nil
 }
 
 // Query asks one vector question. The vector is the caller's: Stratum never
@@ -339,15 +497,13 @@ func (c *Client) MarkSettled(id string) error {
 // Quantized scores are approximate. To rerank in the application, request
 // more candidate documents than the final result count.
 func (c *Client) Query(ctx context.Context, kbID string, versionID int64, vector []float32, topK int) (*pb.QueryResponse, error) {
-	req := &pb.QueryRequest{KnowledgeBaseId: kbID, Vector: vector, TopK: int32(topK)}
-	if versionID != 0 {
-		req.VersionId = &versionID
-	}
-	resp, err := c.query.Query(ctx, req)
-	if err != nil {
-		return nil, fmt.Errorf("client: Query(%s): %w", kbID, err)
-	}
-	return resp, nil
+	resp, _, err := c.QueryWithOptions(ctx, QueryOptions{
+		KnowledgeBaseID: kbID,
+		VersionID:       versionID,
+		Vector:          vector,
+		TopK:            int32(topK),
+	})
+	return resp, err
 }
 
 // ListFailedVersions returns the versions the control layer declared
@@ -359,7 +515,7 @@ func (c *Client) Query(ctx context.Context, kbID string, versionID int64, vector
 // A read: nothing retries or abandons anything on its own. That decision is the
 // operator's, which is the whole point of the verdict being terminal for machines.
 func (c *Client) ListFailedVersions(ctx context.Context, knowledgeBaseID string) ([]*pb.FailedVersion, error) {
-	resp, err := c.admin.ListFailedVersions(ctx, &pb.ListFailedVersionsRequest{KnowledgeBaseId: knowledgeBaseID})
+	resp, err := c.admin.ListFailedVersions(c.AuthContext(ctx), &pb.ListFailedVersionsRequest{KnowledgeBaseId: knowledgeBaseID})
 	if err != nil {
 		return nil, fmt.Errorf("client: list failed versions: %w", err)
 	}
@@ -373,7 +529,7 @@ func (c *Client) ListFailedVersions(ctx context.Context, knowledgeBaseID string)
 // Only a version carrying a verdict can be abandoned — a healthy version is
 // DeleteVersion's business, and the server refuses it here.
 func (c *Client) ForceAbandonVersion(ctx context.Context, knowledgeBaseID string, versionID int64) ([]int64, error) {
-	resp, err := c.admin.ForceAbandonVersion(ctx, &pb.ForceAbandonVersionRequest{
+	resp, err := c.admin.ForceAbandonVersion(c.AuthContext(ctx), &pb.ForceAbandonVersionRequest{
 		KnowledgeBaseId: knowledgeBaseID,
 		VersionId:       versionID,
 	})

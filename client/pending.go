@@ -60,6 +60,8 @@ func (c Change) ToProto() (*pb.DocChange, error) {
 type PendingWrite struct {
 	ID              string    `json:"id"`
 	KnowledgeBaseID string    `json:"knowledge_base_id"`
+	TargetAddr      string    `json:"target_addr,omitempty"`
+	ParentVersionID int64     `json:"parent_version_id,omitempty"`
 	VersionID       int64     `json:"version_id"`
 	ClientRequestID string    `json:"client_request_id"`
 	Changes         []Change  `json:"changes"`
@@ -111,36 +113,72 @@ func (s *Store) saveAll(records []PendingWrite) error {
 	if err != nil {
 		return fmt.Errorf("client: encode state: %w", err)
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return fmt.Errorf("client: write %s: %w", tmp, err)
+	dir := filepath.Dir(s.path)
+	tmp, err := os.CreateTemp(dir, ".pending.json.tmp-*")
+	if err != nil {
+		return fmt.Errorf("client: create temp state file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("client: write %s: %w", tmpPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("client: close %s: %w", tmpPath, err)
 	}
 	// Rename last: the state file is either the previous version or the new one,
 	// never a mixture.
-	if err := os.Rename(tmp, s.path); err != nil {
+	if err := os.Rename(tmpPath, s.path); err != nil {
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("client: replace %s: %w", s.path, err)
 	}
 	return nil
 }
 
-// Upsert records a write (or replaces it, keyed by ID).
+// Upsert records a write (or replaces it, keyed by ID) under an exclusive file
+// lock so concurrent CLI invocations sharing a state directory cannot clobber
+// each other's records.
 func (s *Store) Upsert(w PendingWrite) error {
-	records, err := s.Load()
-	if err != nil {
-		return err
-	}
-	replaced := false
-	for i := range records {
-		if records[i].ID == w.ID {
-			records[i] = w
-			replaced = true
-			break
+	return s.withLock(func() error {
+		records, err := s.Load()
+		if err != nil {
+			return err
 		}
-	}
-	if !replaced {
-		records = append(records, w)
-	}
-	return s.saveAll(records)
+		replaced := false
+		for i := range records {
+			if records[i].ID == w.ID {
+				records[i] = w
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			records = append(records, w)
+		}
+		return s.saveAll(records)
+	})
+}
+
+// Update atomically reads, mutates, and persists the record with the given ID
+// under the same exclusive file lock as Upsert.
+func (s *Store) Update(id string, fn func(*PendingWrite) error) error {
+	return s.withLock(func() error {
+		records, err := s.Load()
+		if err != nil {
+			return err
+		}
+		for i := range records {
+			if records[i].ID == id {
+				if err := fn(&records[i]); err != nil {
+					return err
+				}
+				return s.saveAll(records)
+			}
+		}
+		return fmt.Errorf("client: no pending write %s", id)
+	})
 }
 
 // Get returns one record by ID.

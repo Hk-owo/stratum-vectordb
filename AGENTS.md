@@ -11,11 +11,12 @@ Stratum 是面向 RAG 的分布式、版本化（MVCC）向量知识库：Go 负
 - `cmd/stratum`：核心节点（`role=all|control|storage`）
 - `cmd/stratum-router`：无状态服务站（路由、选副本、熔断、鉴权、写入门控）
 - `cmd/stratum-gateway`：控制台 HTTP 网关（只连服务站，不直连拓扑）
+- `cmd/stratumctl`：统一 CLI 客户端（直连服务站，支持本机状态与不可变版本查询缓存）
 - `service/`：服务端编排层；`internal/`：核心实现；`client/`：Go SDK；`examples/`：示例
 - `api/proto/`：Protobuf 契约与生成代码（Go 输出至 `api/proto/{stratum,kvraft,vecstore}/`，**禁止手改生成文件**）
 - `vecstore/`：C++17 向量引擎（依赖根目录 `faiss` 软链 + RocksDB + gRPC），由根目录 `CMakeLists.txt` 驱动
-- `web/`：React 19 + Vite 控制台（`oxlint` + `vitest`）；`web/src-tauri/`：Tauri Rust 桌面端
-- `scripts/`：集群编排（`cluster.sh`）、本地启停（`gateway.sh`）、架构检查（`check-cpp-arch.py`）、运维 CLI（`ops/*.sh`）
+- `web/`：React 19 + Vite Web 控制台（`oxlint` + `vitest`）
+- `scripts/`：集群编排（`cluster.sh`）、本地启停（`gateway.sh`）、架构检查（`check-cpp-arch.py`）、配置生成（`ops/gen-config.py`）
 - `integration/`：真实栈与 Docker（T4）集成测试
 - `docs/`：本地维护的技术设计文档与 ADR（不入 Git）；`docs.bak-20261214/` 为历史备份，**勿作为现行规范引用**
 
@@ -73,7 +74,6 @@ make fmt
 make lint-go      # gofmt + go vet -tags=docker + golangci-lint (含 depguard)
 make lint-cpp     # scripts/check-cpp-arch.py + clang-format + clang-tidy
 make lint-web     # cd web && npm run lint (oxlint --deny-warnings)
-make lint-rust    # cargo fmt --check + cargo clippy -D warnings
 make lint-sh      # shellcheck
 
 # 架构测试（Go AST 架构不变量 + C++ 头文件边界）
