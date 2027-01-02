@@ -70,7 +70,7 @@ fmt:
 	gofmt -w .
 	@if [ -x "$(CLANG_FORMAT)" ]; then "$(CLANG_FORMAT)" -i $(CPP_FILES); fi
 
-.PHONY: test-go test-web test-web-contract test-race test-integration test-docker test-cpp
+.PHONY: test-go test-web test-web-contract test-race test-integration test-docker test-cpp bench-go bench-cpp perf-gate stress-docker
 
 test: test-go test-web
 
@@ -96,3 +96,22 @@ test-docker:
 
 test-cpp:
 	ctest --test-dir build --output-on-failure --no-tests=error
+
+bench-go:
+	go test -run='^$$' -bench=. -benchmem -count=3 \
+		./internal/splitter ./internal/wal ./internal/docstore ./internal/versionview \
+		./internal/router ./service ./internal/kvraft ./client $(GO_BENCH_FLAGS)
+
+bench-cpp:
+	cmake --build build --target vecstore_tests -j"$$(nproc)"
+	./build/vecstore/vecstore_tests \
+		--gtest_filter='StorageBenchmark.*:GrpcBenchmark.*:LatencyBenchmark.DISABLED_CompareQueryLatencyFP16AndSQ8' \
+		--gtest_also_run_disabled_tests
+
+perf-gate:
+	./verify/verify.sh perf
+
+stress-docker:
+	STRATUM_STRESS=1 go test ./integration/docker/... -tags=docker \
+		-run 'TestT4_QueryLatency|TestT4_QueryConcurrencyCurve|TestT4_MixedReadWriteBuildGC|TestT4_ConcurrentWriteThroughput|TestT4_DegradedAndCatchupLatency|TestT4_MultiVersionEviction' \
+		-v -timeout 45m -count=1 $(GO_TEST_FLAGS)

@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -77,14 +78,88 @@ func stressDeletePercent() int {
 }
 
 // stressVersions is how many versions the eviction case keeps in rotation.
-// Override with STRATUM_STRESS_VERSIONS.
+// Default 20 exceeds the node default index_manager.lru_capacity (16) so LRU
+// eviction is guaranteed to trigger. Override with STRATUM_STRESS_VERSIONS.
 func stressVersions() int {
 	if v := os.Getenv("STRATUM_STRESS_VERSIONS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 1 {
 			return n
 		}
 	}
-	return 6
+	return 20
+}
+
+// stressConcurrency is the concurrent worker count for steady-state query
+// load measurements. Override with STRATUM_STRESS_CONCURRENCY.
+func stressConcurrency() int {
+	if v := os.Getenv("STRATUM_STRESS_CONCURRENCY"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 8
+}
+
+// queryVectorPool generates n distinct, deterministic, non-negative held-out
+// unit vectors so warm/concurrent latency loops do not repeatedly walk the
+// exact same HNSW path or hit the same cache lines.
+func queryVectorPool(n, dim int) [][]float32 {
+	if n < 1 {
+		n = 1
+	}
+	rng := rand.New(rand.NewSource(20261231))
+	pool := make([][]float32, n)
+	for i := 0; i < n; i++ {
+		v := make([]float32, dim)
+		var norm2 float64
+		for d := 0; d < dim; d++ {
+			x := rng.Float32()
+			v[d] = x
+			norm2 += float64(x) * float64(x)
+		}
+		if norm2 > 0 {
+			// Use Newton-Raphson sqrt for L2 unit normalization.
+			s := norm2
+			for k := 0; k < 8; k++ {
+				s = 0.5 * (s + norm2/s)
+			}
+			inv := float32(1.0 / s)
+			for d := 0; d < dim; d++ {
+				v[d] *= inv
+			}
+		}
+		pool[i] = v
+	}
+	return pool
+}
+
+// waitHealthOK polls AdminService.HealthCheck directly on addr until it
+// responds cleanly. Unlike serveFrom/Query, HealthCheck does not touch or
+// warm any index artifact, keeping subsequent cold-load timings honest.
+func waitHealthOK(ctx context.Context, addr string, timeout time.Duration) error {
+	_, _, admin, conn, err := dialNode(addr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	deadline := time.Now().Add(timeout)
+	for {
+		callCtx, cancel := context.WithTimeout(asStation(ctx), 3*time.Second)
+		_, err := admin.HealthCheck(callCtx, &pb.HealthCheckRequest{})
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 }
 
 func stressTimeout() time.Duration {
@@ -568,54 +643,66 @@ func TestT4_QueryLatency(t *testing.T) {
 		}
 	}
 
-	// --- Cold: restart one storage node and time its FIRST query. ---
+	// --- Cold: restart one storage node and time its FIRST direct query. ---
+	// Must target the restarted replica directly (storageReplicaAddrs[coldIdx]),
+	// NOT storageAddrs[coldIdx] (which TestMain rewrites to the station router
+	// and could route to another warm replica). Wait for readiness via
+	// AdminService.HealthCheck so no index artifact is warmed before timing.
 	killNode(t, storageServices[coldIdx])
 	startNode(t, storageServices[coldIdx])
-	if err := waitForListen(storageAddrs[coldIdx], 60*time.Second); err != nil {
-		t.Fatalf("storage %d did not come back after restart: %v", coldIdx+1, err)
+	coldDirectAddr := storageReplicaAddrs[coldIdx]
+	if err := waitForListen(coldDirectAddr, 60*time.Second); err != nil {
+		t.Fatalf("storage %d (%s) did not come back after restart: %v", coldIdx+1, coldDirectAddr, err)
 	}
-	// Wait until the ROUTER can see the node again, without counting that wait as
-	// part of the measurement. The port being open is not the same as the routing
-	// layer knowing the node is back, and a query sent in that window is refused
-	// with "all nodes unavailable" — a statement about the topology, not about the
-	// index, and not what this test measures.
-	routeDeadline := time.Now().Add(60 * time.Second)
-	for {
-		if _, err := serveFrom(ctx, storageAddrs[coldIdx], kbID, versionID); err == nil ||
-			!strings.Contains(err.Error(), "all nodes unavailable") {
-			break
-		}
-		if time.Now().After(routeDeadline) {
-			t.Fatalf("storage %d never became routable again after its restart", coldIdx+1)
-		}
-		time.Sleep(200 * time.Millisecond)
+	if err := waitHealthOK(ctx, coldDirectAddr, 60*time.Second); err != nil {
+		t.Fatalf("storage %d (%s) health check never succeeded after restart: %v", coldIdx+1, coldDirectAddr, err)
 	}
 
-	// Establish ONE persistent HTTP/2 client channel to the restarted target for
-	// the cold measurement and subsequent warm steady-state loop (measuring real
-	// persistent-connection query latency instead of per-call TCP/HTTP/2 dials).
-	_, qClient, _, qConn, err := dialNode(storageAddrs[coldIdx])
+	// Establish ONE persistent HTTP/2 client channel directly to the restarted
+	// replica for the honest cold-load measurement.
+	_, coldClient, _, coldConn, err := dialNode(coldDirectAddr)
 	if err != nil {
-		t.Fatalf("dial %s for persistent query measurements: %v", storageAddrs[coldIdx], err)
+		t.Fatalf("dial %s for cold query measurement: %v", coldDirectAddr, err)
 	}
-	defer qConn.Close()
-	defaultVec := queryVector(768)
+	defer coldConn.Close()
+
+	queries := stressQueries()
+	vecPool := queryVectorPool(max(queries, 256), 768)
 
 	// The port being open is not the same as the artifact being loaded: that is
-	// exactly the work the cold query pays for.
+	// exactly the work the cold query pays for (disk read + CRC-32C + HNSW Load).
 	coldStart := time.Now()
-	if _, err := serveVectorWithClient(ctx, qClient, kbID, versionID, defaultVec, 5); err != nil {
-		t.Fatalf("the cold query on the restarted node failed: %v", err)
+	coldResp, err := serveVectorWithClient(asStation(ctx), coldClient, kbID, versionID, vecPool[0], 5)
+	if err != nil {
+		t.Fatalf("the cold query on the restarted node %s failed: %v", coldDirectAddr, err)
 	}
 	cold := time.Since(coldStart)
-	t.Logf("COLD first query on a restarted replica (persistent HTTP/2 client connection, index loaded from disk): %v", cold)
+	if len(coldResp.Results) == 0 {
+		t.Fatalf("the cold query on %s returned no results", coldDirectAddr)
+	}
+	t.Logf("COLD first query on restarted replica %s (direct persistent HTTP/2, index loaded from disk): %v", coldDirectAddr, cold)
 
-	// --- Warm (reusing persistent HTTP/2 connection) ---
-	queries := stressQueries()
+	// --- Warm (reusing persistent HTTP/2 connection through station, held-out vector pool) ---
+	_, qClient, _, qConn, err := dialNode(storageAddrs[coldIdx])
+	if err != nil {
+		t.Fatalf("dial %s for persistent warm query measurements: %v", storageAddrs[coldIdx], err)
+	}
+	defer qConn.Close()
+
+	// Warmup phase (discarded from latency distribution).
+	warmupN := max(queries/10, 10)
+	for i := 0; i < warmupN; i++ {
+		if _, err := serveVectorWithClient(ctx, qClient, kbID, versionID, vecPool[i%len(vecPool)], 5); err != nil {
+			t.Fatalf("warmup query %d/%d failed: %v", i+1, warmupN, err)
+		}
+	}
+
+	// Serial steady-state baseline (c=1) with distinct held-out vectors.
 	warm := make([]time.Duration, 0, queries)
+	serialStart := time.Now()
 	for i := 0; i < queries; i++ {
 		start := time.Now()
-		resp, err := serveVectorWithClient(ctx, qClient, kbID, versionID, defaultVec, 5)
+		resp, err := serveVectorWithClient(ctx, qClient, kbID, versionID, vecPool[i%len(vecPool)], 5)
 		if err != nil {
 			t.Fatalf("warm query %d/%d failed: %v", i+1, queries, err)
 		}
@@ -624,15 +711,49 @@ func TestT4_QueryLatency(t *testing.T) {
 			t.Fatalf("warm query %d/%d returned no results", i+1, queries)
 		}
 	}
+	serialQPS := float64(len(warm)) / time.Since(serialStart).Seconds()
 	p50, p95, p99, mean := percentiles(warm)
-	t.Logf("WARM queries=%d conn=persistent-http2 mean=%v p50=%v p95=%v p99=%v", len(warm), mean, p50, p95, p99)
+	t.Logf("WARM serial(c=1) queries=%d conn=persistent-http2 qps=%.1f mean=%v p50=%v p95=%v p99=%v",
+		len(warm), serialQPS, mean, p50, p95, p99)
+
+	// Concurrent steady-state measurement (c=stressConcurrency()).
+	conc := stressConcurrency()
+	concLat := make([]time.Duration, queries)
+	var concWg sync.WaitGroup
+	concErrs := make(chan error, conc)
+	concStart := time.Now()
+	for w := 0; w < conc; w++ {
+		concWg.Add(1)
+		go func(worker int) {
+			defer concWg.Done()
+			for i := worker; i < queries; i += conc {
+				start := time.Now()
+				resp, err := serveVectorWithClient(ctx, qClient, kbID, versionID, vecPool[i%len(vecPool)], 5)
+				concLat[i] = time.Since(start)
+				if err != nil {
+					concErrs <- fmt.Errorf("worker %d query %d: %w", worker, i, err)
+					return
+				}
+				if len(resp.Results) == 0 {
+					concErrs <- fmt.Errorf("worker %d query %d returned no results", worker, i)
+					return
+				}
+			}
+		}(w)
+	}
+	concWg.Wait()
+	concElapsed := time.Since(concStart)
+	close(concErrs)
+	for err := range concErrs {
+		t.Fatal(err)
+	}
+	concQPS := float64(len(concLat)) / concElapsed.Seconds()
+	cp50c, cp95c, cp99c, cmeanc := percentiles(concLat)
+	t.Logf("WARM concurrent(c=%d) queries=%d conn=persistent-http2 qps=%.1f mean=%v p50=%v p95=%v p99=%v",
+		conc, len(concLat), concQPS, cmeanc, cp50c, cp95c, cp99c)
 
 	// Zero-vector control: the same version on the same replica, queried with the
-	// all-zero vector this suite used to send everywhere. Reported in the same run
-	// so the two workloads can be compared directly rather than across commits —
-	// an all-zero vector is equidistant from every document, so the HNSW walk has
-	// nothing to prune with, and the difference is the price of measuring a
-	// workload no caller sends (v13 §5 #15).
+	// all-zero vector this suite used to send everywhere.
 	control := make([]time.Duration, 0, 20)
 	for i := 0; i < 20; i++ {
 		start := time.Now()
@@ -648,8 +769,8 @@ func TestT4_QueryLatency(t *testing.T) {
 	cp50, cp95, _, cmean := percentiles(control)
 	t.Logf("ZERO-VECTOR CONTROL queries=%d mean=%v p50=%v p95=%v", len(control), cmean, cp50, cp95)
 
-	t.Logf("QUERY-LATENCY SUMMARY: docs=%d conn=persistent-http2 queries=%d cold=%v p50=%v p95=%v p99=%v mean=%v zero_p50=%v",
-		docCount, len(warm), cold, p50, p95, p99, mean, cp50)
+	t.Logf("QUERY-LATENCY SUMMARY: docs=%d conn=persistent-http2 queries=%d cold=%v p50=%v p95=%v p99=%v mean=%v conc=%d conc_qps=%.1f conc_p99=%v zero_p50=%v",
+		docCount, len(warm), cold, p50, p95, p99, mean, conc, concQPS, cp99c, cp50)
 }
 
 // --- T4-6: §8.6(d) collection under real dead weight ------------------------
@@ -899,36 +1020,39 @@ func TestT4_MultiVersionEviction(t *testing.T) {
 		t.Fatalf("no storage replicas resolved for %s", kbID)
 	}
 	replicaAddr := replicaAddrs[0]
-	queryReplicaFresh := func(id int64) (*pb.QueryResponse, error) {
-		_, q, _, conn, err := dialNode(replicaAddr)
-		if err != nil {
-			return nil, err
-		}
-		defer conn.Close()
+	_, replicaQ, _, replicaConn, err := dialNode(replicaAddr)
+	if err != nil {
+		t.Fatalf("dial replica %s for eviction rotation: %v", replicaAddr, err)
+	}
+	defer replicaConn.Close()
+
+	rotVecs := queryVectorPool(max(len(ids)*4, 64), 768)
+	queryReplicaPersistent := func(id int64, vec []float32) (*pb.QueryResponse, error) {
 		v := id
-		return q.Query(asStation(ctx), &pb.QueryRequest{
+		return replicaQ.Query(asStation(ctx), &pb.QueryRequest{
 			KnowledgeBaseId: kbID,
 			VersionId:       &v,
 			MinVersion:      &v,
-			Vector:          queryVector(768),
+			Vector:          vec,
 			TopK:            5,
 		})
 	}
-	for _, id := range ids {
+	for i, id := range ids {
 		deadline := time.Now().Add(indexBuildTimeout())
 		for !replicaHasIndex(ctx, replicaAddr, kbID, id) {
 			if time.Now().After(deadline) {
 				t.Fatalf("timed out waiting for index artifact of %s v%d on %s before eviction rotation", kbID, id, replicaAddr)
 			}
-			_, _ = queryReplicaFresh(id)
+			_, _ = queryReplicaPersistent(id, rotVecs[i%len(rotVecs)])
 			time.Sleep(500 * time.Millisecond)
 		}
 	}
 
-	// Rotate: ask for each version in turn on the same replica, several times
-	// around, and require every answer to keep coming back non-empty.
+	// Rotate: ask for each version in turn on the same replica using a persistent
+	// connection and held-out vectors. With len(ids) > default lru_capacity (16),
+	// each full pass must evict older versions and reload them from disk.
 	rounds := 3
-	perRound := 0
+	rotLat := make([]time.Duration, 0, rounds*len(ids))
 	for round := 0; round < rounds; round++ {
 		// Alternate direction so eviction order is not the same every round.
 		order := make([]int, len(ids))
@@ -939,9 +1063,12 @@ func TestT4_MultiVersionEviction(t *testing.T) {
 				order[i] = len(ids) - 1 - i
 			}
 		}
-		for _, idx := range order {
+		for step, idx := range order {
 			id := ids[idx]
-			resp, err := queryReplicaFresh(id)
+			vec := rotVecs[(round*len(ids)+step)%len(rotVecs)]
+			start := time.Now()
+			resp, err := queryReplicaPersistent(id, vec)
+			rotLat = append(rotLat, time.Since(start))
 			if err != nil {
 				t.Fatalf("round %d: query on version %d failed: %v", round+1, id, err)
 			}
@@ -949,9 +1076,9 @@ func TestT4_MultiVersionEviction(t *testing.T) {
 				t.Fatalf("round %d: version %d returned no results after rotation — "+
 					"a version was evicted and came back wrong", round+1, id)
 			}
-			perRound++
 		}
 	}
-	t.Logf("EVICTION SUMMARY: versions=%d rounds=%d queries=%d — every version kept answering across rotation",
-		len(ids), rounds, perRound)
+	ep50, ep95, ep99, emean := percentiles(rotLat)
+	t.Logf("EVICTION SUMMARY: versions=%d rounds=%d queries=%d mean=%v p50=%v p95=%v p99=%v — every version kept answering across rotation",
+		len(ids), rounds, len(rotLat), emean, ep50, ep95, ep99)
 }

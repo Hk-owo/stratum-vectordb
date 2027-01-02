@@ -36,6 +36,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -57,6 +58,11 @@ func perfDocs() int {
 // perfQueries is warm queries per knowledge base.
 func perfQueries() int {
 	return envInt("STRATUM_PERF_QUERIES", 100)
+}
+
+// perfConcurrency is concurrent query workers per knowledge base.
+func perfConcurrency() int {
+	return envInt("STRATUM_PERF_CONCURRENCY", 8)
 }
 
 func envInt(key string, def int) int {
@@ -333,7 +339,15 @@ func TestStorageTopologyPerf_PlacementProfile(t *testing.T) {
 		totalDocs, totalBatches, totalWrite.Round(time.Millisecond), meanBatch.Round(time.Millisecond),
 		float64(totalDocs)/totalWrite.Seconds(), totalCatchup.Round(time.Millisecond), writeElapsed.Round(time.Second))
 
-	// --- Phase 3: query through the station, per KB ---
+	// --- Phase 3: query through the station, per KB (persistent HTTP/2 + held-out vectors) ---
+	_, qClient, _, qConn, err := dialNode(nodeAddrs[0])
+	if err != nil {
+		t.Fatalf("dial station %s for query phase: %v", nodeAddrs[0], err)
+	}
+	defer qConn.Close()
+	vecPool := queryVectorPool(max(queriesPerKB, 128), 768)
+	conc := perfConcurrency()
+
 	var all []time.Duration
 	for _, prof := range profiles {
 		newest := prof.versions[len(prof.versions)-1]
@@ -351,18 +365,44 @@ func TestStorageTopologyPerf_PlacementProfile(t *testing.T) {
 		for _, id := range prof.set {
 			_ = awaitDirectServable(t, ctx, storageAddrOf(t, id), prof.kbID, newest, 3*time.Minute)
 		}
-		for q := 0; q < queriesPerKB; q++ {
-			start := time.Now()
-			if _, err := serveVector(ctx, nodeAddrs[0], prof.kbID, newest, queryVector(768), 5); err != nil {
-				t.Fatalf("query %d of %s: %v", q, prof.kbID, err)
+		// Warmup (discarded from latency distribution).
+		warmupN := max(queriesPerKB/10, 5)
+		for q := 0; q < warmupN; q++ {
+			if _, err := serveVectorWithClient(ctx, qClient, prof.kbID, newest, vecPool[q%len(vecPool)], 5); err != nil {
+				t.Fatalf("warmup query %d of %s: %v", q, prof.kbID, err)
 			}
-			d := time.Since(start)
-			prof.latencies = append(prof.latencies, d)
-			all = append(all, d)
 		}
+		// Concurrent steady-state measurement over persistent HTTP/2 channel.
+		lat := make([]time.Duration, queriesPerKB)
+		var wg sync.WaitGroup
+		errs := make(chan error, conc)
+		qStart := time.Now()
+		for w := 0; w < conc; w++ {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				for q := worker; q < queriesPerKB; q += conc {
+					start := time.Now()
+					if _, err := serveVectorWithClient(ctx, qClient, prof.kbID, newest, vecPool[q%len(vecPool)], 5); err != nil {
+						errs <- fmt.Errorf("query %d of %s: %w", q, prof.kbID, err)
+						return
+					}
+					lat[q] = time.Since(start)
+				}
+			}(w)
+		}
+		wg.Wait()
+		qElapsed := time.Since(qStart)
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+		prof.latencies = append(prof.latencies, lat...)
+		all = append(all, lat...)
 		p50, p95, p99, mean := percentiles(append([]time.Duration(nil), prof.latencies...))
-		t.Logf("PERF query: kb=%s set=%v first_servable=%v n=%d p50=%v p95=%v p99=%v mean=%v",
-			prof.kbID, prof.set, firstServable.Round(time.Millisecond), len(prof.latencies),
+		t.Logf("PERF query: kb=%s set=%v conn=persistent-http2 conc=%d first_servable=%v n=%d qps=%.1f p50=%v p95=%v p99=%v mean=%v",
+			prof.kbID, prof.set, conc, firstServable.Round(time.Millisecond), len(prof.latencies),
+			float64(len(lat))/qElapsed.Seconds(),
 			p50.Round(time.Microsecond), p95.Round(time.Microsecond), p99.Round(time.Microsecond), mean.Round(time.Microsecond))
 	}
 	p50, p95, p99, mean := percentiles(append([]time.Duration(nil), all...))
