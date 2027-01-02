@@ -7,6 +7,9 @@ import (
 	"stratum/internal/storage"
 	"strings"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	pb "stratum/api/proto/stratum"
 	stratumerrors "stratum/internal/errors"
 )
@@ -322,9 +325,20 @@ func (s *AdminServer) ForceAbandonVersion(ctx context.Context, req *pb.ForceAban
 }
 
 // TriggerGC proxies an operator's synchronous GC trigger to the storage layer.
-// When knowledge_base_id is set, Forward routes to a replica holding that KB;
-// when empty, Forward picks a healthy storage node for a full-node sweep.
+// When knowledge_base_id is set, Forward enforces per-KB write authorization
+// and routes to a replica holding that KB; when empty, auth-enabled deployments
+// require an explicit StorageAdmin credential (matching StorageAdminServer)
+// before Forward picks a healthy storage node for a full-node sweep.
 func (s *AdminServer) TriggerGC(ctx context.Context, req *pb.TriggerGCRequest) (*pb.TriggerGCResponse, error) {
+	if req.GetKnowledgeBaseId() == "" && s.r.auth != nil {
+		p, err := s.r.auth.Authorize(ctx, "", true)
+		if err != nil {
+			return nil, err
+		}
+		if !p.StorageAdmin {
+			return nil, status.Error(codes.PermissionDenied, "cluster-wide TriggerGC requires an explicit storage_admin credential")
+		}
+	}
 	return forwarded(Forward(s.r, ctx, pb.AdminService_TriggerGC_FullMethodName, req.GetKnowledgeBaseId(), func(idx int, ctx context.Context) (*pb.TriggerGCResponse, error) {
 		return s.r.adminClient(ctx, idx).TriggerGC(ctx, req)
 	}))

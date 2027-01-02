@@ -2,6 +2,7 @@ package coordinator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -11,6 +12,7 @@ import (
 
 	"stratum/internal/chunkstore"
 	"stratum/internal/docstore"
+	stratumerrors "stratum/internal/errors"
 	"stratum/internal/gcbarrier"
 )
 
@@ -224,7 +226,7 @@ func (g *ChunkGarbageCollectorImpl) RunCycle(ctx context.Context, kbID string) (
 func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID string, exceptVersionID int64, waitIfBusy bool) (stats CycleStats, retErr error) {
 	stats = CycleStats{KBID: kbID}
 	defer func() {
-		if retErr != nil {
+		if retErr != nil && !errors.Is(retErr, stratumerrors.ErrNotKBReplica) {
 			g.metrics.recordFailure()
 		}
 	}()
@@ -433,6 +435,23 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 				var batchReclaimed, batchResurrected int
 				err := g.cfg.Barrier.WithChunkBatchDeleteGuard(kbID, batch, func(toDelete []string, resurrected int) error {
 					batchResurrected = resurrected
+					// If any pending chunk was temporarily shaded black by the
+					// write barrier, defer its retry instead of dropping it: a
+					// writer calls MarkChunk before mapping creation and may
+					// fail before writing the mapping.
+					if resurrected > 0 {
+						toDeleteSet := make(map[string]struct{}, len(toDelete))
+						for _, cid := range toDelete {
+							toDeleteSet[cid] = struct{}{}
+						}
+						var deferred []string
+						for _, cid := range batch {
+							if _, ok := toDeleteSet[cid]; !ok {
+								deferred = append(deferred, cid)
+							}
+						}
+						g.addPendingVecDeletes(kbID, deferred)
+					}
 					if len(toDelete) == 0 {
 						return nil
 					}
@@ -835,24 +854,27 @@ func (g *ChunkGarbageCollectorImpl) addPendingVecDeletes(kbID string, chunkIDs [
 	}
 }
 
-// takePendingVecDeletes drains pending vector-delete retries for kbID,
-// dropping any chunk that is now shaded black in blackChunks.
+// takePendingVecDeletes returns pending vector-delete retries for kbID that are
+// not currently shaded black, keeping black-shaded entries in the pending set
+// so a concurrent writer that fails after MarkChunk cannot permanently leak
+// the vector.
 func (g *ChunkGarbageCollectorImpl) takePendingVecDeletes(kbID string, blackChunks map[gcbarrier.ChunkKey]struct{}) []string {
 	g.pendingMu.Lock()
+	defer g.pendingMu.Unlock()
 	set := g.pendingVecDeletes[kbID]
 	if len(set) == 0 {
-		g.pendingMu.Unlock()
 		return nil
 	}
-	delete(g.pendingVecDeletes, kbID)
-	g.pendingMu.Unlock()
-
 	out := make([]string, 0, len(set))
 	for cid := range set {
 		if _, alive := blackChunks[gcbarrier.ParseChunkKey(cid)]; alive {
 			continue
 		}
+		delete(set, cid)
 		out = append(out, cid)
+	}
+	if len(set) == 0 {
+		delete(g.pendingVecDeletes, kbID)
 	}
 	sort.Strings(out)
 	return out

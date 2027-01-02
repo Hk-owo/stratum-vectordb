@@ -11,6 +11,7 @@ import (
 
 	"stratum/internal/chunkdoc"
 	"stratum/internal/docstore"
+	stratumerrors "stratum/internal/errors"
 	"stratum/internal/gcbarrier"
 	"stratum/internal/raft"
 	"stratum/internal/types"
@@ -986,5 +987,85 @@ func TestTriColorGC_Stage3b_PrunesInvisibleMVCCDocRecords(t *testing.T) {
 	}
 	if _, err := pds.ReadAt(ctx, h.kbID, "doc-c", 5); err == nil {
 		t.Fatal("doc-c@5 must remain tombstoned")
+	}
+}
+
+// TestTriColorGC_PendingVecDeleteDeferredWhenTemporarilyShadedBlack verifies
+// that a pending vector delete whose chunk is temporarily shaded black (e.g.
+// by a concurrent writer that fails after MarkChunk without creating a mapping)
+// is deferred rather than dropped, and reclaimed on the next unshaded cycle.
+func TestTriColorGC_PendingVecDeleteDeferredWhenTemporarilyShadedBlack(t *testing.T) {
+	ctx := context.Background()
+	h := newTriColorHarness(t, "kb-pending-defer", true, nil)
+	bcs := &batchCountingChunkStore{faultableGCChunkStore: h.cs}
+	h.gc.cfg.ChunkStore = bcs
+	h.seedVersion(t, 1, map[string][]string{"doc-live": {"chunk-live"}})
+	_ = bcs.Write(ctx, h.kbID, "chunk-pending", []float32{2})
+
+	h.gc.addPendingVecDeletes(h.kbID, []string{"chunk-pending"})
+
+	// Cycle 1: temporarily shade chunk-pending black during Phase 1 (simulating
+	// a writer that calls MarkChunk and later fails before writing a mapping).
+	h.gc.cfg.CycleHooks = &GCCycleHooks{
+		OnMidMark: func(kbID string, _ uint64) {
+			h.barrier.MarkChunk(kbID, "chunk-pending")
+		},
+	}
+	if _, err := h.gc.RunCycle(ctx, h.kbID); err != nil {
+		t.Fatalf("RunCycle (shaded): %v", err)
+	}
+	if ok, _ := bcs.Exists(ctx, h.kbID, "chunk-pending"); !ok {
+		t.Fatal("chunk-pending must not be deleted while shaded black")
+	}
+
+	// Cycle 2: no concurrent shading — deferred pending delete must now reclaim it.
+	h.gc.cfg.CycleHooks = nil
+	stats, err := h.gc.RunCycle(ctx, h.kbID)
+	if err != nil {
+		t.Fatalf("RunCycle (deferred retry): %v", err)
+	}
+	if stats.ReclaimedChunks != 1 {
+		t.Fatalf("deferred retry ReclaimedChunks = %d, want 1", stats.ReclaimedChunks)
+	}
+	if ok, _ := bcs.Exists(ctx, h.kbID, "chunk-pending"); ok {
+		t.Fatal("chunk-pending must be reclaimed once no longer shaded black")
+	}
+}
+
+// TestTriColorGC_SweepSkipsNonReplicaKB verifies that full-node Sweep skips
+// KBs for which this storage node is not a replica (ErrNotKBReplica) without
+// failing the sweep or incrementing failure metrics, while single-KB RunCycle
+// still surfaces ErrNotKBReplica to the caller.
+func TestTriColorGC_SweepSkipsNonReplicaKB(t *testing.T) {
+	ctx := context.Background()
+	h := newTriColorHarness(t, "kb-local", true, nil)
+	h.seedVersion(t, 1, map[string][]string{"doc-live": {"chunk-live"}})
+	_ = h.cs.Write(ctx, "kb-local", "chunk-dead", []float32{9})
+	_ = h.cdm.Write(ctx, "kb-local", "chunk-dead", "doc-dead")
+
+	h.rn.mu.Lock()
+	h.rn.kbs = append(h.rn.kbs, types.KnowledgeBaseMeta{KBID: "kb-remote"})
+	h.rn.mu.Unlock()
+
+	h.gc.mutationGuard.Store(&gcMutationGuard{
+		enter: func(c context.Context, kbID string) (context.Context, func(), error) {
+			if kbID == "kb-remote" {
+				return nil, nil, stratumerrors.ErrNotKBReplica
+			}
+			return c, func() {}, nil
+		},
+	})
+
+	if err := h.gc.Sweep(ctx); err != nil {
+		t.Fatalf("Sweep with non-replica KB failed: %v", err)
+	}
+	if ok, _ := h.cs.Exists(ctx, "kb-local", "chunk-dead"); ok {
+		t.Fatal("local KB orphan chunk-dead should have been reclaimed by Sweep")
+	}
+	if snap := h.gc.MetricsSnapshot(); snap.CyclesFailedTotal != 0 {
+		t.Fatalf("CyclesFailedTotal = %d, want 0 when skipping non-replica KB", snap.CyclesFailedTotal)
+	}
+	if _, err := h.gc.RunCycle(ctx, "kb-remote"); !errors.Is(err, stratumerrors.ErrNotKBReplica) {
+		t.Fatalf("RunCycle(kb-remote) = %v, want ErrNotKBReplica", err)
 	}
 }

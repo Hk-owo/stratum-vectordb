@@ -130,6 +130,11 @@ func (g *ChunkGarbageCollectorImpl) Sweep(ctx context.Context) error {
 			return err
 		}
 		if err := g.sweepKB(ctx, kb.KBID); err != nil {
+			if errors.Is(err, stratumerrors.ErrNotKBReplica) {
+				// This storage node is not a replica for kb.KBID; skipping it
+				// is normal in sharded deployments and must not fail the sweep.
+				continue
+			}
 			if firstErr == nil {
 				firstErr = fmt.Errorf("chunk-gc: sweep %s: %w", kb.KBID, err)
 			}

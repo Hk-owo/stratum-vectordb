@@ -26,3 +26,48 @@ func TestStorageAdminRequiresClusterCredentialAndControlRouting(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminServer_TriggerGC_ClusterWideRequiresStorageAdmin(t *testing.T) {
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(CredentialMetadataKey, "Bearer tok"))
+	req := &pb.TriggerGCRequest{} // empty knowledge_base_id -> full-node sweep
+
+	cases := []struct {
+		name      string
+		principal Principal
+		wantCode  codes.Code
+	}{
+		{
+			name:      "read-only single KB token denied",
+			principal: Principal{Grants: map[string]Grant{"kb-1": {Read: true}}},
+			wantCode:  codes.PermissionDenied,
+		},
+		{
+			name:      "single KB write token denied",
+			principal: Principal{Grants: map[string]Grant{"kb-1": {Write: true}}},
+			wantCode:  codes.PermissionDenied,
+		},
+		{
+			name:      "all-KB non-StorageAdmin token denied",
+			principal: Principal{AllKBs: true},
+			wantCode:  codes.PermissionDenied,
+		},
+		{
+			name:      "StorageAdmin token passes auth check",
+			principal: Principal{AllKBs: true, StorageAdmin: true},
+			// Router has no backends wired, so Forward fails with Unavailable (not PermissionDenied).
+			wantCode: codes.Unavailable,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := NewAdminServer(&Router{
+				auth: NewAuthenticator(func(string) (Principal, bool) { return tc.principal, true }),
+			})
+			_, err := srv.TriggerGC(ctx, req)
+			if got := status.Code(err); got != tc.wantCode {
+				t.Fatalf("TriggerGC(empty kb) status = %v (%v), want %v", got, err, tc.wantCode)
+			}
+		})
+	}
+}
