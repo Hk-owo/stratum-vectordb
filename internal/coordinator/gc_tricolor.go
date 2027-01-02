@@ -3,12 +3,14 @@ package coordinator
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
 	"go.uber.org/zap"
 
 	"stratum/internal/chunkstore"
+	"stratum/internal/docstore"
 	"stratum/internal/gcbarrier"
 )
 
@@ -131,6 +133,7 @@ type gcMetrics struct {
 	reclaimedChunksTotal   uint64
 	resurrectedChunksTotal uint64
 	reclaimedDerivedTotal  uint64
+	reclaimedDocTotal      uint64
 	lastMarkDurationSec    float64
 	lastQuiesceDurationSec float64
 	lastSweepDurationSec   float64
@@ -142,6 +145,7 @@ func (m *gcMetrics) recordSuccess(st CycleStats) {
 	m.reclaimedChunksTotal += uint64(st.ReclaimedChunks)
 	m.resurrectedChunksTotal += uint64(st.ResurrectedChunks)
 	m.reclaimedDerivedTotal += uint64(st.ReclaimedDerivedFiles)
+	m.reclaimedDocTotal += uint64(st.ReclaimedDocRecords)
 	m.lastMarkDurationSec = st.MarkDuration.Seconds()
 	m.lastQuiesceDurationSec = st.QuiesceDuration.Seconds()
 	m.lastSweepDurationSec = st.SweepDuration.Seconds()
@@ -163,6 +167,7 @@ func (m *gcMetrics) snapshot() GCMetricsSnapshot {
 		ReclaimedChunksTotal:       m.reclaimedChunksTotal,
 		ResurrectedChunksTotal:     m.resurrectedChunksTotal,
 		ReclaimedDerivedFilesTotal: m.reclaimedDerivedTotal,
+		ReclaimedDocRecordsTotal:   m.reclaimedDocTotal,
 		LastMarkDurationSec:        m.lastMarkDurationSec,
 		LastQuiesceDurationSec:     m.lastQuiesceDurationSec,
 		LastSweepDurationSec:       m.lastSweepDurationSec,
@@ -370,6 +375,25 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 	}
 	stats.ReclaimedDerivedFiles = derivedReclaimed
 
+	// Stage 3b (MVCC DocStore): prune invisible historical document records
+	// and leading dead tombstones while preserving all entries > maxLive or
+	// shaded black by the write barrier.
+	if pruner, ok := g.cfg.DocStore.(docstore.MVCCPruner); ok && len(blackVersions) > 0 {
+		liveSorted := make([]int64, 0, len(blackVersions))
+		for v := range blackVersions {
+			liveSorted = append(liveSorted, v)
+		}
+		sort.Slice(liveSorted, func(i, j int) bool { return liveSorted[i] < liveSorted[j] })
+		maxLive := liveSorted[len(liveSorted)-1]
+		prunedDocs, err := pruner.PruneInvisibleMVCC(ctx, kbID, liveSorted, maxLive, func(v int64) bool {
+			return g.cfg.Barrier.IsVersionMarked(kbID, v)
+		})
+		if err != nil {
+			return stats, fmt.Errorf("chunk-gc: stage3b PruneInvisibleMVCC(%s): %w", kbID, err)
+		}
+		stats.ReclaimedDocRecords = prunedDocs
+	}
+
 	// Stage 3b/3c: L2 mappings first, vectors second, batched flush.
 	allChunks, err := g.cfg.ChunkDocMapper.ListChunkIDs(ctx, kbID)
 	if err != nil {
@@ -512,7 +536,7 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 	if g.pacer != nil {
 		g.pacer.recordCycleDone(kbID, stats.MarkedDocs)
 	}
-	if g.logger != nil && (stats.ReclaimedChunks > 0 || stats.ReclaimedDerivedFiles > 0) {
+	if g.logger != nil && (stats.ReclaimedChunks > 0 || stats.ReclaimedDerivedFiles > 0 || stats.ReclaimedDocRecords > 0) {
 		g.logger.Info("chunk GC tri-color cycle completed",
 			zap.String("kb_id", kbID),
 			zap.Uint64("epoch", stats.Epoch),
@@ -522,6 +546,7 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 			zap.Int("reclaimed_chunks", stats.ReclaimedChunks),
 			zap.Int("resurrected_chunks", stats.ResurrectedChunks),
 			zap.Int("reclaimed_derived_files", stats.ReclaimedDerivedFiles),
+			zap.Int("reclaimed_doc_records", stats.ReclaimedDocRecords),
 			zap.Duration("mark_dur", stats.MarkDuration),
 			zap.Duration("quiesce_dur", stats.QuiesceDuration),
 			zap.Duration("sweep_dur", stats.SweepDuration))

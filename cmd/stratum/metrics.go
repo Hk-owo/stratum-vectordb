@@ -117,6 +117,10 @@ func metricsRegistry(src nodeMetricsSource) *prometheus.Registry {
 				Name: "stratum_gc_reclaimed_derived_files_total",
 				Help: "Orphan L1 derived files (.vview) reclaimed during Stage 3a.",
 			}, func() float64 { return float64(src.GCMetrics().ReclaimedDerivedFilesTotal) }),
+			prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name: "stratum_gc_reclaimed_doc_records_total",
+				Help: "Invisible MVCC document records and dead tombstones reclaimed during Stage 3b.",
+			}, func() float64 { return float64(src.GCMetrics().ReclaimedDocRecordsTotal) }),
 			prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 				Name: "stratum_gc_last_mark_seconds",
 				Help: "Duration of the most recent tri-color GC mark phase in seconds.",
