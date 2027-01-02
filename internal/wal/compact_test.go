@@ -187,3 +187,60 @@ func TestFileWAL_CompactDispatchOrderVersionIDBeforeBegin(t *testing.T) {
 		t.Fatalf("recovered changes = %+v, want [doc-v2] (v1 BEGIN bled into v2!)", got.Changes)
 	}
 }
+
+// TestFileWAL_CompactPreservesPairingBarrierOnRetryBegin pins the retry-BEGIN
+// sequence (ID1, ID2, BEGIN2, COMMIT2, BEGIN2_retry): dropping v2 would leave
+// ID1 followed by BEGIN2_retry and cause reopen to misbind v2's retry payload
+// onto uncommitted v1. Compact must preserve the pairing barrier so Recover
+// returns identical inputs before and after compaction.
+func TestFileWAL_CompactPreservesPairingBarrierOnRetryBegin(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "retry-begin-barrier.wal")
+	w := mustOpenFileWAL(t, path)
+
+	// v1 has only VERSION_ID (no local BEGIN); v2 completes, then a retry appends BEGIN2_retry.
+	if err := w.WriteVersionID(ctx, "kb-1", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.WriteVersionID(ctx, "kb-1", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.WriteBegin(ctx, "kb-1", 1, changesFixture("doc-v2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.WriteCommit(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.WriteBegin(ctx, "kb-1", 1, changesFixture("doc-v2-retry")); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeRecs, err := w.Recover(ctx)
+	if err != nil {
+		t.Fatalf("Recover before Compact: %v", err)
+	}
+	if len(beforeRecs) != 1 || beforeRecs[0].VersionID != 1 || len(beforeRecs[0].Changes) != 0 {
+		t.Fatalf("precondition before Compact = %+v, want v1 with empty Changes", beforeRecs)
+	}
+
+	if err := w.Compact(ctx); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened := mustOpenFileWAL(t, path)
+	defer mustCloseFileWAL(t, reopened)
+
+	afterRecs, err := reopened.Recover(ctx)
+	if err != nil {
+		t.Fatalf("Recover after Compact: %v", err)
+	}
+	if len(afterRecs) != 1 || afterRecs[0].VersionID != 1 {
+		t.Fatalf("Recover after Compact = %+v, want single uncommitted v1", afterRecs)
+	}
+	if len(afterRecs[0].Changes) != 0 || afterRecs[0].ParentVersionID != 0 {
+		t.Fatalf("v1 misbound to retry BEGIN after Compact: got %+v, want empty Changes and ParentVersionID=0", afterRecs[0])
+	}
+}

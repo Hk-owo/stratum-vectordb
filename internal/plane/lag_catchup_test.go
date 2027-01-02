@@ -474,12 +474,39 @@ func TestLagCatchup_MissingHistoryErrorPreservesP1AndAging(t *testing.T) {
 		t.Fatal("timed out waiting for failing MissingHistory")
 	}
 
+	// Wait until refreshMissingHistory finishes releasing histRefreshing under lc.mu
+	// (histDone fires before refreshMissingHistory acquires lc.mu to process the error).
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		lc.mu.Lock()
+		refreshing := lc.histRefreshing["kb-1"]
+		lc.mu.Unlock()
+		if !refreshing {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for refreshMissingHistory to finish")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
 	// Verify P1=[3] and its original t0 timestamp were preserved (not wiped by error).
 	lc.mu.Lock()
+	p1List := append([]int64(nil), lc.sched.p1Pending["kb-1"]...)
 	firstSeen, ok := lc.sched.p1FirstSeen[kbVersionKey{kbID: "kb-1", versionID: 3}]
 	lc.mu.Unlock()
+	hasV3 := false
+	for _, v := range p1List {
+		if v == 3 {
+			hasV3 = true
+			break
+		}
+	}
+	if !hasV3 {
+		t.Fatalf("p1Pending[kb-1] = %v, want version 3 preserved after MissingHistory error", p1List)
+	}
 	if !ok {
-		t.Fatal("P1 version 3 was wiped when MissingHistory returned an error")
+		t.Fatal("P1 version 3 firstSeen was wiped when MissingHistory returned an error")
 	}
 	if !firstSeen.Equal(time.Unix(1000, 0)) {
 		t.Fatalf("p1FirstSeen = %v, want original %v", firstSeen, time.Unix(1000, 0))

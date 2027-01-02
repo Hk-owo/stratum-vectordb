@@ -348,11 +348,17 @@ func (im *IndexManagerImpl) tryBaseDeltaSearch(
 	if deleted {
 		return nil, true, false, stratumerrors.ErrIndexNotReady
 	}
-	// Never compute or cache a version diff before this replica's contiguous
-	// data cursor has reached versionID: an in-progress follower catch-up can
+	// Never compute or cache a version diff before versionID has a durable
+	// commit marker on this replica: an in-progress follower catch-up can
 	// expose a partial document/chunk subset that would otherwise poison
-	// deltaCache permanently.
-	if im.cfg.LocalDataCursor != nil && im.cfg.LocalDataCursor(kbID) < versionID {
+	// deltaCache permanently. Checking the per-version commit marker also keeps
+	// Base+Delta working after restarts (when the in-memory cursor is 0) and
+	// across historical version gaps.
+	if im.cfg.HasCommittedVersion != nil {
+		if !im.cfg.HasCommittedVersion(ctx, kbID, versionID) {
+			return nil, false, false, nil
+		}
+	} else if im.cfg.LocalDataCursor != nil && im.cfg.LocalDataCursor(kbID) < versionID {
 		return nil, false, false, nil
 	}
 

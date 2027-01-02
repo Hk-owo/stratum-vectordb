@@ -93,18 +93,22 @@ func (w *FileWAL) Compact(ctx context.Context) error {
 	reader := bufio.NewReader(in)
 
 	type compactSlot struct {
+		kind      recordType
+		kbID      string
 		length    int64
 		versionID int64
 		drop      bool
 	}
 
 	// Pass 1: stream through the log recording only lightweight metadata
-	// (length, versionID, drop) and performing exact bidirectional
+	// (kind, kbID, length, versionID, drop) and performing exact bidirectional
 	// VERSION_ID<->BEGIN pairing matching rebuildIndex, without retaining
 	// record payloads in memory while holding w.mu.
 	var slots []compactSlot
 	pendingBegin := make(map[string]int)
 	pendingVersionID := make(map[string]int)
+	origBindings := make(map[int64]int) // uncommitted versionID -> paired BEGIN slot idx (-1 if unpaired)
+	versionKB := make(map[int64]string) // versionID -> kbID
 	var readOffset int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -120,45 +124,66 @@ func (w *FileWAL) Compact(ctx context.Context) error {
 		recLen := int64(len(raw.raw))
 		readOffset += recLen
 
+		slotKB := raw.kbID
+		if slotKB == "" {
+			slotKB = rec.kbID
+		}
 		idx := len(slots)
-		slots = append(slots, compactSlot{length: recLen, versionID: rec.versionID})
+		slots = append(slots, compactSlot{
+			kind:      rec.kind,
+			kbID:      slotKB,
+			length:    recLen,
+			versionID: rec.versionID,
+		})
 
 		switch rec.kind {
 		case recordTypeBegin:
 			// Mirror rebuildIndex's bidirectional pairing: in dispatch topology
 			// VERSION_ID precedes BEGIN, so pair with a waiting VERSION_ID first.
-			if vidIdx, ok := pendingVersionID[raw.kbID]; ok {
-				delete(pendingVersionID, raw.kbID)
+			if vidIdx, ok := pendingVersionID[slotKB]; ok {
+				delete(pendingVersionID, slotKB)
 				vid := slots[vidIdx].versionID
 				if w.committedVersions[vid] {
 					slots[vidIdx].drop = true
 					slots[idx].drop = true
 					reclaimed[vid] = true
+				} else {
+					origBindings[vid] = idx
 				}
 			} else {
-				pendingBegin[raw.kbID] = idx
+				pendingBegin[slotKB] = idx
 			}
 
 		case recordTypeVersionID:
-			if beginIdx, ok := takePendingBeginIdx(pendingBegin, rec.kbID); ok {
+			if slotKB != "" {
+				versionKB[rec.versionID] = slotKB
+			}
+			if beginIdx, ok := takePendingBeginIdx(pendingBegin, slotKB); ok {
 				if w.committedVersions[rec.versionID] {
 					slots[beginIdx].drop = true
 					slots[idx].drop = true
 					reclaimed[rec.versionID] = true
+				} else {
+					origBindings[rec.versionID] = beginIdx
 				}
-			} else if rec.kbID != "" {
+			} else if slotKB != "" {
 				// Wait for a following BEGIN (dispatch order) before deciding
 				// whether this VERSION_ID is unpaired.
-				if prevIdx, exists := pendingVersionID[rec.kbID]; exists {
-					if w.committedVersions[slots[prevIdx].versionID] {
+				if prevIdx, exists := pendingVersionID[slotKB]; exists {
+					prevVID := slots[prevIdx].versionID
+					if w.committedVersions[prevVID] {
 						slots[prevIdx].drop = true
-						reclaimed[slots[prevIdx].versionID] = true
+						reclaimed[prevVID] = true
+					} else {
+						origBindings[prevVID] = -1
 					}
 				}
-				pendingVersionID[rec.kbID] = idx
+				pendingVersionID[slotKB] = idx
 			} else if w.committedVersions[rec.versionID] {
 				slots[idx].drop = true
 				reclaimed[rec.versionID] = true
+			} else {
+				origBindings[rec.versionID] = -1
 			}
 
 		case recordTypeCommit:
@@ -179,12 +204,87 @@ func (w *FileWAL) Compact(ctx context.Context) error {
 		}
 	}
 
-	// Any remaining unpaired VERSION_ID that is already committed can be dropped.
+	// Any remaining unpaired VERSION_ID that is already committed can be dropped;
+	// uncommitted ones stay recorded as unpaired (-1).
 	for _, vidIdx := range pendingVersionID {
 		vid := slots[vidIdx].versionID
 		if w.committedVersions[vid] {
 			slots[vidIdx].drop = true
 			reclaimed[vid] = true
+		} else {
+			origBindings[vid] = -1
+		}
+	}
+
+	// Pairing-barrier invariant check: simulate rebuildIndex's bidirectional
+	// pairing on the surviving (!drop) slots. If dropping a KB's committed
+	// transactions would cause a lingering retry BEGIN to re-bind to a different
+	// uncommitted VERSION_ID (e.g. ID1, ID2, BEGIN2, COMMIT2, BEGIN2_retry),
+	// keep that KB's committed transactions intact as a pairing barrier.
+	if len(origBindings) > 0 {
+		simBegin := make(map[string]int)
+		simVID := make(map[string]int)
+		newBindings := make(map[int64]int, len(origBindings))
+		for i, s := range slots {
+			if s.drop {
+				continue
+			}
+			switch s.kind {
+			case recordTypeBegin:
+				if vidIdx, ok := simVID[s.kbID]; ok {
+					delete(simVID, s.kbID)
+					newBindings[slots[vidIdx].versionID] = i
+				} else {
+					simBegin[s.kbID] = i
+				}
+			case recordTypeVersionID:
+				if beginIdx, ok := takePendingBeginIdx(simBegin, s.kbID); ok {
+					newBindings[s.versionID] = beginIdx
+				} else if s.kbID != "" {
+					if prevIdx, exists := simVID[s.kbID]; exists {
+						newBindings[slots[prevIdx].versionID] = -1
+					}
+					simVID[s.kbID] = i
+				} else {
+					newBindings[s.versionID] = -1
+				}
+			}
+		}
+		for _, vidIdx := range simVID {
+			newBindings[slots[vidIdx].versionID] = -1
+		}
+
+		unsafeKBs := make(map[string]bool)
+		unsafeAll := false
+		for vid, wantIdx := range origBindings {
+			if newBindings[vid] != wantIdx {
+				if kb := versionKB[vid]; kb != "" {
+					unsafeKBs[kb] = true
+				} else {
+					unsafeAll = true
+				}
+			}
+		}
+		if unsafeAll || len(unsafeKBs) > 0 {
+			for i := range slots {
+				if !slots[i].drop {
+					continue
+				}
+				switch slots[i].kind {
+				case recordTypeBegin, recordTypeVersionID:
+					if unsafeAll || unsafeKBs[slots[i].kbID] {
+						slots[i].drop = false
+						if slots[i].kind == recordTypeVersionID {
+							delete(reclaimed, slots[i].versionID)
+						}
+					}
+				case recordTypeCommit:
+					if unsafeAll || unsafeKBs[versionKB[slots[i].versionID]] {
+						slots[i].drop = false
+						delete(reclaimed, slots[i].versionID)
+					}
+				}
+			}
 		}
 	}
 
