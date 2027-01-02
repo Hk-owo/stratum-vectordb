@@ -60,6 +60,7 @@ func (c Change) ToProto() (*pb.DocChange, error) {
 type PendingWrite struct {
 	ID              string    `json:"id"`
 	KnowledgeBaseID string    `json:"knowledge_base_id"`
+	ParentVersionID int64     `json:"parent_version_id,omitempty"`
 	VersionID       int64     `json:"version_id"`
 	ClientRequestID string    `json:"client_request_id"`
 	Changes         []Change  `json:"changes"`

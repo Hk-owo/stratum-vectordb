@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -37,15 +38,29 @@ type Client struct {
 type DialOption func(*dialConfig)
 
 type dialConfig struct {
-	token string
-	cache QueryCache
+	token              string
+	allowInsecureToken bool
+	cache              QueryCache
 }
 
 // WithToken attaches a service-station credential to every outbound RPC.
 // Accepts either a raw token or a "Bearer <token>" value.
+//
+// Because rpcpool.DefaultDialer currently uses plaintext gRPC, Dial refuses to
+// send a token to non-loopback addresses unless WithAllowInsecureToken(true) is
+// explicitly set (CWE-319 protection).
 func WithToken(token string) DialOption {
 	return func(cfg *dialConfig) {
 		cfg.token = strings.TrimSpace(token)
+	}
+}
+
+// WithAllowInsecureToken explicitly permits sending a Bearer token over a
+// plaintext connection to a non-loopback address (e.g. inside a trusted private
+// network or behind an external TLS tunnel).
+func WithAllowInsecureToken(allow bool) DialOption {
+	return func(cfg *dialConfig) {
+		cfg.allowInsecureToken = allow
 	}
 }
 
@@ -57,6 +72,20 @@ func WithQueryCache(cache QueryCache) DialOption {
 	}
 }
 
+// isLoopbackAddr reports whether addr targets the local loopback interface.
+func isLoopbackAddr(addr string) bool {
+	host := strings.TrimSpace(addr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // Dial connects to addr and records this client's work under stateDir.
 func Dial(addr, stateDir string, opts ...DialOption) (*Client, error) {
 	var cfg dialConfig
@@ -64,6 +93,9 @@ func Dial(addr, stateDir string, opts ...DialOption) (*Client, error) {
 		if opt != nil {
 			opt(&cfg)
 		}
+	}
+	if cfg.token != "" && !cfg.allowInsecureToken && !isLoopbackAddr(addr) {
+		return nil, fmt.Errorf("client: refusing to send auth token over plaintext connection to remote address %q (use a loopback address, TLS tunnel, or WithAllowInsecureToken(true))", addr)
 	}
 	conn, err := rpcpool.DefaultDialer().Dial(addr)
 	if err != nil {
@@ -176,6 +208,16 @@ func (c *Client) UpdateKnowledgeBaseMaxVersions(ctx context.Context, kbID string
 //     it even if the response never arrives (the server echoes it back as well,
 //     §7 Step 4 — both ends now agree on the same value).
 func (c *Client) Submit(ctx context.Context, kbID string, changes []Change) (PendingWrite, error) {
+	return c.SubmitWithParent(ctx, kbID, 0, changes)
+}
+
+// SubmitWithParent sends one batch anchored on parentVersionID (0 for root) and
+// records it locally so a subsequent Resend preserves both the idempotency key
+// and the chosen parent version.
+func (c *Client) SubmitWithParent(ctx context.Context, kbID string, parentVersionID int64, changes []Change) (PendingWrite, error) {
+	if parentVersionID < 0 {
+		return PendingWrite{}, fmt.Errorf("client: invalid negative parent_version_id %d", parentVersionID)
+	}
 	if len(changes) == 0 {
 		return PendingWrite{}, fmt.Errorf("client: Submit with no changes: the server refuses an empty batch (empty_changes)")
 	}
@@ -189,6 +231,7 @@ func (c *Client) Submit(ctx context.Context, kbID string, changes []Change) (Pen
 	record := PendingWrite{
 		ID:              key,
 		KnowledgeBaseID: kbID,
+		ParentVersionID: parentVersionID,
 		ClientRequestID: key,
 		Changes:         changes,
 		SubmittedAt:     c.now(),
@@ -224,6 +267,7 @@ func (c *Client) createVersion(ctx context.Context, w PendingWrite) (int64, erro
 	}
 	resp, err := c.kb.CreateVersion(c.AuthContext(ctx), &pb.CreateVersionRequest{
 		KnowledgeBaseId: w.KnowledgeBaseID,
+		ParentVersionId: w.ParentVersionID,
 		ClientRequestId: w.ClientRequestID,
 		Changes:         pbChanges,
 	})
@@ -413,6 +457,9 @@ type QueryOptions struct {
 //     populate the cache under the concrete resp.VersionId returned by the server.
 //   - Responses flagged storage_degraded are never cached.
 func (c *Client) QueryWithOptions(ctx context.Context, opts QueryOptions) (*pb.QueryResponse, bool, error) {
+	if opts.VersionID < 0 {
+		return nil, false, fmt.Errorf("client: invalid negative version_id %d", opts.VersionID)
+	}
 	req := &pb.QueryRequest{
 		KnowledgeBaseId: opts.KnowledgeBaseID,
 		Vector:          opts.Vector,

@@ -2,8 +2,11 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"net"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -94,6 +97,14 @@ func TestMemoryQueryCache_LifecycleAndEviction(t *testing.T) {
 	k2 := NewQueryCacheKey(req2, 2)
 	k3 := NewQueryCacheKey(req3, 1)
 
+	// Invalid keys (empty KB or non-positive version) must be ignored cleanly.
+	if _, ok, err := cache.Get(ctx, QueryCacheKey{KnowledgeBaseID: "", VersionID: 1}); err != nil || ok {
+		t.Fatalf("expected miss for empty kb")
+	}
+	if err := cache.Put(ctx, QueryCacheKey{KnowledgeBaseID: "kb-a", VersionID: 0}, &pb.QueryResponse{}); err != nil {
+		t.Fatalf("unexpected error putting version 0: %v", err)
+	}
+
 	if _, ok, err := cache.Get(ctx, k1); err != nil || ok {
 		t.Fatalf("expected miss, got ok=%v err=%v", ok, err)
 	}
@@ -129,11 +140,17 @@ func TestMemoryQueryCache_LifecycleAndEviction(t *testing.T) {
 		t.Fatalf("expected kb-b/v1 untouched")
 	}
 
-	// Invalidate whole KB.
+	// Invalidate whole KB and Clear.
 	_ = cache.InvalidateKB("kb-b")
 	stats, _ := cache.Stats()
 	if stats.Entries != 0 {
 		t.Fatalf("expected 0 entries after invalidate, got %d", stats.Entries)
+	}
+	_ = cache.Put(ctx, k1, &pb.QueryResponse{VersionId: 1})
+	_ = cache.Clear()
+	stats, _ = cache.Stats()
+	if stats.Entries != 0 {
+		t.Fatalf("expected 0 entries after Clear, got %d", stats.Entries)
 	}
 }
 
@@ -176,12 +193,23 @@ func TestDiskQueryCache_PersistAndInvalidate(t *testing.T) {
 		t.Fatalf("unexpected cached payload: %+v", got)
 	}
 
-	// Different threshold (unset vs 0.5) must produce a different key.
+	// Different threshold (unset vs 0.0 vs 0.5) must produce distinct keys.
+	zero := float32(0)
 	reqNoTh := &pb.QueryRequest{
 		KnowledgeBaseId: "kb-disk",
 		Vector:          []float32{0.1, 0.2, 0.3},
 		TopK:            3,
 		Aggregation:     pb.AggregationMethod_AGGREGATION_METHOD_MAX,
+	}
+	reqZeroTh := &pb.QueryRequest{
+		KnowledgeBaseId: "kb-disk",
+		Vector:          []float32{0.1, 0.2, 0.3},
+		TopK:            3,
+		Threshold:       &zero,
+		Aggregation:     pb.AggregationMethod_AGGREGATION_METHOD_MAX,
+	}
+	if NewQueryCacheKey(reqNoTh, 7).Digest() == NewQueryCacheKey(reqZeroTh, 7).Digest() {
+		t.Fatalf("unset threshold must not collide with explicit threshold=0")
 	}
 	if _, ok, _ := reopened.Get(ctx, NewQueryCacheKey(reqNoTh, 7)); ok {
 		t.Fatalf("unset threshold must not collide with threshold=0.5")
@@ -200,6 +228,103 @@ func TestDiskQueryCache_PersistAndInvalidate(t *testing.T) {
 	}
 }
 
+// TestDiskQueryCache_CorruptEntrySelfHeals mirrors Go's cmd/go/internal/cache
+// corruption recovery tests: truncated or malformed files on disk must degrade
+// to a clean cache miss, remove the bad entry, and allow subsequent Put recovery.
+func TestDiskQueryCache_CorruptEntrySelfHeals(t *testing.T) {
+	ctx := context.Background()
+	cache, err := NewDiskQueryCache(filepath.Join(t.TempDir(), "qcache"), 16)
+	if err != nil {
+		t.Fatalf("NewDiskQueryCache: %v", err)
+	}
+
+	req := &pb.QueryRequest{KnowledgeBaseId: "kb-corrupt", Vector: []float32{1, 2}, TopK: 2}
+	key := NewQueryCacheKey(req, 3)
+	if err := cache.Put(ctx, key, &pb.QueryResponse{VersionId: 3, Results: []*pb.QueryResult{{DocId: "good"}}}); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	// Overwrite the cached file with truncated/corrupt JSON.
+	p := cache.entryPath(key)
+	if err := os.WriteFile(p, []byte(`{"version_id": 3, "results": [`), 0o644); err != nil {
+		t.Fatalf("corrupt file: %v", err)
+	}
+
+	got, ok, err := cache.Get(ctx, key)
+	if err != nil || ok || got != nil {
+		t.Fatalf("corrupt entry must return clean miss: got=%v ok=%v err=%v", got, ok, err)
+	}
+	if _, statErr := os.Stat(p); !os.IsNotExist(statErr) {
+		t.Fatalf("expected corrupt file to be removed, stat err=%v", statErr)
+	}
+
+	// Subsequent Put restores the entry cleanly.
+	if err := cache.Put(ctx, key, &pb.QueryResponse{VersionId: 3, Results: []*pb.QueryResult{{DocId: "healed"}}}); err != nil {
+		t.Fatalf("Put after heal: %v", err)
+	}
+	got, ok, err = cache.Get(ctx, key)
+	if err != nil || !ok || got.GetResults()[0].GetDocId() != "healed" {
+		t.Fatalf("expected healed hit, got=%v ok=%v err=%v", got, ok, err)
+	}
+}
+
+// TestDiskQueryCache_ConcurrentAtomicAccess mirrors Go's cmd/go/internal/cache
+// concurrency tests: simultaneous Put/Get/Invalidate/Stats across goroutines
+// must never observe torn reads or leave lingering temp files.
+func TestDiskQueryCache_ConcurrentAtomicAccess(t *testing.T) {
+	ctx := context.Background()
+	cache, err := NewDiskQueryCache(filepath.Join(t.TempDir(), "qcache"), 8)
+	if err != nil {
+		t.Fatalf("NewDiskQueryCache: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				ver := int64((worker+i)%4 + 1)
+				req := &pb.QueryRequest{
+					KnowledgeBaseId: fmt.Sprintf("kb-%d", worker%2),
+					Vector:          []float32{float32(worker), float32(i)},
+					TopK:            3,
+				}
+				key := NewQueryCacheKey(req, ver)
+				_ = cache.Put(ctx, key, &pb.QueryResponse{
+					VersionId: ver,
+					Results:   []*pb.QueryResult{{DocId: fmt.Sprintf("doc-%d-%d", worker, i), Score: 0.5}},
+				})
+				if resp, ok, err := cache.Get(ctx, key); err != nil {
+					t.Errorf("concurrent Get error: %v", err)
+				} else if ok && resp.GetVersionId() != ver {
+					t.Errorf("torn/mismatched version: want %d got %d", ver, resp.GetVersionId())
+				}
+				if i%7 == 0 {
+					_, _ = cache.Stats()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	stats, err := cache.Stats()
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	if stats.Entries > 8 {
+		t.Fatalf("expected capacity bound <= 8, got %d", stats.Entries)
+	}
+
+	// Ensure no leftover .tmp-* files remain after atomic renames.
+	_ = filepath.WalkDir(cache.Dir(), func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr == nil && !d.IsDir() && strings.HasPrefix(d.Name(), ".tmp-") {
+			t.Errorf("lingering temp file: %s", path)
+		}
+		return nil
+	})
+}
+
 func TestClientQueryWithOptions_CacheAndAuthSemantics(t *testing.T) {
 	ctx := context.Background()
 	srv := &fakeQueryServer{
@@ -208,6 +333,16 @@ func TestClientQueryWithOptions_CacheAndAuthSemantics(t *testing.T) {
 	}
 	cache := NewMemoryQueryCache(16)
 	c := dialFakeQuery(t, srv, "secret-token", cache)
+
+	// 0. Negative version_id must be rejected instead of falling back to active version.
+	if _, _, err := c.QueryWithOptions(ctx, QueryOptions{
+		KnowledgeBaseID: "kb-1",
+		VersionID:       -1,
+		Vector:          []float32{1, 0},
+		TopK:            5,
+	}); err == nil {
+		t.Fatalf("expected error for negative version_id")
+	}
 
 	// 1. Unpinned query (VersionID=0) always hits server, and backfills cache under resp.VersionId (4).
 	resp, hit, err := c.QueryWithOptions(ctx, QueryOptions{
@@ -274,5 +409,68 @@ func TestClientQueryWithOptions_CacheAndAuthSemantics(t *testing.T) {
 	})
 	if err != nil || hit || srv.calls != 5 {
 		t.Fatalf("step 5b: degraded response must not be cached: hit=%v calls=%d err=%v", hit, srv.calls, err)
+	}
+}
+
+func TestDial_RefusesPlaintextTokenToRemoteHostByDefault(t *testing.T) {
+	stateDir := t.TempDir()
+
+	// Remote address + token without opt-in must be rejected.
+	if _, err := Dial("10.0.0.5:7009", stateDir, WithToken("tok-secret")); err == nil {
+		t.Fatalf("expected Dial to refuse plaintext token to remote address")
+	}
+
+	// Remote address + token WITH explicit opt-in succeeds (lazy gRPC dial).
+	c, err := Dial("10.0.0.5:7009", stateDir, WithToken("tok-secret"), WithAllowInsecureToken(true))
+	if err != nil {
+		t.Fatalf("expected Dial with WithAllowInsecureToken(true) to succeed: %v", err)
+	}
+	_ = c.Close()
+
+	// Loopback address + token is allowed by default.
+	c2, err := Dial("127.0.0.1:7009", stateDir, WithToken("tok-secret"))
+	if err != nil {
+		t.Fatalf("expected Dial to loopback with token to succeed: %v", err)
+	}
+	_ = c2.Close()
+
+	// isLoopbackAddr covers localhost and IPv6 ::1.
+	for _, addr := range []string{"localhost:7009", "[::1]:7009", "127.0.0.1:7009"} {
+		if !isLoopbackAddr(addr) {
+			t.Errorf("expected %q to be detected as loopback", addr)
+		}
+	}
+	for _, addr := range []string{"10.0.0.5:7009", "stratum.example.com:7009"} {
+		if isLoopbackAddr(addr) {
+			t.Errorf("expected %q not to be loopback", addr)
+		}
+	}
+}
+
+func TestClient_SubmitWithParentAndResendPreservesParent(t *testing.T) {
+	ctx := context.Background()
+	cluster := newFakeCluster()
+	c := newTestClient(t, cluster)
+
+	rec, err := c.SubmitWithParent(ctx, "kb-1", 7, []Change{{Op: "ADD", DocID: "d1", Content: "body"}})
+	if err != nil {
+		t.Fatalf("SubmitWithParent: %v", err)
+	}
+	if rec.ParentVersionID != 7 {
+		t.Fatalf("expected ParentVersionID=7 in local record, got %d", rec.ParentVersionID)
+	}
+	if len(cluster.versionCalls) != 1 || cluster.versionCalls[0].GetParentVersionId() != 7 {
+		t.Fatalf("expected ParentVersionId=7 in CreateVersion RPC, got %+v", cluster.versionCalls)
+	}
+
+	if _, err := c.Resend(ctx, rec.ID); err != nil {
+		t.Fatalf("Resend: %v", err)
+	}
+	if len(cluster.versionCalls) != 2 || cluster.versionCalls[1].GetParentVersionId() != 7 {
+		t.Fatalf("expected Resend to preserve ParentVersionId=7, got %d", cluster.versionCalls[1].GetParentVersionId())
+	}
+
+	if _, err := c.SubmitWithParent(ctx, "kb-1", -1, []Change{{Op: "ADD", DocID: "d2", Content: "x"}}); err == nil {
+		t.Fatalf("expected negative parent_version_id to fail")
 	}
 }

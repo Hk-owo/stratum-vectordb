@@ -13,11 +13,12 @@ import (
 )
 
 type cliConfig struct {
-	Addr            string `yaml:"addr,omitempty" json:"addr,omitempty"`
-	TokenFile       string `yaml:"token_file,omitempty" json:"token_file,omitempty"`
-	Output          string `yaml:"output,omitempty" json:"output,omitempty"`
-	CacheDisabled   bool   `yaml:"cache_disabled,omitempty" json:"cache_disabled,omitempty"`
-	CacheMaxEntries int    `yaml:"cache_max_entries,omitempty" json:"cache_max_entries,omitempty"`
+	Addr               string `yaml:"addr,omitempty" json:"addr,omitempty"`
+	TokenFile          string `yaml:"token_file,omitempty" json:"token_file,omitempty"`
+	AllowInsecureToken bool   `yaml:"allow_insecure_token,omitempty" json:"allow_insecure_token,omitempty"`
+	Output             string `yaml:"output,omitempty" json:"output,omitempty"`
+	CacheDisabled      bool   `yaml:"cache_disabled,omitempty" json:"cache_disabled,omitempty"`
+	CacheMaxEntries    int    `yaml:"cache_max_entries,omitempty" json:"cache_max_entries,omitempty"`
 }
 
 func loadCLIConfig(path string) (cliConfig, error) {
@@ -36,19 +37,35 @@ func loadCLIConfig(path string) (cliConfig, error) {
 }
 
 func saveCLIConfig(path string, cfg cliConfig) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create config dir: %w", err)
 	}
 	data, err := yaml.Marshal(&cfg)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return fmt.Errorf("write config %s: %w", tmp, err)
+	tmp, err := os.CreateTemp(dir, ".config.yaml.tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp config: %w", err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("chmod temp config: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("write config %s: %w", tmpPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close config %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("replace config %s: %w", path, err)
 	}
 	return nil
@@ -83,6 +100,9 @@ func (a *app) cmdConfigInit(args []string) error {
 	if *output != "table" && *output != "json" {
 		return fmt.Errorf("invalid --output %q (want table or json)", *output)
 	}
+	if *cacheMax < 0 {
+		return fmt.Errorf("invalid --cache-max-entries %d (must be >= 0)", *cacheMax)
+	}
 	cfg := cliConfig{
 		Addr:            strings.TrimSpace(*addr),
 		TokenFile:       strings.TrimSpace(*tokenFile),
@@ -100,15 +120,18 @@ func (a *app) cmdConfigInit(args []string) error {
 }
 
 func (a *app) cmdConfigShow() error {
+	cacheMax := effectiveCacheMaxEntries(a.cfg.CacheMaxEntries)
+	tokenConfigured := a.opts.tokenFlag != "" || a.opts.tokenFile != ""
 	view := map[string]any{
-		"config_path":       a.opts.configPath,
-		"state_dir":         a.opts.stateDir,
-		"addr":              a.opts.addr,
-		"output":            a.opts.output,
-		"token_configured":  a.opts.token != "",
-		"token_file":        a.opts.tokenFile,
-		"cache_disabled":    a.opts.noCache,
-		"cache_max_entries": max(a.cfg.CacheMaxEntries, defaultCacheLimit),
+		"config_path":          a.opts.configPath,
+		"state_dir":            a.opts.stateDir,
+		"addr":                 a.opts.addr,
+		"output":               a.opts.output,
+		"token_configured":     tokenConfigured,
+		"token_file":           a.opts.tokenFile,
+		"allow_insecure_token": a.opts.allowInsecureToken,
+		"cache_disabled":       a.opts.noCache,
+		"cache_max_entries":    cacheMax,
 	}
 	if a.opts.output == "json" {
 		return a.printJSON(view)
@@ -118,17 +141,18 @@ func (a *app) cmdConfigShow() error {
 		{"state_dir", a.opts.stateDir},
 		{"addr", a.opts.addr},
 		{"output", a.opts.output},
-		{"token_configured", strconv.FormatBool(a.opts.token != "")},
+		{"token_configured", strconv.FormatBool(tokenConfigured)},
 		{"token_file", a.opts.tokenFile},
+		{"allow_insecure_token", strconv.FormatBool(a.opts.allowInsecureToken)},
 		{"cache_disabled", strconv.FormatBool(a.opts.noCache)},
-		{"cache_max_entries", strconv.Itoa(max(a.cfg.CacheMaxEntries, defaultCacheLimit))},
+		{"cache_max_entries", strconv.Itoa(cacheMax)},
 	}
 	return a.printTable([]string{"KEY", "VALUE"}, rows)
 }
 
 func (a *app) cmdConfigSet(args []string) error {
 	if len(args) != 2 {
-		return errors.New("usage: stratumctl config set <addr|token_file|output|cache_disabled|cache_max_entries> <value>")
+		return errors.New("usage: stratumctl config set <addr|token_file|allow_insecure_token|output|cache_disabled|cache_max_entries> <value>")
 	}
 	cfg, err := loadCLIConfig(a.opts.configPath)
 	if err != nil {
@@ -140,6 +164,12 @@ func (a *app) cmdConfigSet(args []string) error {
 		cfg.Addr = val
 	case "token_file":
 		cfg.TokenFile = val
+	case "allow_insecure_token":
+		b, err := strconv.ParseBool(val)
+		if err != nil {
+			return fmt.Errorf("invalid bool %q: %w", val, err)
+		}
+		cfg.AllowInsecureToken = b
 	case "output":
 		if val != "table" && val != "json" {
 			return fmt.Errorf("invalid output %q (want table or json)", val)

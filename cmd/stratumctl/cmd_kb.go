@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -121,6 +122,15 @@ func (a *app) cmdKBCreate(args []string) error {
 	if strings.TrimSpace(*name) == "" {
 		return errors.New("kb create requires --name")
 	}
+	if *window <= 0 || *window > math.MaxInt32 {
+		return fmt.Errorf("invalid --chunk-window %d (must be in 1..%d)", *window, math.MaxInt32)
+	}
+	if *overlap < 0 || *overlap > math.MaxInt32 {
+		return fmt.Errorf("invalid --chunk-overlap %d (must be in 0..%d)", *overlap, math.MaxInt32)
+	}
+	if *maxVersions < 0 || *maxVersions > math.MaxInt32 {
+		return fmt.Errorf("invalid --max-versions %d (must be in 0..%d)", *maxVersions, math.MaxInt32)
+	}
 
 	idx, err := parseIndexType(*indexType)
 	if err != nil {
@@ -191,9 +201,7 @@ func (a *app) cmdKBDelete(args []string) error {
 	if err != nil {
 		return err
 	}
-	if cache := c.QueryCache(); cache != nil {
-		_ = cache.InvalidateKB(kbID)
-	}
+	a.invalidateCacheKB(kbID)
 	if a.opts.output == "json" {
 		return a.printProtoJSON(resp)
 	}
@@ -206,10 +214,11 @@ func (a *app) cmdKBSetMaxVersions(args []string) error {
 		return errors.New("usage: stratumctl kb set-max-versions <kb-id> <max-versions>")
 	}
 	kbID := args[0]
-	maxVer, err := strconv.Atoi(args[1])
-	if err != nil {
-		return fmt.Errorf("invalid max-versions %q: %w", args[1], err)
+	maxVer64, err := strconv.ParseInt(args[1], 10, 32)
+	if err != nil || maxVer64 < 0 {
+		return fmt.Errorf("invalid max-versions %q (must be integer in 0..%d)", args[1], math.MaxInt32)
 	}
+	maxVer := int32(maxVer64)
 	c, err := a.dial()
 	if err != nil {
 		return err
@@ -220,11 +229,12 @@ func (a *app) cmdKBSetMaxVersions(args []string) error {
 	defer cancel()
 	resp, err := c.KBClient().UpdateKnowledgeBaseMaxVersions(c.AuthContext(ctx), &pb.UpdateKnowledgeBaseMaxVersionsRequest{
 		KnowledgeBaseId: kbID,
-		MaxVersions:     int32(maxVer),
+		MaxVersions:     maxVer,
 	})
 	if err != nil {
 		return err
 	}
+	a.invalidateCacheVersions(kbID, resp.GetPrunedVersionIds()...)
 	if a.opts.output == "json" {
 		return a.printProtoJSON(resp)
 	}

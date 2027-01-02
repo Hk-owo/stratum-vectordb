@@ -84,15 +84,26 @@ func (a *app) cmdVersionCreate(args []string) error {
 	updateDocID := fs.String("update", "", "shorthand: update a single document with this doc_id")
 	deleteDocID := fs.String("delete", "", "shorthand: delete a single document with this doc_id")
 	content := fs.String("content", "", "document content for --add or --update")
+	parentFlag := fs.Int64("parent", -1, "parent version ID (default: latest non-deleting chain tail, or 0 for empty KB)")
 	wait := fs.Bool("wait", false, "wait until the version settles (DATA_DURABLE)")
 	waitTimeout := fs.Duration("wait-timeout", 5*time.Minute, "timeout for --wait")
 
 	if len(args) == 0 {
-		return errors.New("usage: stratumctl version create <kb-id> [--file changes.json | --add doc --content ...]")
+		return errors.New("usage: stratumctl version create <kb-id> [--parent N] [--file changes.json | --add doc --content ...]")
 	}
 	kbID := args[0]
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
+	}
+
+	parentProvided := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "parent" {
+			parentProvided = true
+		}
+	})
+	if parentProvided && *parentFlag < 0 {
+		return fmt.Errorf("invalid --parent %d (must be >= 0)", *parentFlag)
 	}
 
 	changes, err := a.readChanges(*changesFile, *addDocID, *updateDocID, *deleteDocID, *content)
@@ -106,9 +117,17 @@ func (a *app) cmdVersionCreate(args []string) error {
 	}
 	defer c.Close()
 
+	parentID := *parentFlag
+	if !parentProvided {
+		parentID, err = a.resolveDefaultParent(c, kbID)
+		if err != nil {
+			return err
+		}
+	}
+
 	ctx, cancel := a.rpcContext()
 	defer cancel()
-	rec, err := c.Submit(ctx, kbID, changes)
+	rec, err := c.SubmitWithParent(ctx, kbID, parentID, changes)
 	if err != nil {
 		return fmt.Errorf("submit failed (recorded locally as %s): %w", rec.ID, err)
 	}
@@ -116,31 +135,62 @@ func (a *app) cmdVersionCreate(args []string) error {
 	if *wait {
 		wctx, wcancel := context.WithTimeout(context.Background(), *waitTimeout)
 		defer wcancel()
-		decision, awaitResp, err := c.WaitUntilSettled(wctx, rec.ID, *waitTimeout)
-		if err != nil {
-			return err
-		}
+		decision, awaitResp, waitErr := c.WaitUntilSettled(wctx, rec.ID, *waitTimeout)
 		if decision == client.DecisionDone {
 			_ = c.MarkSettled(rec.ID)
 		}
-		if a.opts.output == "json" {
-			return a.printJSON(map[string]any{
-				"record":   rec,
-				"decision": decision.String(),
-				"stage":    awaitResp.GetStage(),
-			})
+		if awaitResp != nil {
+			if a.opts.output == "json" {
+				if err := a.printJSON(map[string]any{
+					"record":   rec,
+					"decision": decision.String(),
+					"stage":    awaitResp.GetStage(),
+				}); err != nil {
+					return err
+				}
+			} else {
+				if _, err := fmt.Fprintf(a.stdout, "version=%d parent=%d request_id=%s decision=%s stage=%s\n",
+					rec.VersionID, rec.ParentVersionID, rec.ID, decision, awaitResp.GetStage()); err != nil {
+					return err
+				}
+			}
 		}
-		_, err = fmt.Fprintf(a.stdout, "version=%d request_id=%s decision=%s stage=%s\n",
-			rec.VersionID, rec.ID, decision, awaitResp.GetStage())
-		return err
+		if waitErr != nil {
+			return waitErr
+		}
+		if decision != client.DecisionDone {
+			return fmt.Errorf("version %d did not settle as DONE (decision=%s stage=%s)",
+				rec.VersionID, decision, awaitResp.GetStage())
+		}
+		return nil
 	}
 
 	if a.opts.output == "json" {
 		return a.printJSON(rec)
 	}
-	_, err = fmt.Fprintf(a.stdout, "submitted version=%d request_id=%s (state: %s)\n",
-		rec.VersionID, rec.ID, c.Store().Path())
+	_, err = fmt.Fprintf(a.stdout, "submitted version=%d parent=%d request_id=%s (state: %s)\n",
+		rec.VersionID, rec.ParentVersionID, rec.ID, c.Store().Path())
 	return err
+}
+
+// resolveDefaultParent picks the latest non-deleting version in the KB chain
+// (matching the Web console's chain-tail rule), or 0 when the KB has no versions.
+func (a *app) resolveDefaultParent(c *client.Client, kbID string) (int64, error) {
+	ctx, cancel := a.rpcContext()
+	defer cancel()
+	resp, err := c.KBClient().ListVersions(c.AuthContext(ctx), &pb.ListVersionsRequest{
+		KnowledgeBaseId: kbID,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("resolve default parent version for %s: %w", kbID, err)
+	}
+	var tail int64
+	for _, v := range resp.GetVersions() {
+		if !v.GetDeleting() && v.GetVersionId() > tail {
+			tail = v.GetVersionId()
+		}
+	}
+	return tail, nil
 }
 
 func (a *app) readChanges(filePath, addID, updateID, deleteID, content string) ([]client.Change, error) {
@@ -156,10 +206,16 @@ func (a *app) readChanges(filePath, addID, updateID, deleteID, content string) (
 			return nil, fmt.Errorf("read changes: %w", err)
 		}
 		var changes []client.Change
-		if err := json.Unmarshal(raw, &changes); err != nil {
-			return nil, fmt.Errorf("parse changes JSON: %w", err)
+		if err := json.Unmarshal(raw, &changes); err == nil {
+			return changes, nil
 		}
-		return changes, nil
+		var wrapped struct {
+			Changes []client.Change `json:"changes"`
+		}
+		if err := json.Unmarshal(raw, &wrapped); err != nil {
+			return nil, fmt.Errorf("parse changes JSON (want array or {\"changes\":[...]}): %w", err)
+		}
+		return wrapped.Changes, nil
 	}
 	var out []client.Change
 	if addID != "" {
@@ -213,13 +269,26 @@ func (a *app) cmdVersionAwait(args []string) error {
 			return err
 		}
 		decision := client.Decide(resp, false)
-		if decision != client.DecisionWait || !time.Now().Before(deadline) {
+		timedOut := !time.Now().Before(deadline)
+		if decision != client.DecisionWait || timedOut {
 			if a.opts.output == "json" {
-				return a.printProtoJSON(resp)
+				if err := a.printProtoJSON(resp); err != nil {
+					return err
+				}
+			} else {
+				if _, err := fmt.Fprintf(a.stdout, "version=%d stage=%s data_missing=%v\n",
+					verID, resp.GetStage(), resp.GetDataMissing()); err != nil {
+					return err
+				}
 			}
-			_, err = fmt.Fprintf(a.stdout, "version=%d stage=%s data_missing=%v\n",
-				verID, resp.GetStage(), resp.GetDataMissing())
-			return err
+			if decision == client.DecisionDone {
+				return nil
+			}
+			if timedOut && decision == client.DecisionWait {
+				return fmt.Errorf("timed out waiting for %s/%d (stage=%s)", kbID, verID, resp.GetStage())
+			}
+			return fmt.Errorf("version %s/%d reached terminal state (decision=%s stage=%s data_missing=%v)",
+				kbID, verID, decision, resp.GetStage(), resp.GetDataMissing())
 		}
 		interval := time.Duration(resp.GetRetryAfterMs()) * time.Millisecond
 		if interval <= 0 {
@@ -296,11 +365,7 @@ func (a *app) cmdVersionDelete(args []string) error {
 	if err != nil {
 		return err
 	}
-	if cache := c.QueryCache(); cache != nil {
-		for _, id := range resp.GetDeletedVersionIds() {
-			_ = cache.InvalidateVersion(kbID, id)
-		}
-	}
+	a.invalidateCacheVersions(kbID, resp.GetDeletedVersionIds()...)
 	if a.opts.output == "json" {
 		return a.printProtoJSON(resp)
 	}
@@ -371,9 +436,7 @@ func (a *app) cmdVersionRebuild(args []string) error {
 	if err != nil {
 		return err
 	}
-	if cache := c.QueryCache(); cache != nil {
-		_ = cache.InvalidateVersion(kbID, verID)
-	}
+	a.invalidateCacheVersions(kbID, verID)
 	if a.opts.output == "json" {
 		return a.printProtoJSON(resp)
 	}

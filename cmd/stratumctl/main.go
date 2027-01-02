@@ -7,6 +7,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -32,14 +34,15 @@ const (
 )
 
 type globalOpts struct {
-	addr       string
-	token      string
-	tokenFile  string
-	stateDir   string
-	configPath string
-	output     string
-	timeout    time.Duration
-	noCache    bool
+	addr               string
+	tokenFlag          string
+	tokenFile          string
+	allowInsecureToken bool
+	stateDir           string
+	configPath         string
+	output             string
+	timeout            time.Duration
+	noCache            bool
 }
 
 type app struct {
@@ -75,15 +78,16 @@ func (a *app) run(args []string) error {
 	fs.Usage = func() { a.printUsage() }
 
 	var (
-		addrFlag       = fs.String("addr", "", "service station gRPC address (default: 127.0.0.1:7009)")
-		tokenFlag      = fs.String("token", "", "service station auth token")
-		tokenFileFlag  = fs.String("token-file", "", "path to file containing service station auth token")
-		stateDirFlag   = fs.String("state-dir", "", "local state directory (default: ~/.stratum)")
-		configPathFlag = fs.String("config", "", "path to CLI config YAML (default: <state-dir>/config.yaml)")
-		outputFlag     = fs.String("output", "", "output format: table | json")
-		outputShort    = fs.String("o", "", "shorthand for --output")
-		timeoutFlag    = fs.Duration("timeout", 0, "per-RPC timeout (default: 30s)")
-		noCacheFlag    = fs.Bool("no-cache", false, "bypass local versioned query cache")
+		addrFlag          = fs.String("addr", "", "service station gRPC address (default: 127.0.0.1:7009)")
+		tokenFlag         = fs.String("token", "", "service station auth token")
+		tokenFileFlag     = fs.String("token-file", "", "path to file containing service station auth token")
+		allowInsecureFlag = fs.Bool("allow-insecure-token", false, "allow sending auth token over plaintext gRPC to non-loopback addresses")
+		stateDirFlag      = fs.String("state-dir", "", "local state directory (default: ~/.stratum)")
+		configPathFlag    = fs.String("config", "", "path to CLI config YAML (default: <state-dir>/config.yaml)")
+		outputFlag        = fs.String("output", "", "output format: table | json")
+		outputShort       = fs.String("o", "", "shorthand for --output")
+		timeoutFlag       = fs.Duration("timeout", 0, "per-RPC timeout (default: 30s)")
+		noCacheFlag       = fs.Bool("no-cache", false, "bypass local versioned query cache")
 	)
 
 	if err := fs.Parse(args); err != nil {
@@ -120,25 +124,22 @@ func (a *app) run(args []string) error {
 		timeout = defaultTimeout
 	}
 
-	token, err := resolveToken(*tokenFlag, *tokenFileFlag, cfg.TokenFile)
-	if err != nil {
-		return err
-	}
+	noCache := *noCacheFlag || cfg.CacheDisabled
+	allowInsecure := *allowInsecureFlag || cfg.AllowInsecureToken || strings.EqualFold(os.Getenv("STRATUM_ALLOW_INSECURE_TOKEN"), "true")
 
-	noCache := *noCacheFlag
-	if !noCache && cfg.CacheDisabled {
-		noCache = true
-	}
-
+	// Token file reading is intentionally deferred to dial() so local recovery
+	// commands (config set/show, cache clear, pending list) are never blocked by
+	// a deleted or unreadable token file.
 	a.opts = globalOpts{
-		addr:       firstNonEmpty(*addrFlag, os.Getenv("STRATUM_ADDR"), cfg.Addr, defaultAddr),
-		token:      token,
-		tokenFile:  firstNonEmpty(*tokenFileFlag, cfg.TokenFile),
-		stateDir:   stateDir,
-		configPath: cfgPath,
-		output:     outFmt,
-		timeout:    timeout,
-		noCache:    noCache,
+		addr:               firstNonEmpty(*addrFlag, os.Getenv("STRATUM_ADDR"), cfg.Addr, defaultAddr),
+		tokenFlag:          firstNonEmpty(*tokenFlag, os.Getenv("STRATUM_TOKEN")),
+		tokenFile:          firstNonEmpty(*tokenFileFlag, os.Getenv("STRATUM_TOKEN_FILE"), cfg.TokenFile),
+		allowInsecureToken: allowInsecure,
+		stateDir:           stateDir,
+		configPath:         cfgPath,
+		output:             outFmt,
+		timeout:            timeout,
+		noCache:            noCache,
 	}
 
 	cmd, subArgs := rest[0], rest[1:]
@@ -171,14 +172,15 @@ func (a *app) printUsage() {
 	fmt.Fprint(a.stderr, `Usage: stratumctl [global flags] <command> <subcommand> [flags]
 
 Global flags:
-  --addr <host:port>      Service station gRPC address (env: STRATUM_ADDR, default: 127.0.0.1:7009)
-  --token <secret>        Service station credential (env: STRATUM_TOKEN)
-  --token-file <path>     Read credential from file (env: STRATUM_TOKEN_FILE)
-  --state-dir <dir>       Local state & cache directory (env: STRATUM_STATE_DIR, default: ~/.stratum)
-  --config <path>         CLI config YAML path (default: <state-dir>/config.yaml)
-  -o, --output <fmt>      Output format: table | json (default: table)
-  --timeout <duration>    RPC timeout (default: 30s)
-  --no-cache              Bypass local versioned query cache
+  --addr <host:port>          Service station gRPC address (env: STRATUM_ADDR, default: 127.0.0.1:7009)
+  --token <secret>            Service station credential (env: STRATUM_TOKEN)
+  --token-file <path>         Read credential from file (env: STRATUM_TOKEN_FILE)
+  --allow-insecure-token      Allow sending token over plaintext gRPC to remote hosts
+  --state-dir <dir>           Local state & cache directory (env: STRATUM_STATE_DIR, default: ~/.stratum)
+  --config <path>             CLI config YAML path (default: <state-dir>/config.yaml)
+  -o, --output <fmt>          Output format: table | json (default: table)
+  --timeout <duration>        RPC timeout (default: 30s)
+  --no-cache                  Bypass local versioned query cache for reads/writes
 
 Commands:
   kb        Knowledge base management (list, get, create, delete, set-max-versions, degradation)
@@ -193,9 +195,16 @@ Commands:
 }
 
 func (a *app) dial() (*client.Client, error) {
+	token, err := a.resolveToken()
+	if err != nil {
+		return nil, err
+	}
 	var opts []client.DialOption
-	if a.opts.token != "" {
-		opts = append(opts, client.WithToken(a.opts.token))
+	if token != "" {
+		opts = append(opts, client.WithToken(token))
+	}
+	if a.opts.allowInsecureToken {
+		opts = append(opts, client.WithAllowInsecureToken(true))
 	}
 	if !a.opts.noCache {
 		cache, err := a.openQueryCache()
@@ -207,12 +216,64 @@ func (a *app) dial() (*client.Client, error) {
 	return a.dialer(a.opts.addr, a.opts.stateDir, opts...)
 }
 
-func (a *app) openQueryCache() (*client.DiskQueryCache, error) {
-	limit := a.cfg.CacheMaxEntries
-	if limit <= 0 {
-		limit = defaultCacheLimit
+func (a *app) resolveToken() (string, error) {
+	if a.opts.tokenFlag != "" {
+		return a.opts.tokenFlag, nil
 	}
-	return client.NewDiskQueryCache(filepath.Join(a.opts.stateDir, "cache", "query"), limit)
+	if a.opts.tokenFile == "" {
+		return "", nil
+	}
+	raw, err := os.ReadFile(a.opts.tokenFile)
+	if err != nil {
+		return "", fmt.Errorf("read token file %s: %w", a.opts.tokenFile, err)
+	}
+	return strings.TrimSpace(string(raw)), nil
+}
+
+func effectiveCacheMaxEntries(configured int) int {
+	if configured <= 0 {
+		return defaultCacheLimit
+	}
+	return configured
+}
+
+func stationNamespace(addr string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(addr)))
+	return "station-" + hex.EncodeToString(sum[:6])
+}
+
+func (a *app) queryCacheRoot() string {
+	return filepath.Join(a.opts.stateDir, "cache", "query")
+}
+
+// openQueryCache opens the disk cache isolated per service station address so
+// cloned clusters sharing KB IDs and version numbers never cross-contaminate.
+func (a *app) openQueryCache() (*client.DiskQueryCache, error) {
+	dir := filepath.Join(a.queryCacheRoot(), stationNamespace(a.opts.addr))
+	return client.NewDiskQueryCache(dir, effectiveCacheMaxEntries(a.cfg.CacheMaxEntries))
+}
+
+// invalidateCacheKB removes cached entries for kbID even when --no-cache is set.
+func (a *app) invalidateCacheKB(kbID string) {
+	if cache, err := a.openQueryCache(); err == nil {
+		_ = cache.InvalidateKB(kbID)
+	}
+}
+
+// invalidateCacheVersions removes cached entries for versions even when --no-cache is set.
+func (a *app) invalidateCacheVersions(kbID string, versionIDs ...int64) {
+	if len(versionIDs) == 0 {
+		return
+	}
+	cache, err := a.openQueryCache()
+	if err != nil {
+		return
+	}
+	for _, id := range versionIDs {
+		if id > 0 {
+			_ = cache.InvalidateVersion(kbID, id)
+		}
+	}
 }
 
 func (a *app) rpcContext() (context.Context, context.CancelFunc) {
@@ -273,21 +334,6 @@ func resolveStateDir(flagVal string) string {
 		return ".stratum"
 	}
 	return filepath.Join(home, ".stratum")
-}
-
-func resolveToken(flagVal, flagFile, cfgFile string) (string, error) {
-	if s := firstNonEmpty(flagVal, os.Getenv("STRATUM_TOKEN")); s != "" {
-		return s, nil
-	}
-	path := firstNonEmpty(flagFile, os.Getenv("STRATUM_TOKEN_FILE"), cfgFile)
-	if path == "" {
-		return "", nil
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return "", fmt.Errorf("read token file %s: %w", path, err)
-	}
-	return strings.TrimSpace(string(raw)), nil
 }
 
 func parseInt64CSV(s string) ([]int64, error) {

@@ -200,57 +200,57 @@ scripts/t4-integration.sh --down                # 跑完把集群停掉（默认
 （节点日志 `index: Save RPC: ... Unexpected error in RPC handling`），于是没有版本能变成
 READY，需要 READY 的用例会红。两层拓扑不受影响，CI 也因此只用两层。
 
-## 六、运维 CLI（`ops/`）
+## 六、运维 CLI（`stratumctl`）与配置生成（`ops/gen-config.py`）
 
-面向运维的命令行：日常操作走控制台的 REST API，不需要读代码。依赖 `curl`、`jq`
-（`kb-version-create.sh`/`query.sh` 等用到 `jq`；`gen-config.py` 需要 PyYAML）。
-所有脚本默认连 `http://127.0.0.1:8081`，可用 `--api http://主机:端口` 或
-`STRATUM_HTTP_ADDR` 指向别的节点。
+日常业务与集群运维已收口到统一 Go CLI `cmd/stratumctl`（`make build-cli` 构建至 `run/bin/stratumctl`），直连服务站（`stratum-router`）gRPC，不再依赖旧 `scripts/ops/*.sh` 脚本。默认连 `127.0.0.1:7009`，可用 `--addr` / `STRATUM_ADDR` / `~/.stratum/config.yaml` 指向目标服务站，`-o json` 输出机器可读 JSON。
 
-### 谁管谁：`gateway.sh stop` 与 `ops/stop.sh`
+### 停止本地进程与容器
 
 | 场景 | 用什么 |
 |---|---|
 | 控制台还能用，想干净停掉它管的东西 | `scripts/gateway.sh stop`（走 `/ops/stop`，再停控制台与服务站） |
-| 控制台已挂 / 进程是别的方式起的 | `scripts/ops/stop.sh`（只按 `run/bin` 下的进程名停，含 `cluster.sh` 的宿主 vecstore） |
-| 容器形态的节点 | `scripts/cluster.sh down`（`ops/stop.sh` 不碰容器） |
+| 控制台已挂 / 宿主进程残留 | `pkill -TERM -f 'run/bin/(stratum|stratum-router|stratum-gateway|vecstore_server|mock-embed)'` |
+| 容器形态的节点 | `scripts/cluster.sh down`（或 `--topology two-tier down`） |
 
-### 运行时操作
+### 运行时操作（`stratumctl`）
 
-| 脚本 | 作用 | 典型用法 |
+| 命令 | 作用 | 典型用法 |
 |---|---|---|
-| `health.sh` | 健康检查（三态） | `health.sh`（退出码 0=HEALTHY）；`--quiet` 输出单个词，适合监控 |
-| `status.sh` | 系统状态：卡住/永久失败/数据缺失/删除中/删除失败/WAL/回收受阻/资源 | `status.sh`、`status.sh --json` |
-| `kb-list.sh` | 列出全部知识库 | `kb-list.sh` |
-| `kb-get.sh` | 单个知识库的配置与激活版本 | `kb-get.sh <KB-ID>` |
-| `kb-create.sh` | 创建知识库 | `kb-create.sh --name 手册 [--index-type IVF --similarity EUCLIDEAN --quantizer SQ8]` |
-| `kb-delete.sh` | 删除知识库（异步，自动重试 DELETE_FAILED） | `kb-delete.sh <KB-ID> --yes` |
-| `kb-versions.sh` | 版本链（索引状态 + 数据状态 + 是否删除中） | `kb-versions.sh <KB-ID>` |
-| `kb-version-create.sh` | **改内容**：新增/更新/删除文档，生成新版本 | 见下 |
-| `kb-await.sh` | 等版本到 READY / DURABLE（写入后确认落地） | `kb-await.sh <KB-ID> <版本> --timeout 300` |
-| `kb-rollback.sh` | 切换激活版本（发布/回滚，无停机） | `kb-rollback.sh <KB-ID> <版本>` |
-| `kb-version-delete.sh` | 删除版本（subtree / single / ancestors） | `kb-version-delete.sh <KB-ID> <版本> --mode single` |
-| `kb-discard-version.sh` | 放弃 PENDING 版本（元数据移除，无数据可回收） | `kb-discard-version.sh <KB-ID> <版本>` |
-| `kb-rebuild.sh` | 重建 FAILED 版本的索引 | `kb-rebuild.sh <KB-ID> <版本>` |
-| `kb-warmup.sh` | 预热版本索引到内存（不切换激活版本） | `kb-warmup.sh <KB-ID> <版本>` |
-| `query.sh` | 检索：`--text` 走服务端 embed，`--vector` 直接给向量 | `query.sh <KB-ID> --text "…" --top-k 5` |
+| `admin health` | 健康检查（三态） | `stratumctl admin health`（`HEALTHY` 退出码 0，非健康非 0） |
+| `admin status` | 系统状态：删除失败 KB / 永久失败 / 数据缺失 / 删除中 / WAL / 资源 | `stratumctl admin status`、`stratumctl -o json admin status` |
+| `admin cluster` | 集群 Raft leader 与成员概况 | `stratumctl admin cluster` |
+| `admin failed` / `abandon` | 查看或强制放弃 `DATA_FAILED_PERMANENT` 版本 | `stratumctl admin failed [kb]`、`stratumctl admin abandon <KB-ID> <版本>` |
+| `kb list` / `get` | 列出知识库或查看配置与激活版本 | `stratumctl kb list`、`stratumctl kb get <KB-ID>` |
+| `kb create` / `delete` | 创建或异步删除知识库 | `stratumctl kb create --name 手册 --index-type IVF --similarity EUCLIDEAN --quantizer SQ8` |
+| `kb set-max-versions` | 动态调整最大保留版本数 | `stratumctl kb set-max-versions <KB-ID> 10` |
+| `version list` | 版本链（数据状态 + 是否删除中） | `stratumctl version list <KB-ID>` |
+| `version create` | **改内容**：新增/更新/删除文档，生成新版本（默认以链尾为父版本） | 见下 |
+| `version await` | 等待版本落盘（`DATA_DURABLE`） | `stratumctl version await <KB-ID> <版本> --timeout 5m` |
+| `version rollback` | 切换激活版本（发布/回滚，无停机） | `stratumctl version rollback <KB-ID> <版本>` |
+| `version delete` | 删除版本（`subtree` / `single` / `ancestors`） | `stratumctl version delete <KB-ID> <版本> --mode single` |
+| `version discard` | 放弃未落盘的 `PENDING` 版本 | `stratumctl version discard <KB-ID> <版本>` |
+| `version rebuild` / `warmup` | 重建索引或预热版本索引到内存 | `stratumctl version rebuild <KB-ID> <版本>`、`stratumctl version warmup <KB-ID> <版本>` |
+| `pending list` / `status` / `resend` / `discard` | 管理本机幂等写入记录（`~/.stratum/pending.json`） | `stratumctl pending list`、`stratumctl pending resend <REQ-ID>` |
+| `query` | 检索：`--text` 调 embed 服务，`--vector` / `--vector-file` 直接传向量 | `stratumctl query <KB-ID> --text "…" --top-k 5` |
+| `cache stats` / `clear` | 查看或清理本机按服务站隔离的版本查询缓存 | `stratumctl cache stats`、`stratumctl cache clear --kb <KB-ID> --version <版本>` |
+| `storage dir` / `register` / `node` / `migrate` / `drain` | 存储目录与副本迁移运维 | `stratumctl storage dir` |
 
 ### 改内容的推荐流程
 
 写入是异步的：接口返回只是「版本已分配」。**确认落地**再发布：
 
 ```bash
-# 1. 改内容（产生新版本；parent 默认是当前激活版本）
-scripts/ops/kb-version-create.sh kb-xxx --add d1 --content "…"
-# 2. 等它到 READY（失败终态会直接告诉你该怎么处置）
-scripts/ops/kb-await.sh kb-xxx <版本> --timeout 300
-# 3. 发布
-scripts/ops/kb-rollback.sh kb-xxx <版本>
-# 4. 验证
-scripts/ops/query.sh kb-xxx --text "…" --top-k 5
+# 1. 改内容（产生新版本；--parent 省略时默认取链尾非删除版本；--wait 等待落盘）
+stratumctl version create kb-xxx --add d1 --content "…" --wait
+# 如需单独等待已有版本落盘（仅 DONE 返回退出码 0）
+stratumctl version await kb-xxx <版本> --timeout 5m
+# 2. 发布
+stratumctl version rollback kb-xxx <版本>
+# 3. 验证（指定 --version 时自动命中本机不可变版本查询缓存）
+stratumctl query kb-xxx --text "…" --top-k 5
 ```
 
-`--changes` 文件里可以一次写多条变更：
+`--file` 同时支持裸数组与 `{"changes": [...]}` 两种格式（`--file -` 从标准输入读取）：
 
 ```json
 {"changes": [
@@ -260,33 +260,17 @@ scripts/ops/query.sh kb-xxx --text "…" --top-k 5
 ]}
 ```
 
-**版本链语义**：不写 `--parent` 时，新版本的父版本是**当前激活版本**——它决定新版本继承
-哪一份文档集。所以连续写入而不发布，每个版本都基于同一个激活版本（而不是上一个新版本）；
-要串成线性链，就「写入 → await → rollback 发布 → 再写下一批」，或显式 `--parent <版本>`。
+**版本链语义**：不写 `--parent` 时，CLI 自动取链尾最新的非删除版本作为父版本（与 Web 控制台一致），确保连续写入保留已有文档基线；如需基于特定版本创建，可显式传 `--parent <版本>`。
 
 ### 卡住的版本怎么处置
 
-`status.sh` / `kb-await.sh` 会把两类终态报出来，它们都不会自愈：
+`stratumctl admin status` / `stratumctl version await` 会把需要人工处置的状态报出来并返回非 0 退出码：
 
 | 信号 | 含义 | 处置 |
 |---|---|---|
-| `data_missing`（PENDING 且无副本持有数据） | 写入方在数据落盘前死了，或每次推送都失败 | 用**同一幂等键**重发（`kb-version-create.sh --client-request-id <KEY>`，键在提交时打印/返回），或 `kb-discard-version.sh` 放弃 |
-| `FAILED_PERMANENT`（`side=data` / `side=index`） | 控制层耗尽重试预算，不再自动重试 | 数据侧 → 重发；索引侧 → `kb-rebuild.sh`；都不要 → `kb-discard-version.sh` |
-| `INDEX_FAILED` | 索引构建失败（可重试） | `kb-rebuild.sh <KB-ID> <版本>` |
-
-### 枚举与字段：为什么要发 proto 全名
-
-建库接口严格校验字段和枚举名，量化器可选 `FP16`（默认）或 `SQ8`。其余使用 `DiscardUnknown` 的 protojson 接口中，枚举字段只认 proto 全名
-（`CHANGE_OP_UPDATE`、`AGGREGATION_METHOD_MAX`）或数字。写简名（`UPDATE`、`MAX`）**不会
-报错，而是被静默丢弃、退回零值**——于是 `UPDATE` 变成 `ADD`、`MAX` 变成 `MEDIAN`，接口
-还返回成功。所以：
-
-- 各脚本接受简名，但一律用 `scripts/ops/lib.sh` 的 `proto_enum` 归一化后再发；写错的
-  取值会**本地报错退出**，不会发出去变成另一个语义。
-- `/api/query-text` 的 `version_id` 是 JSON **字符串**（protojson 把 int64 编码成字符串），
-  而 `/api/query` 里是数字——两个端点的脚本分支不同，改脚本时别混。
-- `kb-create.sh --index-type/--similarity/--quantizer`、`query.sh --aggregation`、
-  `kb-version-create.sh` 的 `op`、`kb-version-delete.sh --mode` 都按上面的规则处理。
+| `data_missing`（PENDING 且无副本持有数据） | 写入方在数据落盘前退出或推送失败 | `stratumctl pending resend <REQ-ID>` 按同一幂等键与父版本重发，或 `stratumctl pending discard <REQ-ID>` / `stratumctl version discard <KB-ID> <版本>` 放弃 |
+| `DATA_FAILED_PERMANENT` | 控制层耗尽重试预算，不再自动重试 | `stratumctl admin failed` 查看原因，确认后 `stratumctl admin abandon <KB-ID> <版本>` 放弃 |
+| 索引构建失败 | 索引侧失败（不影响已落盘数据） | `stratumctl version rebuild <KB-ID> <版本>` |
 
 ### 生成/调整节点配置：`gen-config.py`
 
@@ -318,9 +302,9 @@ scripts/ops/gen-config.py --base configs/config1.yaml \
 
 ### 给监控用
 
-- `health.sh --quiet`：输出 `HEALTHY` / `DEGRADED` / `UNHEALTHY`，退出码 0=健康。
-- `status.sh`：存在 FAILED 版本、永久失败版本、数据缺失版本或 DELETE_FAILED 知识库时退出码非 0。
-- 失败时向 stderr 打印后端返回的错误 JSON（含 `grpc_code`），便于告警定位。
+- `stratumctl admin health`：输出 `HEALTH_STATUS_HEALTHY` / `DEGRADED` / `UNHEALTHY`，仅 `HEALTHY` 时退出码为 0。
+- `stratumctl admin status`：存在永久失败版本、数据缺失版本或 `DELETE_FAILED` 知识库时，先输出状态再以非 0 退出码退出（`-o json` 同理）。
+- `stratumctl version await` / `version create --wait`：仅在版本落盘（`DONE`）时退出码为 0，超时或失败终态均返回非 0。
 
 ## 七、与 Go 侧「运维」页的关系
 

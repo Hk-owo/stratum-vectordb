@@ -46,10 +46,18 @@ func (a *app) cmdAdminHealth() error {
 		return err
 	}
 	if a.opts.output == "json" {
-		return a.printProtoJSON(resp)
+		if err := a.printProtoJSON(resp); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintf(a.stdout, "status=%s details=%s\n", resp.GetStatus().String(), resp.GetDetails()); err != nil {
+			return err
+		}
 	}
-	_, err = fmt.Fprintf(a.stdout, "status=%s details=%s\n", resp.GetStatus().String(), resp.GetDetails())
-	return err
+	if resp.GetStatus() != pb.HealthStatus_HEALTH_STATUS_HEALTHY {
+		return fmt.Errorf("cluster health is %s", resp.GetStatus().String())
+	}
+	return nil
 }
 
 func (a *app) cmdAdminStatus() error {
@@ -66,20 +74,31 @@ func (a *app) cmdAdminStatus() error {
 		return err
 	}
 	if a.opts.output == "json" {
-		return a.printProtoJSON(resp)
+		if err := a.printProtoJSON(resp); err != nil {
+			return err
+		}
+	} else {
+		rows := [][]string{
+			{"health", resp.GetHealth().GetStatus().String()},
+			{"details", resp.GetHealth().GetDetails()},
+			{"node_state", resp.GetNodeState().GetState()},
+			{"redundancy", resp.GetNodeState().GetRedundancy()},
+			{"loaded_indexes", strconv.Itoa(int(resp.GetResourceUsage().GetLoadedIndexCount()))},
+			{"delete_failed_kbs", strconv.Itoa(len(resp.GetDeleteFailedKbs()))},
+			{"deleting_versions", strconv.Itoa(len(resp.GetDeletingVersions()))},
+			{"data_missing_versions", strconv.Itoa(len(resp.GetDataMissingVersions()))},
+			{"failed_permanent_versions", strconv.Itoa(len(resp.GetFailedPermanentVersions()))},
+			{"wal_alerts", strconv.Itoa(len(resp.GetWalAlerts()))},
+		}
+		if err := a.printTable([]string{"FIELD", "VALUE"}, rows); err != nil {
+			return err
+		}
 	}
-	rows := [][]string{
-		{"health", resp.GetHealth().GetStatus().String()},
-		{"details", resp.GetHealth().GetDetails()},
-		{"node_state", resp.GetNodeState().GetState()},
-		{"redundancy", resp.GetNodeState().GetRedundancy()},
-		{"loaded_indexes", strconv.Itoa(int(resp.GetResourceUsage().GetLoadedIndexCount()))},
-		{"deleting_versions", strconv.Itoa(len(resp.GetDeletingVersions()))},
-		{"data_missing_versions", strconv.Itoa(len(resp.GetDataMissingVersions()))},
-		{"failed_permanent_versions", strconv.Itoa(len(resp.GetFailedPermanentVersions()))},
-		{"wal_alerts", strconv.Itoa(len(resp.GetWalAlerts()))},
+	if len(resp.GetDeleteFailedKbs()) > 0 || len(resp.GetDataMissingVersions()) > 0 || len(resp.GetFailedPermanentVersions()) > 0 {
+		return fmt.Errorf("system requires operator attention (delete_failed_kbs=%d data_missing=%d failed_permanent=%d)",
+			len(resp.GetDeleteFailedKbs()), len(resp.GetDataMissingVersions()), len(resp.GetFailedPermanentVersions()))
 	}
-	return a.printTable([]string{"FIELD", "VALUE"}, rows)
+	return nil
 }
 
 func (a *app) cmdAdminCluster() error {
@@ -410,7 +429,7 @@ func (a *app) cmdStorageDrain(args []string) error {
 	opID := fs.String("operation-id", "", "operation ID (required)")
 	nodeID := fs.Int64("node-id", 0, "storage node ID to drain (required)")
 	expectedRev := fs.Uint64("expected-revision", 0, "expected directory revision")
-	targets := fs.String("targets", "", "optional comma-separated target node IDs")
+	targets := fs.String("targets", "", "comma-separated target storage node IDs (required)")
 	fault := fs.Bool("fault", false, "fault drain mode")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -421,6 +440,9 @@ func (a *app) cmdStorageDrain(args []string) error {
 	targetIDs, err := parseInt64CSV(*targets)
 	if err != nil {
 		return err
+	}
+	if len(targetIDs) == 0 {
+		return errors.New("storage drain requires --targets with at least one target node ID")
 	}
 	c, err := a.dial()
 	if err != nil {

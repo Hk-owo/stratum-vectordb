@@ -280,6 +280,8 @@ Raft、WAL、chunkdoc、docstore 和 versiondoc 的公共行为写在各包的 `
 - golang-lru v2.0.7 的 [Contains 和 Peek](https://github.com/hashicorp/golang-lru/blob/v2.0.7/lru_test.go) 对应 [索引淘汰测试](internal/index/lru_test.go)，区分探测和真实访问。[同键更新](https://github.com/hashicorp/golang-lru/blob/v2.0.7/expirable/expirable_lru_test.go) 对应 [HoldersCache 测试](internal/plane/holders_cache_test.go)，按 Stratum 的抓取时间判断过期和淘汰。
 - [grpc-go v1.69.4](https://github.com/grpc/grpc-go/blob/v1.69.4/rpc_util_test.go) 的 `TestMultipleParsing` 对应 [索引流测试](internal/sync/index_fetch_test.go)，检查分块边界、旁车数据和结束帧。
 - [Go 1.24.4](https://github.com/golang/go/blob/go1.24.4/src/sync/mutex_test.go) 的 `TestMutex` 对应 [分库写锁测试](internal/coordinator/kblocks_test.go)，检查高竞争下同库写入互斥及锁条目回收。
+- [Go 1.24.4 `cmd/go/internal/cache`](https://github.com/golang/go/blob/go1.24.4/src/cmd/go/internal/cache/cache_test.go) 的磁盘缓存损坏恢复与并发原子写场景对应 [客户端查询缓存测试](client/query_cache_test.go)，检查截断 JSON 自愈、并发读写淘汰与按 KB/版本失效。
+- [etcd v3.6.0 `etcdctl`](https://github.com/etcd-io/etcd/tree/v3.6.0/etcdctl) 的表驱动标志/环境变量优先级与 JSON/表格输出模式对应 [统一 CLI 测试](cmd/stratumctl/main_test.go)，覆盖配置优先级、并发原子写配置、多服务站缓存隔离与监控退出码契约。
 
 ## 代码导读
 
