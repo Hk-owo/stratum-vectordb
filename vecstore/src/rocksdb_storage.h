@@ -39,6 +39,7 @@ class RocksDBChunkStorage : public ChunkStorage {
   absl::Status WriteEncoded(const std::string& key, const std::string& value) override;
   absl::StatusOr<bool> Exists(const std::string& key) override;
   absl::Status Delete(const std::string& key) override;
+  absl::Status DeleteBatch(const std::vector<std::string>& keys) override;
   absl::Status DeleteByPrefix(const std::string& prefix) override;
   absl::StatusOr<uint64_t> DiskUsage() override;
   absl::Status FlushWAL() override;

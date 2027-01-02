@@ -43,6 +43,9 @@ class ChunkStorageServiceImpl final : public ::vecstore::ChunkStorageService::Se
                       ::vecstore::ExistsChunkResponse* response) override;
   grpc::Status Delete(grpc::ServerContext* context, const ::vecstore::DeleteChunkRequest* request,
                       ::vecstore::DeleteChunkResponse* response) override;
+  grpc::Status DeleteBatch(grpc::ServerContext* context,
+                           const ::vecstore::DeleteBatchRequest* request,
+                           ::vecstore::DeleteBatchResponse* response) override;
   grpc::Status DeleteByPrefix(grpc::ServerContext* context,
                               const ::vecstore::DeleteByPrefixRequest* request,
                               ::vecstore::DeleteByPrefixResponse* response) override;

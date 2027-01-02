@@ -2,7 +2,7 @@ package chunkstore
 
 import (
 	"context"
-
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -34,11 +34,12 @@ import (
 type fakeChunkStorageService struct {
 	vecstorepb.UnimplementedChunkStorageServiceServer
 
-	mu      sync.Mutex
-	vectors map[string][]float32
-	encoded map[string][]byte
-	writes  int
-	flushes int
+	mu               sync.Mutex
+	vectors          map[string][]float32
+	encoded          map[string][]byte
+	writes           int
+	flushes          int
+	deleteBatchSizes []int
 
 	// Injected failures: the client must surface these, never paper over them.
 	writeErr  error
@@ -110,6 +111,16 @@ func (s *fakeChunkStorageService) Delete(_ context.Context, req *vecstorepb.Dele
 	defer s.mu.Unlock()
 	delete(s.vectors, req.GetKey())
 	return &vecstorepb.DeleteChunkResponse{}, nil
+}
+
+func (s *fakeChunkStorageService) DeleteBatch(_ context.Context, req *vecstorepb.DeleteBatchRequest) (*vecstorepb.DeleteBatchResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deleteBatchSizes = append(s.deleteBatchSizes, len(req.GetKeys()))
+	for _, k := range req.GetKeys() {
+		delete(s.vectors, k)
+	}
+	return &vecstorepb.DeleteBatchResponse{DeletedCount: uint64(len(req.GetKeys()))}, nil
 }
 
 func (s *fakeChunkStorageService) DeleteByPrefix(_ context.Context, req *vecstorepb.DeleteByPrefixRequest) (*vecstorepb.DeleteByPrefixResponse, error) {
@@ -382,5 +393,49 @@ func TestVecstoreChunkStoreFromConn_CloseDoesNotShutdownSharedConn(t *testing.T)
 	}
 	if st := conn.GetState(); st == connectivity.Shutdown {
 		t.Fatal("store.Close() shut down caller-owned shared vecstore connection")
+	}
+}
+
+func TestVecstoreChunkStore_DeleteBatch_SplitsLargeBatches(t *testing.T) {
+	ctx := context.Background()
+	srv := newFakeChunkStorageService()
+	store := newInProcessChunkStore(t, srv)
+
+	// Empty batch is a no-op and must issue zero RPCs.
+	if err := store.DeleteBatch(ctx, "kb-b", nil); err != nil {
+		t.Fatalf("DeleteBatch(nil): %v", err)
+	}
+	if len(srv.deleteBatchSizes) != 0 {
+		t.Fatalf("empty DeleteBatch issued %d RPCs, want 0", len(srv.deleteBatchSizes))
+	}
+
+	// Write 300 chunks (> maxDeleteBatchSize=256) plus 1 survivor.
+	ids := make([]string, 300)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("chunk-%03d", i)
+		if err := store.Write(ctx, "kb-b", ids[i], []float32{1}); err != nil {
+			t.Fatalf("Write(%d): %v", i, err)
+		}
+	}
+	if err := store.Write(ctx, "kb-b", "chunk-keep", []float32{2}); err != nil {
+		t.Fatalf("Write keep: %v", err)
+	}
+
+	if err := store.DeleteBatch(ctx, "kb-b", ids); err != nil {
+		t.Fatalf("DeleteBatch: %v", err)
+	}
+	wantSizes := []int{256, 44}
+	if len(srv.deleteBatchSizes) != len(wantSizes) ||
+		srv.deleteBatchSizes[0] != wantSizes[0] ||
+		srv.deleteBatchSizes[1] != wantSizes[1] {
+		t.Fatalf("DeleteBatch RPC sizes = %v, want %v", srv.deleteBatchSizes, wantSizes)
+	}
+	for _, cid := range ids {
+		if ok, err := store.Exists(ctx, "kb-b", cid); err != nil || ok {
+			t.Fatalf("chunk %s still exists after DeleteBatch (ok=%v err=%v)", cid, ok, err)
+		}
+	}
+	if ok, err := store.Exists(ctx, "kb-b", "chunk-keep"); err != nil || !ok {
+		t.Fatalf("chunk-keep must survive DeleteBatch (ok=%v err=%v)", ok, err)
 	}
 }

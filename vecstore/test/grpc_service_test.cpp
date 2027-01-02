@@ -157,6 +157,39 @@ TEST_F(GrpcServiceTest, ChunkStorageDeleteByPrefix) {
   }
 }
 
+TEST_F(GrpcServiceTest, ChunkStorageDeleteBatch) {
+  for (const std::string& key :
+       {EncodeKey("kbBatch", "c1"), EncodeKey("kbBatch", "c2"), EncodeKey("kbBatch", "c3")}) {
+    grpc::ClientContext ctx;
+    ::vecstore::WriteChunkRequest req;
+    req.set_key(key);
+    req.add_vector(1.0f);
+    ::vecstore::WriteChunkResponse resp;
+    ASSERT_TRUE(chunk_stub_->Write(&ctx, req, &resp).ok());
+  }
+
+  grpc::ClientContext del_ctx;
+  ::vecstore::DeleteBatchRequest del_req;
+  del_req.add_keys(EncodeKey("kbBatch", "c1"));
+  del_req.add_keys(EncodeKey("kbBatch", "c2"));
+  del_req.add_keys(EncodeKey("kbBatch", "nonexistent"));
+  ::vecstore::DeleteBatchResponse del_resp;
+  ASSERT_TRUE(chunk_stub_->DeleteBatch(&del_ctx, del_req, &del_resp).ok());
+  EXPECT_EQ(del_resp.deleted_count(), 3U);
+
+  for (const auto& [key, want_exists] :
+       std::vector<std::pair<std::string, bool>>{{EncodeKey("kbBatch", "c1"), false},
+                                                 {EncodeKey("kbBatch", "c2"), false},
+                                                 {EncodeKey("kbBatch", "c3"), true}}) {
+    grpc::ClientContext ctx;
+    ::vecstore::ExistsChunkRequest req;
+    req.set_key(key);
+    ::vecstore::ExistsChunkResponse resp;
+    ASSERT_TRUE(chunk_stub_->Exists(&ctx, req, &resp).ok());
+    EXPECT_EQ(resp.exists(), want_exists) << "key=" << key;
+  }
+}
+
 // FlushWAL is what the Go write path calls before the WAL COMMIT that claims
 // "this version's data has landed" (and what the delete flows call before
 // DELETE_COMPLETE). Over gRPC the property that matters is that the call reaches

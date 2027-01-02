@@ -21,6 +21,7 @@ func TestIsWriteMethod(t *testing.T) {
 		pb.KnowledgeBaseService_DiscardVersion_FullMethodName,
 		pb.AdminService_RebuildIndex_FullMethodName,
 		pb.AdminService_WarmupVersion_FullMethodName,
+		pb.AdminService_TriggerGC_FullMethodName,
 	}
 	reads := []string{
 		pb.KnowledgeBaseService_ListVersions_FullMethodName,

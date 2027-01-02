@@ -176,6 +176,21 @@ absl::Status RocksDBChunkStorage::Delete(const std::string& key) {
   return ToAbslStatus(status);
 }
 
+absl::Status RocksDBChunkStorage::DeleteBatch(const std::vector<std::string>& keys) {
+  if (keys.empty()) {
+    return absl::OkStatus();
+  }
+  rocksdb::WriteBatch batch;
+  for (const auto& key : keys) {
+    if (key.empty()) {
+      return absl::InvalidArgumentError("empty chunk key is reserved");
+    }
+    batch.Delete(key);
+  }
+  rocksdb::Status status = db_->Write(rocksdb::WriteOptions(), &batch);
+  return ToAbslStatus(status);
+}
+
 absl::Status RocksDBChunkStorage::DeleteByPrefix(const std::string& prefix) {
   // Refuse any prefix that does not name exactly one knowledge base. This is
   // the whole difference between "drop this KB's chunks" and "drop every

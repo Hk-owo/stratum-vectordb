@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"stratum/internal/chunkdoc"
+	"stratum/internal/docstore"
+	stratumerrors "stratum/internal/errors"
 	"stratum/internal/gcbarrier"
 	"stratum/internal/raft"
 	"stratum/internal/types"
@@ -801,5 +803,287 @@ func TestTriColorGC_Stage3a_GetKBErrorSkipsRetention(t *testing.T) {
 	}
 	if ret.calls != 0 {
 		t.Fatalf("EnforceDiskRetention was called %d times despite GetKB error, want 0", ret.calls)
+	}
+}
+
+type batchCountingChunkStore struct {
+	*faultableGCChunkStore
+	mu              sync.Mutex
+	deleteBatchCall int
+	batchErr        error
+}
+
+func (b *batchCountingChunkStore) DeleteBatch(ctx context.Context, kbID string, chunkIDs []string) error {
+	b.mu.Lock()
+	b.deleteBatchCall++
+	err := b.batchErr
+	b.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	for _, cid := range chunkIDs {
+		if err := b.faultableGCChunkStore.Delete(ctx, kbID, cid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// TestTriColorGC_BatchDeleter_ReducesRPCCountAndRespectsResurrection verifies
+// that when ChunkStore satisfies chunkstore.BatchDeleter:
+//  1. 150 white chunks are deleted in ceil(150/64)=3 DeleteBatch calls instead
+//     of 150 per-chunk Delete calls.
+//  2. Chunks resurrected via MarkChunk inside a batch are skipped while the
+//     remaining white chunks in the same batch are deleted.
+//  3. DeleteBatch errors propagate and reset the barrier to PhaseIdle.
+func TestTriColorGC_BatchDeleter_ReducesRPCCountAndRespectsResurrection(t *testing.T) {
+	ctx := context.Background()
+	var h *triColorHarness
+	resurrectTarget := "batch-dead-042"
+	hooks := &GCCycleHooks{
+		OnBeforeSweepChunk: func(kbID, chunkID string) {
+			if chunkID == resurrectTarget {
+				h.barrier.MarkChunk(kbID, chunkID)
+			}
+		},
+	}
+	h = newTriColorHarness(t, "kb-batch-sweep", true, hooks)
+	bcs := &batchCountingChunkStore{faultableGCChunkStore: h.cs}
+	h.gc.cfg.ChunkStore = bcs
+
+	h.seedVersion(t, 1, map[string][]string{"doc-live": {"chunk-live"}})
+	const totalDead = 150
+	for i := range totalDead {
+		cid := fmt.Sprintf("batch-dead-%03d", i)
+		_ = bcs.Write(ctx, h.kbID, cid, []float32{float32(i)})
+		_ = h.cdm.Write(ctx, h.kbID, cid, "doc-dead")
+	}
+
+	stats, err := h.gc.RunCycle(ctx, h.kbID)
+	if err != nil {
+		t.Fatalf("RunCycle: %v", err)
+	}
+	if stats.ResurrectedChunks != 1 || stats.ReclaimedChunks != totalDead-1 {
+		t.Fatalf("stats = %+v, want ResurrectedChunks=1 ReclaimedChunks=%d", stats, totalDead-1)
+	}
+	if bcs.deleteBatchCall != 3 {
+		t.Fatalf("DeleteBatch calls = %d, want 3 (ceil(150/64))", bcs.deleteBatchCall)
+	}
+	if ok, _ := bcs.Exists(ctx, h.kbID, resurrectTarget); !ok {
+		t.Fatal("resurrected chunk inside batch must survive")
+	}
+	if ok, _ := bcs.Exists(ctx, h.kbID, "batch-dead-000"); ok {
+		t.Fatal("batch-dead-000 should have been deleted")
+	}
+	if ok, _ := bcs.Exists(ctx, h.kbID, "chunk-live"); !ok {
+		t.Fatal("chunk-live must survive")
+	}
+
+	// Error propagation path: injected DeleteBatch error resets barrier to PhaseIdle.
+	_ = bcs.Write(ctx, h.kbID, "batch-err-chunk", []float32{1})
+	_ = h.cdm.Write(ctx, h.kbID, "batch-err-chunk", "doc-dead-2")
+	bcs.mu.Lock()
+	bcs.batchErr = errors.New("injected DeleteBatch failure")
+	bcs.mu.Unlock()
+	if _, err := h.gc.RunCycle(ctx, h.kbID); err == nil {
+		t.Fatal("expected injected DeleteBatch error")
+	}
+	if got := h.barrier.Phase(h.kbID); got != gcbarrier.PhaseIdle {
+		t.Fatalf("barrier phase after DeleteBatch error = %v, want idle", got)
+	}
+	// Vector must still exist because DeleteBatch failed, and the next GC cycle
+	// must retry the pending vector delete and reclaim it once vecstore recovers.
+	if ok, _ := bcs.Exists(ctx, h.kbID, "batch-err-chunk"); !ok {
+		t.Fatal("batch-err-chunk should still exist while DeleteBatch is failing")
+	}
+	bcs.mu.Lock()
+	bcs.batchErr = nil
+	bcs.mu.Unlock()
+	retryStats, err := h.gc.RunCycle(ctx, h.kbID)
+	if err != nil {
+		t.Fatalf("retry RunCycle after DeleteBatch recovery: %v", err)
+	}
+	if retryStats.ReclaimedChunks != 1 {
+		t.Fatalf("retry ReclaimedChunks = %d, want 1", retryStats.ReclaimedChunks)
+	}
+	if ok, _ := bcs.Exists(ctx, h.kbID, "batch-err-chunk"); ok {
+		t.Fatal("batch-err-chunk must be deleted on the retry cycle")
+	}
+}
+
+// TestTriColorGC_RunCycleReturnsErrCycleInProgress verifies that a synchronous
+// RunCycle call returns ErrCycleInProgress instead of silently succeeding with
+// epoch=0 when another cycle is already active for the same KB.
+func TestTriColorGC_RunCycleReturnsErrCycleInProgress(t *testing.T) {
+	ctx := context.Background()
+	h := newTriColorHarness(t, "kb-busy", true, nil)
+
+	if _, ok := h.barrier.BeginMark(h.kbID); !ok {
+		t.Fatal("BeginMark failed")
+	}
+	defer h.barrier.EndCycle(h.kbID)
+
+	if _, err := h.gc.RunCycle(ctx, h.kbID); !errors.Is(err, ErrCycleInProgress) {
+		t.Fatalf("RunCycle while busy = %v, want ErrCycleInProgress", err)
+	}
+}
+
+// TestTriColorGC_Stage3b_PrunesInvisibleMVCCDocRecords verifies end-to-end
+// integration of PebbleDocStore.PruneInvisibleMVCC in Stage 3b: overwritten
+// historical records and dead leading tombstones are reclaimed, live version
+// reads and masking tombstones stay exact, and metrics track reclaimed records.
+func TestTriColorGC_Stage3b_PrunesInvisibleMVCCDocRecords(t *testing.T) {
+	ctx := context.Background()
+	pds, err := docstore.NewPebbleDocStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewPebbleDocStore: %v", err)
+	}
+	defer pds.Close()
+
+	h := newTriColorHarness(t, "kb-mvcc-gc", true, nil)
+	h.gc.cfg.DocStore = pds
+
+	// Live versions: v2 and v5.
+	h.rn.mu.Lock()
+	h.rn.versions[h.kbID] = []types.VersionMeta{
+		{VersionID: 2, KBID: h.kbID},
+		{VersionID: 5, KBID: h.kbID},
+	}
+	h.rn.mu.Unlock()
+
+	// Seed MVCC history in PebbleDocStore:
+	// - doc-a: v1 (invisible, pruned), v2 (live@2, kept), v5 (live@5, kept)
+	// - doc-b: v1 (invisible, pruned), v2 (leading tombstone -> kept against follower backfill)
+	// - doc-c: v2 (live@2, kept), v4 (tombstone masking v2 at v5 -> kept!)
+	_ = pds.Write(ctx, h.kbID, "doc-a", 1, []byte("a-v1"))
+	_ = pds.Write(ctx, h.kbID, "doc-a", 2, []byte("a-v2"))
+	_ = pds.Write(ctx, h.kbID, "doc-a", 5, []byte("a-v5"))
+	_ = pds.Write(ctx, h.kbID, "doc-b", 1, []byte("b-v1"))
+	_ = pds.Write(ctx, h.kbID, "doc-b", 2, nil)
+	_ = pds.Write(ctx, h.kbID, "doc-c", 2, []byte("c-v2"))
+	_ = pds.Write(ctx, h.kbID, "doc-c", 4, nil)
+	_ = h.vd.WriteMany(ctx, h.kbID, 2, []string{"doc-a", "doc-c"})
+	_ = h.vd.WriteMany(ctx, h.kbID, 5, []string{"doc-a"})
+
+	stats, err := h.gc.RunCycle(ctx, h.kbID)
+	if err != nil {
+		t.Fatalf("RunCycle: %v", err)
+	}
+	if stats.ReclaimedDocRecords != 2 {
+		t.Fatalf("ReclaimedDocRecords = %d, want 2 (doc-a@1, doc-b@1)", stats.ReclaimedDocRecords)
+	}
+	if snap := h.gc.MetricsSnapshot(); snap.ReclaimedDocRecordsTotal != 2 {
+		t.Fatalf("MetricsSnapshot.ReclaimedDocRecordsTotal = %d, want 2", snap.ReclaimedDocRecordsTotal)
+	}
+
+	if got, err := pds.ReadAt(ctx, h.kbID, "doc-a", 2); err != nil || string(got) != "a-v2" {
+		t.Fatalf("doc-a@2 = (%q, %v), want a-v2", got, err)
+	}
+	if got, err := pds.ReadAt(ctx, h.kbID, "doc-a", 5); err != nil || string(got) != "a-v5" {
+		t.Fatalf("doc-a@5 = (%q, %v), want a-v5", got, err)
+	}
+	if got, err := pds.ReadAt(ctx, h.kbID, "doc-c", 2); err != nil || string(got) != "c-v2" {
+		t.Fatalf("doc-c@2 = (%q, %v), want c-v2", got, err)
+	}
+	if _, err := pds.ReadAt(ctx, h.kbID, "doc-c", 5); err == nil {
+		t.Fatal("doc-c@5 must remain tombstoned")
+	}
+
+	// Partial progress on failure: when PruneInvisibleMVCC succeeds and a later
+	// sweep stage fails (e.g. DeleteBatch error), ReclaimedDocRecordsTotal must
+	// still account for the already-committed doc pruning.
+	bcs := &batchCountingChunkStore{
+		faultableGCChunkStore: h.cs,
+		batchErr:              errors.New("injected DeleteBatch failure after doc prune"),
+	}
+	h.gc.cfg.ChunkStore = bcs
+	_ = pds.Write(ctx, h.kbID, "doc-a", 3, []byte("a-v3-invisible"))
+	_ = bcs.Write(ctx, h.kbID, "orphan-after-prune", []float32{1})
+	_ = h.cdm.Write(ctx, h.kbID, "orphan-after-prune", "doc-dead")
+	if _, err := h.gc.RunCycle(ctx, h.kbID); err == nil {
+		t.Fatal("expected DeleteBatch error after doc prune")
+	}
+	if snap := h.gc.MetricsSnapshot(); snap.ReclaimedDocRecordsTotal != 3 {
+		t.Fatalf("ReclaimedDocRecordsTotal after partial failure = %d, want 3", snap.ReclaimedDocRecordsTotal)
+	}
+}
+
+// TestTriColorGC_PendingVecDeleteDeferredWhenTemporarilyShadedBlack verifies
+// that a pending vector delete whose chunk is temporarily shaded black (e.g.
+// by a concurrent writer that fails after MarkChunk without creating a mapping)
+// is deferred rather than dropped, and reclaimed on the next unshaded cycle.
+func TestTriColorGC_PendingVecDeleteDeferredWhenTemporarilyShadedBlack(t *testing.T) {
+	ctx := context.Background()
+	h := newTriColorHarness(t, "kb-pending-defer", true, nil)
+	bcs := &batchCountingChunkStore{faultableGCChunkStore: h.cs}
+	h.gc.cfg.ChunkStore = bcs
+	h.seedVersion(t, 1, map[string][]string{"doc-live": {"chunk-live"}})
+	_ = bcs.Write(ctx, h.kbID, "chunk-pending", []float32{2})
+
+	h.gc.addPendingVecDeletes(h.kbID, []string{"chunk-pending"})
+
+	// Cycle 1: temporarily shade chunk-pending black during Phase 1 (simulating
+	// a writer that calls MarkChunk and later fails before writing a mapping).
+	h.gc.cfg.CycleHooks = &GCCycleHooks{
+		OnMidMark: func(kbID string, _ uint64) {
+			h.barrier.MarkChunk(kbID, "chunk-pending")
+		},
+	}
+	if _, err := h.gc.RunCycle(ctx, h.kbID); err != nil {
+		t.Fatalf("RunCycle (shaded): %v", err)
+	}
+	if ok, _ := bcs.Exists(ctx, h.kbID, "chunk-pending"); !ok {
+		t.Fatal("chunk-pending must not be deleted while shaded black")
+	}
+
+	// Cycle 2: no concurrent shading — deferred pending delete must now reclaim it.
+	h.gc.cfg.CycleHooks = nil
+	stats, err := h.gc.RunCycle(ctx, h.kbID)
+	if err != nil {
+		t.Fatalf("RunCycle (deferred retry): %v", err)
+	}
+	if stats.ReclaimedChunks != 1 {
+		t.Fatalf("deferred retry ReclaimedChunks = %d, want 1", stats.ReclaimedChunks)
+	}
+	if ok, _ := bcs.Exists(ctx, h.kbID, "chunk-pending"); ok {
+		t.Fatal("chunk-pending must be reclaimed once no longer shaded black")
+	}
+}
+
+// TestTriColorGC_SweepSkipsNonReplicaKB verifies that full-node Sweep skips
+// KBs for which this storage node is not a replica (ErrNotKBReplica) without
+// failing the sweep or incrementing failure metrics, while single-KB RunCycle
+// still surfaces ErrNotKBReplica to the caller.
+func TestTriColorGC_SweepSkipsNonReplicaKB(t *testing.T) {
+	ctx := context.Background()
+	h := newTriColorHarness(t, "kb-local", true, nil)
+	h.seedVersion(t, 1, map[string][]string{"doc-live": {"chunk-live"}})
+	_ = h.cs.Write(ctx, "kb-local", "chunk-dead", []float32{9})
+	_ = h.cdm.Write(ctx, "kb-local", "chunk-dead", "doc-dead")
+
+	h.rn.mu.Lock()
+	h.rn.kbs = append(h.rn.kbs, types.KnowledgeBaseMeta{KBID: "kb-remote"})
+	h.rn.mu.Unlock()
+
+	h.gc.mutationGuard.Store(&gcMutationGuard{
+		enter: func(c context.Context, kbID string) (context.Context, func(), error) {
+			if kbID == "kb-remote" {
+				return nil, nil, stratumerrors.ErrNotKBReplica
+			}
+			return c, func() {}, nil
+		},
+	})
+
+	if err := h.gc.Sweep(ctx); err != nil {
+		t.Fatalf("Sweep with non-replica KB failed: %v", err)
+	}
+	if ok, _ := h.cs.Exists(ctx, "kb-local", "chunk-dead"); ok {
+		t.Fatal("local KB orphan chunk-dead should have been reclaimed by Sweep")
+	}
+	if snap := h.gc.MetricsSnapshot(); snap.CyclesFailedTotal != 0 {
+		t.Fatalf("CyclesFailedTotal = %d, want 0 when skipping non-replica KB", snap.CyclesFailedTotal)
+	}
+	if _, err := h.gc.RunCycle(ctx, "kb-remote"); !errors.Is(err, stratumerrors.ErrNotKBReplica) {
+		t.Fatalf("RunCycle(kb-remote) = %v, want ErrNotKBReplica", err)
 	}
 }

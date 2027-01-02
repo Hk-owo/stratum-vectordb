@@ -197,6 +197,7 @@ func (a *nodeAssembly) wireNodeComponents() {
 		SweepIntervalSec:     cfg.GCSweepIntervalSec,
 		Locks:                kbLocks,
 		Barrier:              h.gcBarrier,
+		MaintenanceBudget:    h.maintenanceBudget,
 		RaftNode:             rn,
 		ChunkDocMapper:       h.chunkDocMapper,
 		DocStore:             h.docStore,

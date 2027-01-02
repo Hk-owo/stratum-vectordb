@@ -226,6 +226,27 @@ grpc::Status ChunkStorageServiceImpl::Delete(grpc::ServerContext* context,
   return Guard("Delete", [&] { return ToGrpcStatus(storage_->Delete(request->key())); });
 }
 
+grpc::Status ChunkStorageServiceImpl::DeleteBatch(grpc::ServerContext* context,
+                                                  const ::vecstore::DeleteBatchRequest* request,
+                                                  ::vecstore::DeleteBatchResponse* response) {
+  if (context->IsCancelled()) {
+    return CancelledOnEntry("DeleteBatch");
+  }
+  return Guard("DeleteBatch", [&] {
+    std::vector<std::string> keys;
+    keys.reserve(static_cast<size_t>(request->keys_size()));
+    for (const auto& k : request->keys()) {
+      keys.push_back(k);
+    }
+    absl::Status st = storage_->DeleteBatch(keys);
+    if (!st.ok()) {
+      return ToGrpcStatus(st);
+    }
+    response->set_deleted_count(static_cast<uint64_t>(keys.size()));
+    return grpc::Status::OK;
+  });
+}
+
 grpc::Status ChunkStorageServiceImpl::DeleteByPrefix(
     grpc::ServerContext* context, const ::vecstore::DeleteByPrefixRequest* request,
     ::vecstore::DeleteByPrefixResponse* /*response*/) {

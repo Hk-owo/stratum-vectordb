@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"stratum/internal/storage"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -31,12 +32,14 @@ type gcMutationGuard struct {
 }
 
 type ChunkGarbageCollectorImpl struct {
-	mutationGuard atomic.Pointer[gcMutationGuard]
-	serviceLease  atomic.Pointer[storage.ServiceLease]
-	cfg           ChunkGarbageCollectorConfig
-	pacer         *gcPacer
-	metrics       gcMetrics
-	logger        *zap.Logger
+	mutationGuard     atomic.Pointer[gcMutationGuard]
+	serviceLease      atomic.Pointer[storage.ServiceLease]
+	cfg               ChunkGarbageCollectorConfig
+	pacer             *gcPacer
+	metrics           gcMetrics
+	pendingMu         sync.Mutex
+	pendingVecDeletes map[string]map[string]struct{}
+	logger            *zap.Logger
 }
 
 // NewChunkGarbageCollectorImpl constructs a ChunkGarbageCollectorImpl,
@@ -89,7 +92,7 @@ func (g *ChunkGarbageCollectorImpl) Run(ctx context.Context) {
 			return
 		case kbID := <-triggerCh:
 			g.pacer.clearQueued(kbID)
-			if _, err := g.RunCycle(ctx, kbID); err != nil && g.logger != nil {
+			if _, err := g.RunCycle(ctx, kbID); err != nil && !errors.Is(err, ErrCycleInProgress) && g.logger != nil {
 				g.logger.Warn("chunk GC pacer cycle failed", zap.String("kb_id", kbID), zap.Error(err))
 			}
 		case <-ticker.C:
@@ -127,6 +130,11 @@ func (g *ChunkGarbageCollectorImpl) Sweep(ctx context.Context) error {
 			return err
 		}
 		if err := g.sweepKB(ctx, kb.KBID); err != nil {
+			if errors.Is(err, stratumerrors.ErrNotKBReplica) {
+				// This storage node is not a replica for kb.KBID; skipping it
+				// is normal in sharded deployments and must not fail the sweep.
+				continue
+			}
 			if firstErr == nil {
 				firstErr = fmt.Errorf("chunk-gc: sweep %s: %w", kb.KBID, err)
 			}
@@ -142,7 +150,7 @@ func (g *ChunkGarbageCollectorImpl) Sweep(ctx context.Context) error {
 // sweepKB reclaims every orphan chunk of a single knowledge base.
 func (g *ChunkGarbageCollectorImpl) sweepKB(ctx context.Context, kbID string) error {
 	if g.useTriColor() {
-		_, err := g.runTriColorCycle(ctx, kbID, 0)
+		_, err := g.runTriColorCycle(ctx, kbID, 0, true)
 		return err
 	}
 	mutationCtx, leaveMutation, mutationErr := g.enterMutation(ctx, kbID)
@@ -354,7 +362,7 @@ func (g *ChunkGarbageCollectorImpl) ReclaimVersionChunks(ctx context.Context, kb
 	}
 	if g.useTriColor() {
 		g.NotifyDirty(kbID, 1, 0)
-		_, err := g.runTriColorCycle(ctx, kbID, versionID)
+		_, err := g.runTriColorCycle(ctx, kbID, versionID, true)
 		return err
 	}
 

@@ -173,17 +173,20 @@ func TestRaftNodeImpl_SingleNodeSurvivesRestart(t *testing.T) {
 		t.Fatalf("KB metadata lost across restart: %+v", kb)
 	}
 
-	versions, err := impl2.ListVersions(ctx, "kb1")
-	if err != nil {
-		t.Fatalf("ListVersions after restart: %v", err)
-	}
-	found := false
-	for _, v := range versions {
-		if v.VersionID == v1 && v.DataStatus == types.DataStatusDurable {
-			found = true
+	var versions []types.VersionMeta
+	if !testutil.Eventually(2*time.Second, func() bool {
+		var err error
+		versions, err = impl2.ListVersions(ctx, "kb1")
+		if err != nil {
+			return false
 		}
-	}
-	if !found {
+		for _, v := range versions {
+			if v.VersionID == v1 && v.DataStatus == types.DataStatusDurable {
+				return true
+			}
+		}
+		return false
+	}) {
 		t.Fatalf("version %d lost or status not preserved across restart: %+v", v1, versions)
 	}
 

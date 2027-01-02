@@ -22,6 +22,10 @@ import (
 // concurrent tri-color mark pass and write barrier.
 var ErrCheckmarkViolation = errors.New("chunk-gc: checkmark violation: live chunk missing from mark set")
 
+// ErrCycleInProgress is returned by RunCycle when another tri-color GC cycle
+// is already active for the same knowledge base.
+var ErrCycleInProgress = errors.New("chunk-gc: cycle already in progress")
+
 // GCCycleHooks provides deterministic pause/observation points inside a
 // tri-color GC cycle for concurrency and crash-recovery tests. All fields are
 // optional; nil hooks are skipped.
@@ -58,6 +62,7 @@ type CycleStats struct {
 	ReclaimedChunks       int
 	ResurrectedChunks     int
 	ReclaimedDerivedFiles int
+	ReclaimedDocRecords   int
 	MarkDuration          time.Duration
 	QuiesceDuration       time.Duration
 	SweepDuration         time.Duration
@@ -71,6 +76,7 @@ type GCMetricsSnapshot struct {
 	ReclaimedChunksTotal       uint64
 	ResurrectedChunksTotal     uint64
 	ReclaimedDerivedFilesTotal uint64
+	ReclaimedDocRecordsTotal   uint64
 	LastMarkDurationSec        float64
 	LastQuiesceDurationSec     float64
 	LastSweepDurationSec       float64
@@ -112,6 +118,10 @@ type ChunkGarbageCollectorConfig struct {
 	// (or when VersionDocList is nil), the collector falls back to the legacy
 	// per-KB lock path.
 	Barrier *gcbarrier.Barrier
+
+	// MaintenanceBudget optionally caps node-wide concurrent background
+	// maintenance work shared with IndexCompactor. Nil disables the gate.
+	MaintenanceBudget *gcbarrier.MaintenanceBudget
 
 	// GCTriggerRatio is the GOGC-style dirty ratio threshold (dirtyDocs /
 	// max(lastLiveDocs, 1)) that schedules a background GC cycle for a KB.

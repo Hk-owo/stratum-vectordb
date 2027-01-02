@@ -32,6 +32,7 @@ const (
 	ChunkStorageService_Read_FullMethodName           = "/vecstore.ChunkStorageService/Read"
 	ChunkStorageService_Exists_FullMethodName         = "/vecstore.ChunkStorageService/Exists"
 	ChunkStorageService_Delete_FullMethodName         = "/vecstore.ChunkStorageService/Delete"
+	ChunkStorageService_DeleteBatch_FullMethodName    = "/vecstore.ChunkStorageService/DeleteBatch"
 	ChunkStorageService_DeleteByPrefix_FullMethodName = "/vecstore.ChunkStorageService/DeleteByPrefix"
 	ChunkStorageService_DiskUsage_FullMethodName      = "/vecstore.ChunkStorageService/DiskUsage"
 	ChunkStorageService_FlushWAL_FullMethodName       = "/vecstore.ChunkStorageService/FlushWAL"
@@ -47,6 +48,7 @@ type ChunkStorageServiceClient interface {
 	Read(ctx context.Context, in *ReadChunkRequest, opts ...grpc.CallOption) (*ReadChunkResponse, error)
 	Exists(ctx context.Context, in *ExistsChunkRequest, opts ...grpc.CallOption) (*ExistsChunkResponse, error)
 	Delete(ctx context.Context, in *DeleteChunkRequest, opts ...grpc.CallOption) (*DeleteChunkResponse, error)
+	DeleteBatch(ctx context.Context, in *DeleteBatchRequest, opts ...grpc.CallOption) (*DeleteBatchResponse, error)
 	DeleteByPrefix(ctx context.Context, in *DeleteByPrefixRequest, opts ...grpc.CallOption) (*DeleteByPrefixResponse, error)
 	DiskUsage(ctx context.Context, in *DiskUsageRequest, opts ...grpc.CallOption) (*DiskUsageResponse, error)
 	// FlushWAL makes every Write/Delete acknowledged before this call durable on
@@ -128,6 +130,16 @@ func (c *chunkStorageServiceClient) Delete(ctx context.Context, in *DeleteChunkR
 	return out, nil
 }
 
+func (c *chunkStorageServiceClient) DeleteBatch(ctx context.Context, in *DeleteBatchRequest, opts ...grpc.CallOption) (*DeleteBatchResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeleteBatchResponse)
+	err := c.cc.Invoke(ctx, ChunkStorageService_DeleteBatch_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *chunkStorageServiceClient) DeleteByPrefix(ctx context.Context, in *DeleteByPrefixRequest, opts ...grpc.CallOption) (*DeleteByPrefixResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(DeleteByPrefixResponse)
@@ -168,6 +180,7 @@ type ChunkStorageServiceServer interface {
 	Read(context.Context, *ReadChunkRequest) (*ReadChunkResponse, error)
 	Exists(context.Context, *ExistsChunkRequest) (*ExistsChunkResponse, error)
 	Delete(context.Context, *DeleteChunkRequest) (*DeleteChunkResponse, error)
+	DeleteBatch(context.Context, *DeleteBatchRequest) (*DeleteBatchResponse, error)
 	DeleteByPrefix(context.Context, *DeleteByPrefixRequest) (*DeleteByPrefixResponse, error)
 	DiskUsage(context.Context, *DiskUsageRequest) (*DiskUsageResponse, error)
 	// FlushWAL makes every Write/Delete acknowledged before this call durable on
@@ -206,6 +219,9 @@ func (UnimplementedChunkStorageServiceServer) Exists(context.Context, *ExistsChu
 }
 func (UnimplementedChunkStorageServiceServer) Delete(context.Context, *DeleteChunkRequest) (*DeleteChunkResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Delete not implemented")
+}
+func (UnimplementedChunkStorageServiceServer) DeleteBatch(context.Context, *DeleteBatchRequest) (*DeleteBatchResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DeleteBatch not implemented")
 }
 func (UnimplementedChunkStorageServiceServer) DeleteByPrefix(context.Context, *DeleteByPrefixRequest) (*DeleteByPrefixResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method DeleteByPrefix not implemented")
@@ -345,6 +361,24 @@ func _ChunkStorageService_Delete_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ChunkStorageService_DeleteBatch_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteBatchRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChunkStorageServiceServer).DeleteBatch(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChunkStorageService_DeleteBatch_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChunkStorageServiceServer).DeleteBatch(ctx, req.(*DeleteBatchRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _ChunkStorageService_DeleteByPrefix_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(DeleteByPrefixRequest)
 	if err := dec(in); err != nil {
@@ -429,6 +463,10 @@ var ChunkStorageService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Delete",
 			Handler:    _ChunkStorageService_Delete_Handler,
+		},
+		{
+			MethodName: "DeleteBatch",
+			Handler:    _ChunkStorageService_DeleteBatch_Handler,
 		},
 		{
 			MethodName: "DeleteByPrefix",

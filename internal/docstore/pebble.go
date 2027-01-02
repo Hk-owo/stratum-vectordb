@@ -326,6 +326,120 @@ func (s *PebbleDocStore) DeleteByVersionExceptVisibleFrom(ctx context.Context, k
 	return nil
 }
 
+type mvccEntry struct {
+	key       []byte
+	versionID int64
+}
+
+// PruneInvisibleMVCC implements MVCCPruner in a single linear scan of kbID's
+// Pebble keyspace. Because keys are ordered (kbID || docID || versionID), all
+// versions of each document appear contiguously in ascending versionID order.
+func (s *PebbleDocStore) PruneInvisibleMVCC(
+	ctx context.Context,
+	kbID string,
+	liveVersions []int64,
+	maxLive int64,
+	keepVersion func(int64) bool,
+) (int, error) {
+	if len(liveVersions) == 0 || maxLive <= 0 {
+		return 0, nil
+	}
+
+	kbPrefix := encodeKBPrefix(kbID)
+	upperBound := pebbleutil.PrefixSuccessor(kbPrefix)
+	if upperBound == nil {
+		return 0, fmt.Errorf("docstore: PruneInvisibleMVCC(%s): prefix has no successor", kbID)
+	}
+
+	iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: kbPrefix, UpperBound: upperBound})
+	if err != nil {
+		return 0, fmt.Errorf("docstore: PruneInvisibleMVCC(%s): new iterator: %w", kbID, err)
+	}
+	defer iter.Close()
+
+	var toDelete [][]byte
+	var curDoc string
+	var hasDoc bool
+	var entries []mvccEntry
+
+	flushDoc := func() {
+		if len(entries) == 0 {
+			return
+		}
+		needed := make([]bool, len(entries))
+		// For each live version L, mark the largest entry version <= L.
+		j := 0
+		for _, lv := range liveVersions {
+			for j < len(entries) && entries[j].versionID <= lv {
+				j++
+			}
+			if j > 0 {
+				needed[j-1] = true
+			}
+		}
+
+		for i, e := range entries {
+			if e.versionID > maxLive || (keepVersion != nil && keepVersion(e.versionID)) {
+				continue
+			}
+			if !needed[i] {
+				toDelete = append(toDelete, e.key)
+				continue
+			}
+			// Keep leading tombstones: a follower replica may later backfill an
+			// older version with its original version number, and removing the
+			// tombstone would resurrect that older content on ReadAt.
+		}
+		entries = entries[:0]
+	}
+
+	for iter.First(); iter.Valid(); iter.Next() {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		k := iter.Key()
+		if len(k) < len(kbPrefix)+4+8 {
+			continue
+		}
+		docSeg := k[len(kbPrefix) : len(k)-8]
+		if len(docSeg) < 4 || int(binary.BigEndian.Uint32(docSeg[:4])) != len(docSeg)-4 {
+			return 0, fmt.Errorf("docstore: PruneInvisibleMVCC(%s): undecodable docID in key", kbID)
+		}
+		docID := string(docSeg[4:])
+		vid := int64(binary.BigEndian.Uint64(k[len(k)-8:]))
+
+		if !hasDoc || docID != curDoc {
+			flushDoc()
+			curDoc = docID
+			hasDoc = true
+		}
+		entries = append(entries, mvccEntry{
+			key:       append([]byte(nil), k...),
+			versionID: vid,
+		})
+	}
+	if err := iter.Error(); err != nil {
+		return 0, fmt.Errorf("docstore: PruneInvisibleMVCC(%s): iterator error: %w", kbID, err)
+	}
+	flushDoc()
+
+	if len(toDelete) == 0 {
+		return 0, nil
+	}
+
+	batch := s.db.NewBatch()
+	defer batch.Close()
+	for _, k := range toDelete {
+		if err := batch.Delete(k, nil); err != nil {
+			return 0, fmt.Errorf("docstore: PruneInvisibleMVCC(%s): batch delete: %w", kbID, err)
+		}
+	}
+	if err := batch.Commit(pebble.Sync); err != nil {
+		return 0, fmt.Errorf("docstore: PruneInvisibleMVCC(%s): commit: %w", kbID, err)
+	}
+	return len(toDelete), nil
+}
+
 // visibleVersionOf reports the key-visible version ID for (kbID, docID) at
 // maxVersionID — the largest versionID <= maxVersionID — and whether such an
 // entry exists. The entry may be a tombstone: this is deliberately ReadAt's
