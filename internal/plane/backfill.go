@@ -10,7 +10,6 @@ package plane
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -44,11 +43,9 @@ func (d *LocalDataPlane) FetchVersionData(ctx context.Context, kbID string, vers
 	// exactly the eager behaviour §8.6(b) removed, and on a bulk import it is the
 	// whole cost: measured on the 3+3 cluster, a run of N
 	// versions built all N, most of them for versions nothing had ever queried.
-	if d.localVersionOf(kbID) >= versionID {
+	if d.HasCommittedVersion(ctx, kbID, versionID) {
 		return nil
 	}
-	// Checked before resolving: for a version this node knows was deleted there is
-	// nothing to fetch and no source worth asking about.
 	if d.skipIfDeleted(ctx, kbID, versionID, "FetchVersionData") {
 		return nil
 	}
@@ -57,18 +54,17 @@ func (d *LocalDataPlane) FetchVersionData(ctx context.Context, kbID string, vers
 		return fmt.Errorf("plane: FetchVersionData(%s, %d): resolve data source: %w", kbID, versionID, err)
 	}
 	if !ok {
-		// No source is known yet: nothing to fetch. A later apply or reconcile
-		// pass retries.
-		return nil
+		if addrs, found := d.PeerHoldersForVersion(ctx, kbID, versionID); found {
+			addr, ok = addrs[0], true
+		}
 	}
-	if err := d.backfillTo(ctx, addr, kbID, versionID); err != nil {
-		return err
+	if !ok {
+		return nil
 	}
 	if err := d.puller.PullVersionData(ctx, addr, kbID, versionID); err != nil {
 		return err
 	}
 	d.dataLanded(kbID, versionID)
-	// Nobody confirms a pull, so arm the §7.3 quorum check (see EnsureIndex).
 	d.watchForDurability(ctx, kbID, versionID)
 	return nil
 }
@@ -137,30 +133,7 @@ func (d *LocalDataPlane) backfillTo(ctx context.Context, sourceAddr, kbID string
 		}
 	}
 
-	// §7.5: try the delta path first — it transfers what changed instead of every
-	// version's full record set. It only applies when the source has a record for
-	// EVERY version in the gap: a missing delta cannot be told apart from a version
-	// that changed nothing, and replaying the rest would leave a hole behind the
-	// cursor.
-	if d.changesFetcher != nil {
-		err := d.backfillByChanges(ctx, source, kbID, local, versionID, deleted)
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, errBackfillGapIncomplete) {
-			// A transport failure says nothing about the data: fall through to full
-			// records, which is the path that always works.
-			d.logger.Warn("plane: delta backfill failed; using full records",
-				zap.String("kb_id", kbID), zap.Int64("from_version", local),
-				zap.Int64("to_version", versionID), zap.Error(err))
-		}
-	}
-
 	if deletedErr != nil {
-		// "I could not find out" is not "it is gone" — but unlike the delta path, this
-		// path has no conservative default to fall back on: it has to know which
-		// versions were removed before it decides what to pull, so an unreadable answer
-		// stops the backfill here.
 		return fmt.Errorf("plane: backfill %s: read deleted versions: %w", kbID, deletedErr)
 	}
 
@@ -210,7 +183,13 @@ func (d *LocalDataPlane) backfillTo(ctx context.Context, sourceAddr, kbID string
 			// the deletion from the control layer's side.
 			continue
 		}
-		if err := d.puller.PullVersionData(ctx, source, kbID, v); err != nil {
+		// Pull version v from a peer confirmed to hold v when VersionPresence is
+		// wired (never assuming HasVersion(versionID-1) covers earlier versions).
+		pullSource := source
+		if d.presence != nil {
+			pullSource = d.pickBackfillSource(ctx, kbID, v, sourceAddr)
+		}
+		if err := d.puller.PullVersionData(ctx, pullSource, kbID, v); err != nil {
 			return fmt.Errorf("plane: backfill %s v%d from %s (local cursor %d): %w", kbID, v, source, local, err)
 		}
 		d.dataLanded(kbID, v)
@@ -272,77 +251,6 @@ func (d *LocalDataPlane) transferFullState(ctx context.Context, sourceAddr, kbID
 	return nil
 }
 
-// errBackfillGapIncomplete reports that the delta path cannot serve this gap at
-// all. It has two causes, and the caller deliberately does not have to tell them
-// apart: the source has no recorded changes for some version in the gap, or the
-// replicated metadata no longer has that version. Both mean the same thing —
-// "replay the source's deltas" is not an option for this range — and both have the
-// same remedy, which already exists: the full-state transfer, the path written
-// precisely for a gap that holds a deleted version (§6.4).
-var errBackfillGapIncomplete = errors.New("backfill: the gap cannot be replayed from the source's recorded changes")
-
-// backfillByChanges replays the source's recorded deltas for (local, versionID-1],
-// in ascending order. It refuses the WHOLE range when any version cannot be
-// replayed: a partial replay would leave a hole in this node's history while
-// advancing its cursor over it, and the cursor is what makes "version number
-// comparison implies completeness" true (§7.5).
-//
-// A version cannot be replayed for either of two reasons, and BOTH are checked
-// here rather than only the first:
-//
-//   - the source has no delta for it. The source is honest about this by
-//     construction: ChangesInRange reports a version it holds no BEGIN record for
-//     as ABSENT rather than as "nothing changed" (internal/wal/file.go), so the gap
-//     is visible instead of silent.
-//
-//   - the metadata records the version as REMOVED. This is the case the delta
-//     path alone cannot see, and it is not hypothetical: a version's BEGIN record
-//     leaves the source's WAL only once every replica that should hold it has a
-//     cursor past it (ReclaimChanges), so for as long as some
-//     replica is behind — the very situation a backfill runs in — a DELETED
-//     version's delta is still served. Replaying it would write that version's data
-//     on a node whose metadata says the version is gone, and nothing would later
-//     detect it: the judgement that names such data is exactly the metadata row
-//     that is missing. transferFullState exists for a gap holding a deleted
-//     version; the delta path has to hand the gap over instead of reconstructing it.
-//
-// "I could not read the metadata" is NOT "the version is gone", so a nil set — which
-// is what the caller passes when the read failed, or when no checker is wired at all
-// — leaves this check OFF and the gap is replayed exactly as it was before the check
-// existed. That is the conservative direction available here: treating an unreadable
-// answer as a verdict would turn a transient metadata read failure on this node into
-// a full-state transfer, a transfer decision coupled to a local read it does not
-// belong to.
-//
-// deleted is the CALLER's read (see backfillTo), not one of this function's own: the
-// full-record path needs the same answer, and reading it per path paid for it twice on
-// every gap that fell back.
-func (d *LocalDataPlane) backfillByChanges(ctx context.Context, sourceAddr, kbID string, local, versionID int64, deleted map[int64]bool) error {
-	deltas, err := d.changesFetcher.ChangesInRange(ctx, sourceAddr, kbID, local, versionID-1)
-	if err != nil {
-		return fmt.Errorf("plane: delta backfill %s (%d,%d] from %s: %w", kbID, local, versionID-1, sourceAddr, err)
-	}
-
-	for v := local + 1; v < versionID; v++ {
-		if _, ok := deltas[v]; !ok {
-			return fmt.Errorf("plane: delta backfill %s (%d,%d] from %s: no record for v%d: %w",
-				kbID, local, versionID-1, sourceAddr, v, errBackfillGapIncomplete)
-		}
-		if deleted[v] {
-			return fmt.Errorf("plane: delta backfill %s (%d,%d] from %s: v%d no longer exists: %w",
-				kbID, local, versionID-1, sourceAddr, v, errBackfillGapIncomplete)
-		}
-	}
-
-	for v := local + 1; v < versionID; v++ {
-		delta := deltas[v]
-		if err := d.ApplyBackfillChanges(ctx, kbID, v, delta.ParentVersionID, delta.Changes); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // pickBackfillSource returns the first candidate whose contiguous history
 // already reaches need, falling back to fallback when none does — or when no
 // cursor querier or candidate list is configured. A peer that cannot be
@@ -352,7 +260,7 @@ func (d *LocalDataPlane) pickBackfillSource(ctx context.Context, kbID string, ne
 	if !d.sourceAllowed(ctx, kbID, fallback) {
 		fallback = ""
 	}
-	if d.cursorQuerier == nil || !d.hasReplicaResolver() {
+	if (d.presence == nil && d.cursorQuerier == nil) || !d.hasReplicaResolver() {
 		return fallback
 	}
 	peers, err := d.replicaPeers(ctx, kbID)
@@ -363,10 +271,17 @@ func (d *LocalDataPlane) pickBackfillSource(ctx context.Context, kbID string, ne
 		if peer == fallback {
 			continue // already the default source
 		}
-		// Bounded for the same reason as SafeDurableVersion's peer queries: this can
-		// run while a peer is not serving yet, and an unbounded wait would turn a
-		// backfill choice into a hang.
 		peerCtx, cancel := context.WithTimeout(ctx, d.peerCursorTimeout)
+		if d.presence != nil {
+			holds, err := d.presence.HasVersion(peerCtx, peer, kbID, need)
+			cancel()
+			if err == nil && holds {
+				d.logger.Info("plane: backfill source selected via VersionPresence",
+					zap.String("peer", peer), zap.String("kb_id", kbID), zap.Int64("need_version", need))
+				return peer
+			}
+			continue
+		}
 		cursor, err := d.cursorQuerier.LocalVersionOf(peerCtx, peer, kbID)
 		cancel()
 		if err != nil {
@@ -381,24 +296,14 @@ func (d *LocalDataPlane) pickBackfillSource(ctx context.Context, kbID string, ne
 	return fallback
 }
 
-// pickTransferSource returns a replica whose contiguous cursor already reaches need, and
-// whether one exists. Candidates are the resolved replicas plus the caller's own default
+// pickTransferSource returns a replica holding version need, and whether one
+// exists. Candidates are the resolved replicas plus the caller's own default
 // source, which may be a replica resolveReplicas does not list.
-//
-// It deliberately has NO fallback, unlike pickBackfillSource: a full-state transfer asks
-// for the version being applied, and "the default source" is not evidence that anyone
-// holds it. When nothing does, the caller must fail rather than transfer from a replica
-// that will answer with an empty stream — on the wire, "this source has no data for that
-// version" and "that version has no data" are the same thing.
-//
-// An unwired cursorQuerier leaves the caller's source as the only one there is. That is
-// the pre-existing behaviour for a plane assembled without one, and it keeps those
-// deployments and tests working unchanged.
 func (d *LocalDataPlane) pickTransferSource(ctx context.Context, kbID string, need int64, also string) (string, bool) {
 	if !d.sourceAllowed(ctx, kbID, also) {
 		also = ""
 	}
-	if d.cursorQuerier == nil {
+	if d.presence == nil && d.cursorQuerier == nil {
 		if also == "" {
 			return "", false
 		}
@@ -419,10 +324,17 @@ func (d *LocalDataPlane) pickTransferSource(ctx context.Context, kbID string, ne
 			continue
 		}
 		seen[peer] = true
-		// Bounded for the same reason as pickBackfillSource's query: this can run
-		// while a peer is not serving yet, and an unbounded wait would turn a source
-		// choice into a hang.
 		peerCtx, cancel := context.WithTimeout(ctx, d.peerCursorTimeout)
+		if d.presence != nil {
+			holds, err := d.presence.HasVersion(peerCtx, peer, kbID, need)
+			cancel()
+			if err == nil && holds {
+				d.logger.Info("plane: full-state transfer source selected via VersionPresence",
+					zap.String("peer", peer), zap.String("kb_id", kbID), zap.Int64("need_version", need))
+				return peer, true
+			}
+			continue
+		}
 		cursor, err := d.cursorQuerier.LocalVersionOf(peerCtx, peer, kbID)
 		cancel()
 		if err != nil {
@@ -436,6 +348,50 @@ func (d *LocalDataPlane) pickTransferSource(ctx context.Context, kbID string, ne
 		}
 	}
 	return "", false
+}
+
+// PeerHoldersForVersion probes replica peers for the exact version (kbID, versionID)
+// using VersionPresence (falling back to cursorQuerier in legacy unit tests).
+// Safe only on off-apply paths (catch-up, EnsureData, FetchVersionData); never
+// call from the Raft apply path.
+func (d *LocalDataPlane) PeerHoldersForVersion(ctx context.Context, kbID string, versionID int64) ([]string, bool) {
+	if kbID == "" || versionID <= 0 {
+		return nil, false
+	}
+	var bindErr error
+	ctx, bindErr = d.bindPlacement(ctx, kbID)
+	if bindErr != nil {
+		return nil, false
+	}
+	if (d.presence == nil && d.cursorQuerier == nil) || !d.hasReplicaResolver() {
+		return nil, false
+	}
+	peers, err := d.replicaPeers(ctx, kbID)
+	if err != nil {
+		return nil, false
+	}
+	var addrs []string
+	for _, peer := range peers {
+		peerCtx, cancel := context.WithTimeout(ctx, d.peerCursorTimeout)
+		if d.presence != nil {
+			holds, probeErr := d.presence.HasVersion(peerCtx, peer, kbID, versionID)
+			cancel()
+			if probeErr == nil && holds {
+				addrs = append(addrs, peer)
+			}
+			continue
+		}
+		cursor, probeErr := d.cursorQuerier.LocalVersionOf(peerCtx, peer, kbID)
+		cancel()
+		if probeErr == nil && cursor >= versionID {
+			addrs = append(addrs, peer)
+		}
+	}
+	if len(addrs) == 0 {
+		return nil, false
+	}
+	sort.Strings(addrs)
+	return addrs, true
 }
 
 // PeerHolders asks the replicas how far they have reached for kbID, and returns the

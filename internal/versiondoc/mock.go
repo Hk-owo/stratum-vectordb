@@ -20,12 +20,15 @@ type MockVersionDocList struct {
 	mu sync.Mutex
 	// docs[versionKey] = set of docIDs
 	docs map[versionKey]map[string]struct{}
+	// committed tracks versions that have an explicit commit marker.
+	committed map[versionKey]struct{}
 }
 
 // NewMockVersionDocList constructs an empty MockVersionDocList.
 func NewMockVersionDocList() *MockVersionDocList {
 	return &MockVersionDocList{
-		docs: make(map[versionKey]map[string]struct{}),
+		docs:      make(map[versionKey]map[string]struct{}),
+		committed: make(map[versionKey]struct{}),
 	}
 }
 
@@ -86,10 +89,68 @@ func (v *MockVersionDocList) ListVersions(_ context.Context, kbID string) ([]int
 	return out, nil
 }
 
+func (v *MockVersionDocList) CommitVersion(_ context.Context, kbID string, versionID int64, docIDs []string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	key := versionKey{kbID, versionID}
+	if len(docIDs) > 0 {
+		set := v.docs[key]
+		if set == nil {
+			set = make(map[string]struct{}, len(docIDs))
+			v.docs[key] = set
+		}
+		for _, docID := range docIDs {
+			set[docID] = struct{}{}
+		}
+	}
+	if v.committed == nil {
+		v.committed = make(map[versionKey]struct{})
+	}
+	v.committed[key] = struct{}{}
+	return nil
+}
+
+func (v *MockVersionDocList) HasCommittedVersion(_ context.Context, kbID string, versionID int64) (bool, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	_, ok := v.committed[versionKey{kbID, versionID}]
+	return ok, nil
+}
+
+func (v *MockVersionDocList) ListCommittedVersions(_ context.Context, kbID string) ([]int64, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	var out []int64
+	for key := range v.committed {
+		if key.kbID == kbID {
+			out = append(out, key.versionID)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out, nil
+}
+
+func (v *MockVersionDocList) MaxCommittedVersion(_ context.Context, kbID string) (int64, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	var maxV int64
+	for key := range v.committed {
+		if key.kbID == kbID && key.versionID > maxV {
+			maxV = key.versionID
+		}
+	}
+	return maxV, nil
+}
+
 func (v *MockVersionDocList) DeleteByVersion(_ context.Context, kbID string, versionID int64) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	delete(v.docs, versionKey{kbID, versionID})
+	key := versionKey{kbID, versionID}
+	delete(v.docs, key)
+	delete(v.committed, key)
 	return nil
 }
 
@@ -101,6 +162,11 @@ func (v *MockVersionDocList) DeleteByKB(_ context.Context, kbID string) error {
 			delete(v.docs, key)
 		}
 	}
+	for key := range v.committed {
+		if key.kbID == kbID {
+			delete(v.committed, key)
+		}
+	}
 	return nil
 }
 
@@ -110,6 +176,10 @@ func (v *MockVersionDocList) Reset() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.docs = make(map[versionKey]map[string]struct{})
+	v.committed = make(map[versionKey]struct{})
 }
 
-var _ VersionDocList = (*MockVersionDocList)(nil)
+var (
+	_ VersionDocList = (*MockVersionDocList)(nil)
+	_ CommitStore    = (*MockVersionDocList)(nil)
+)

@@ -51,7 +51,14 @@ import (
 // version. That is the intended shape: a gap reads as a MISSING key, which is what
 // tells a lagging peer to fall back to a full-state transfer instead of applying a
 // range it never received (§7.5).
-func (w *FileWAL) Compact(ctx context.Context, keepThrough map[string]int64) error {
+// Compact rewrites the WAL as a pure local crash-recovery log, dropping every
+// already-committed transaction (BEGIN + VERSION_ID + COMMIT) and every
+// completed delete flow while preserving all uncommitted/in-flight records.
+//
+// Because peer data replication uses content-addressed manifest/diff pull
+// rather than cross-node WAL delta replay, WAL compaction is strictly local
+// and never blocked by slow or unreachable peers.
+func (w *FileWAL) Compact(ctx context.Context) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -67,8 +74,6 @@ func (w *FileWAL) Compact(ctx context.Context, keepThrough map[string]int64) err
 	if err != nil {
 		return fmt.Errorf("wal: compact: create %s: %w", tmpPath, err)
 	}
-	// Any failure below must leave the original log in place; only the temporary
-	// file is discarded.
 	committed := false
 	defer func() {
 		if !committed {
@@ -77,21 +82,7 @@ func (w *FileWAL) Compact(ctx context.Context, keepThrough map[string]int64) err
 		}
 	}()
 
-	// reclaimed records the versions whose BEGIN/VERSION_ID were left out, so the
-	// in-memory index can be trimmed to match. It deliberately does NOT drive COMMIT
-	// records: a COMMIT carries only a versionID, so a versionID-keyed set could
-	// match a different knowledge base's version and drop a live record. A COMMIT is
-	// nine bytes and Recover wants it, so keeping all of them is both simpler and
-	// safer than encoding an assumption about versionID reuse.
 	reclaimed := make(map[int64]bool)
-	// The newest cursor per knowledge base, read in a pass of its own before the
-	// rewrite. Compaction is a streaming rewrite and cannot know whether a cursor
-	// it just read is the newest one until it has seen the whole log — so the
-	// question is answered first, rather than by buffering records it may drop.
-	maxCursor, err := w.maxCursorByKB()
-	if err != nil {
-		return fmt.Errorf("wal: compact: scan cursor records: %w", err)
-	}
 	buf := bufio.NewWriter(out)
 
 	in, err := os.Open(w.path)
@@ -101,17 +92,23 @@ func (w *FileWAL) Compact(ctx context.Context, keepThrough map[string]int64) err
 	defer in.Close()
 	reader := bufio.NewReader(in)
 
-	// pending holds the BEGIN records that have not yet met their VERSION_ID, one per
-	// knowledge base. A BEGIN carries no versionID — the pairing is what identifies
-	// it — so the decision to keep or drop it can only be made once its VERSION_ID
-	// arrives; and since writes to different KBs are concurrent (M7 of
-	// docs/参考/code-review-2026-09-24.md), their pairs sit interleaved in the log, so a
-	// single slot would pair the wrong two records and drop a live transaction's
-	// replay input.
-	pending := make(map[string]*rawRecord)
-	// readOffset tracks where the record being read starts, so a damaged one can be
-	// reported by offset and, more importantly, so the tail can be told from damage
-	// in the middle (damageIsInTheMiddle).
+	type compactSlot struct {
+		kind      recordType
+		kbID      string
+		length    int64
+		versionID int64
+		drop      bool
+	}
+
+	// Pass 1: stream through the log recording only lightweight metadata
+	// (kind, kbID, length, versionID, drop) and performing exact bidirectional
+	// VERSION_ID<->BEGIN pairing matching rebuildIndex, without retaining
+	// record payloads in memory while holding w.mu.
+	var slots []compactSlot
+	pendingBegin := make(map[string]int)
+	pendingVersionID := make(map[string]int)
+	origBindings := make(map[int64]int) // uncommitted versionID -> paired BEGIN slot idx (-1 if unpaired)
+	versionKB := make(map[int64]string) // versionID -> kbID
 	var readOffset int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -122,73 +119,193 @@ func (w *FileWAL) Compact(ctx context.Context, keepThrough map[string]int64) err
 			if derr := damageRefusesRewrite("wal: compact", w.path, in, readOffset, err); derr != nil {
 				return derr
 			}
-			// The log ends here as far as this rewrite is concerned: everything read
-			// so far is the valid log, and the replacement file simply holds less.
 			break
 		}
-		readOffset += int64(len(raw.raw))
+		recLen := int64(len(raw.raw))
+		readOffset += recLen
+
+		slotKB := raw.kbID
+		if slotKB == "" {
+			slotKB = rec.kbID
+		}
+		idx := len(slots)
+		slots = append(slots, compactSlot{
+			kind:      rec.kind,
+			kbID:      slotKB,
+			length:    recLen,
+			versionID: rec.versionID,
+		})
 
 		switch rec.kind {
 		case recordTypeBegin:
-			// An unpaired BEGIN means the previous transaction OF THIS KB never
-			// reached its VERSION_ID: keep it, exactly as Recover would need it.
-			if prev, ok := pending[raw.kbID]; ok {
-				if _, err := buf.Write(prev.raw); err != nil {
-					return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
+			// Mirror rebuildIndex's bidirectional pairing: in dispatch topology
+			// VERSION_ID precedes BEGIN, so pair with a waiting VERSION_ID first.
+			if vidIdx, ok := pendingVersionID[slotKB]; ok {
+				delete(pendingVersionID, slotKB)
+				vid := slots[vidIdx].versionID
+				if w.committedVersions[vid] {
+					slots[vidIdx].drop = true
+					slots[idx].drop = true
+					reclaimed[vid] = true
+				} else {
+					origBindings[vid] = idx
 				}
+			} else {
+				pendingBegin[slotKB] = idx
 			}
-			pending[raw.kbID] = raw
 
 		case recordTypeVersionID:
-			paired := takePendingBegin(pending, rec.kbID)
-			if paired == nil {
-				// A VERSION_ID with no BEGIN of its own (a follower replaying the
-				// leader's log never wrote one). Nothing to pair, keep as is.
-				if _, err := buf.Write(raw.raw); err != nil {
-					return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
-				}
-				break
+			if slotKB != "" {
+				versionKB[rec.versionID] = slotKB
 			}
-			if w.reclaimable(paired.kbID, rec.versionID, keepThrough) {
+			if beginIdx, ok := takePendingBeginIdx(pendingBegin, slotKB); ok {
+				if w.committedVersions[rec.versionID] {
+					slots[beginIdx].drop = true
+					slots[idx].drop = true
+					reclaimed[rec.versionID] = true
+				} else {
+					origBindings[rec.versionID] = beginIdx
+				}
+			} else if slotKB != "" {
+				// Wait for a following BEGIN (dispatch order) before deciding
+				// whether this VERSION_ID is unpaired.
+				if prevIdx, exists := pendingVersionID[slotKB]; exists {
+					prevVID := slots[prevIdx].versionID
+					if w.committedVersions[prevVID] {
+						slots[prevIdx].drop = true
+						reclaimed[prevVID] = true
+					} else {
+						origBindings[prevVID] = -1
+					}
+				}
+				pendingVersionID[slotKB] = idx
+			} else if w.committedVersions[rec.versionID] {
+				slots[idx].drop = true
 				reclaimed[rec.versionID] = true
 			} else {
-				if _, err := buf.Write(paired.raw); err != nil {
-					return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
-				}
-				if _, err := buf.Write(raw.raw); err != nil {
-					return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
-				}
-			}
-
-		case recordTypeCursor:
-			// Cursors are not changes: the reclaim watermark does not apply to
-			// them at all (see the doc comment). Only the newest value per
-			// knowledge base survives; an older one is dropped because the
-			// scalar it carries is already implied by the newer one.
-			if rec.versionID == maxCursor[rec.kbID] {
-				if _, err := buf.Write(raw.raw); err != nil {
-					return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
-				}
+				origBindings[rec.versionID] = -1
 			}
 
 		case recordTypeCommit:
-			// Kept unconditionally: see the note on reclaimed.
-			if _, err := buf.Write(raw.raw); err != nil {
-				return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
+			if w.committedVersions[rec.versionID] {
+				slots[idx].drop = true
+				reclaimed[rec.versionID] = true
 			}
 
-		default:
-			if _, err := buf.Write(raw.raw); err != nil {
-				return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
+		case recordTypeDeleteMark, recordTypeDeleteComplete:
+			if w.deleteCompleted[rec.kbID] {
+				slots[idx].drop = true
+			}
+
+		case recordTypeVersionDeleteMark, recordTypeVersionDeleteComplete:
+			if w.versionDeleteDone[rec.versionID] {
+				slots[idx].drop = true
 			}
 		}
 	}
-	// A BEGIN still waiting at the end of the log is an in-flight transaction: keep
-	// it, or a crash would have nothing left to replay. Order does not matter here —
-	// each one is kept for its own knowledge base.
-	for _, p := range pending {
-		if _, err := buf.Write(p.raw); err != nil {
-			return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
+
+	// Any remaining unpaired VERSION_ID that is already committed can be dropped;
+	// uncommitted ones stay recorded as unpaired (-1).
+	for _, vidIdx := range pendingVersionID {
+		vid := slots[vidIdx].versionID
+		if w.committedVersions[vid] {
+			slots[vidIdx].drop = true
+			reclaimed[vid] = true
+		} else {
+			origBindings[vid] = -1
+		}
+	}
+
+	// Pairing-barrier invariant check: simulate rebuildIndex's bidirectional
+	// pairing on the surviving (!drop) slots. If dropping a KB's committed
+	// transactions would cause a lingering retry BEGIN to re-bind to a different
+	// uncommitted VERSION_ID (e.g. ID1, ID2, BEGIN2, COMMIT2, BEGIN2_retry),
+	// keep that KB's committed transactions intact as a pairing barrier.
+	if len(origBindings) > 0 {
+		simBegin := make(map[string]int)
+		simVID := make(map[string]int)
+		newBindings := make(map[int64]int, len(origBindings))
+		for i, s := range slots {
+			if s.drop {
+				continue
+			}
+			switch s.kind {
+			case recordTypeBegin:
+				if vidIdx, ok := simVID[s.kbID]; ok {
+					delete(simVID, s.kbID)
+					newBindings[slots[vidIdx].versionID] = i
+				} else {
+					simBegin[s.kbID] = i
+				}
+			case recordTypeVersionID:
+				if beginIdx, ok := takePendingBeginIdx(simBegin, s.kbID); ok {
+					newBindings[s.versionID] = beginIdx
+				} else if s.kbID != "" {
+					if prevIdx, exists := simVID[s.kbID]; exists {
+						newBindings[slots[prevIdx].versionID] = -1
+					}
+					simVID[s.kbID] = i
+				} else {
+					newBindings[s.versionID] = -1
+				}
+			}
+		}
+		for _, vidIdx := range simVID {
+			newBindings[slots[vidIdx].versionID] = -1
+		}
+
+		unsafeKBs := make(map[string]bool)
+		unsafeAll := false
+		for vid, wantIdx := range origBindings {
+			if newBindings[vid] != wantIdx {
+				if kb := versionKB[vid]; kb != "" {
+					unsafeKBs[kb] = true
+				} else {
+					unsafeAll = true
+				}
+			}
+		}
+		if unsafeAll || len(unsafeKBs) > 0 {
+			for i := range slots {
+				if !slots[i].drop {
+					continue
+				}
+				switch slots[i].kind {
+				case recordTypeBegin, recordTypeVersionID:
+					if unsafeAll || unsafeKBs[slots[i].kbID] {
+						slots[i].drop = false
+						if slots[i].kind == recordTypeVersionID {
+							delete(reclaimed, slots[i].versionID)
+						}
+					}
+				case recordTypeCommit:
+					if unsafeAll || unsafeKBs[versionKB[slots[i].versionID]] {
+						slots[i].drop = false
+						delete(reclaimed, slots[i].versionID)
+					}
+				}
+			}
+		}
+	}
+
+	// Pass 2: rewind and stream-copy surviving records verbatim in original log
+	// order without buffering WAL payloads in RAM.
+	if _, err := in.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("wal: compact: rewind %s: %w", w.path, err)
+	}
+	reader.Reset(in)
+	for _, s := range slots {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if s.drop {
+			if _, err := io.CopyN(io.Discard, reader, s.length); err != nil {
+				return fmt.Errorf("wal: compact: skip %s: %w", w.path, err)
+			}
+			continue
+		}
+		if _, err := io.CopyN(buf, reader, s.length); err != nil {
+			return fmt.Errorf("wal: compact: copy %s: %w", tmpPath, err)
 		}
 	}
 
@@ -446,7 +563,6 @@ func (w *FileWAL) DeleteByKB(ctx context.Context, kbID string) error {
 	}
 	delete(w.deleteMarked, kbID)
 	delete(w.deleteCompleted, kbID)
-	delete(w.cursors, kbID)
 	delete(w.pendingBeginByKB, kbID)
 	delete(w.pendingVersionIDByKB, kbID)
 	for key := range w.replayCounters {
@@ -460,22 +576,6 @@ func (w *FileWAL) DeleteByKB(ctx context.Context, kbID string) error {
 	return nil
 }
 
-// reclaimable reports whether versionID's BEGIN record may be dropped for kbID.
-// Every "no" answer is the safe direction, so the reasons are deliberately not
-// distinguished.
-func (w *FileWAL) reclaimable(kbID string, versionID int64, keepThrough map[string]int64) bool {
-	watermark, ok := keepThrough[kbID]
-	if !ok {
-		return false
-	}
-	if versionID > watermark {
-		return false
-	}
-	// Uncommitted means Recover still needs it: the log is the only place the
-	// replay input exists.
-	return w.committedVersions[versionID]
-}
-
 // rawRecord is a record plus the exact bytes it occupied, so compaction can copy it
 // without re-encoding anything.
 type rawRecord struct {
@@ -486,30 +586,24 @@ type rawRecord struct {
 // readRawRecord reads one framed record and returns it decoded alongside its raw
 // bytes. readRecord cannot be reused here because it discards the bytes, and
 // compaction must not re-encode a payload it did not author.
-// takePendingBegin returns (and removes) the BEGIN record a VERSION_ID belongs to,
-// pairing by knowledge base.
-//
-// A VERSION_ID written since M7 carries its kbID, so the pairing is exact. One
-// written before that carries only the version id, and those came from a
-// serialized write path — "the single unpaired BEGIN" was unambiguous then, so that
-// remains the fallback for them. Anything ambiguous returns nil on purpose: the
-// caller then keeps the records as they are, which is the direction that costs
-// nothing (a version whose pairing is lost reads as MISSING to ChangesInRange, and a
-// lagging peer falls back to a full-state transfer).
-func takePendingBegin(pending map[string]*rawRecord, kbID string) *rawRecord {
+// takePendingBeginIdx returns (and removes) the index of the BEGIN record a
+// VERSION_ID belongs to, pairing by knowledge base.
+func takePendingBeginIdx(pending map[string]int, kbID string) (int, bool) {
 	if kbID != "" {
-		paired := pending[kbID]
-		delete(pending, kbID)
-		return paired
+		idx, ok := pending[kbID]
+		if ok {
+			delete(pending, kbID)
+		}
+		return idx, ok
 	}
 	if len(pending) != 1 {
-		return nil
+		return 0, false
 	}
-	for kb, paired := range pending {
+	for kb, idx := range pending {
 		delete(pending, kb)
-		return paired
+		return idx, true
 	}
-	return nil
+	return 0, false
 }
 
 // readRawRecord is readRecord for the rewrite paths: the same framing, the same
@@ -548,7 +642,7 @@ func readRawRecord(r *bufio.Reader) (parsedRecord, *rawRecord, error) {
 	switch rec.kind {
 	case recordTypeBegin:
 		raw.kbID = rec.begin.kbID
-	case recordTypeVersionID, recordTypeCursor:
+	case recordTypeVersionID:
 		raw.kbID = rec.kbID
 	}
 	return rec, raw, nil
@@ -569,42 +663,4 @@ func damageRefusesRewrite(op, path string, f *os.File, recordStart int64, cause 
 		return fmt.Errorf("%s: %w", op, err)
 	}
 	return nil
-}
-
-// maxCursorByKB returns the highest CURSOR value recorded per knowledge base. It
-// is the pre-scan Compact needs: the rewrite keeps the newest cursor record of
-// each knowledge base and drops the rest (the value is a scalar, so an older
-// record says nothing the newer one does not).
-//
-// It obeys the same rule as the rewrite itself (damageRefusesRewrite): a tail a
-// crash left behind ends the scan, because everything before it is the valid log,
-// while damage in the middle refuses the compaction rather than letting the scan
-// answer a question about a log that is not fully readable.
-func (w *FileWAL) maxCursorByKB() (map[string]int64, error) {
-	in, err := os.Open(w.path)
-	if err != nil {
-		return nil, err
-	}
-	defer in.Close()
-
-	out := make(map[string]int64)
-	reader := bufio.NewReader(in)
-	var readOffset int64
-	for {
-		rec, raw, err := readRawRecord(reader)
-		if err != nil {
-			if derr := damageRefusesRewrite("wal: compact", w.path, in, readOffset, err); derr != nil {
-				return nil, derr
-			}
-			break
-		}
-		readOffset += int64(len(raw.raw))
-		if rec.kind != recordTypeCursor {
-			continue
-		}
-		if rec.versionID > out[rec.kbID] {
-			out[rec.kbID] = rec.versionID
-		}
-	}
-	return out, nil
 }

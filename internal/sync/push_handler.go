@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"sort"
 	"strconv"
 	"time"
 
@@ -17,7 +16,6 @@ import (
 	stratumerrors "stratum/internal/errors"
 	"stratum/internal/storage"
 	"stratum/internal/types"
-	"stratum/internal/wal"
 )
 
 // PushHandler is this node's data-plane service: it receives pushed versions
@@ -93,11 +91,6 @@ type PushHandler struct {
 	// transaction runs here, and the fan-out to the other replicas starts here.
 	writeExecutor VersionWriteExecutor
 
-	// versionChanges, when set, answers a lagging peer's request for the changes
-	// recorded over a version range (§7.5). Optional: without it this node cannot
-	// serve delta backfill at all, and peers fall back to pulling full records.
-	versionChanges VersionChangesReader
-
 	// heartbeats, when set, receives the storage nodes' heartbeats; isLeader gates it
 	// (only the control leader keeps the record).
 	heartbeats HeartbeatRecorder
@@ -139,20 +132,6 @@ type VersionWriteExecutor interface {
 // runs (§7.13.2).
 func WithVersionWriteExecutor(e VersionWriteExecutor) PushHandlerOption {
 	return func(h *PushHandler) { h.writeExecutor = e }
-}
-
-// VersionChangesReader reads back the changes this node recorded for a range of
-// versions — what a lagging peer asks for when it catches up by replaying the
-// delta instead of pulling each version's full record set (§7.5). *wal.FileWAL
-// implements it; declared narrow here so this package does not depend on the WAL
-// implementation.
-type VersionChangesReader interface {
-	ChangesInRange(ctx context.Context, kbID string, fromExclusive, toInclusive int64) (map[int64]wal.VersionDelta, error)
-}
-
-// WithVersionChangesReader wires the §7.5 delta source.
-func WithVersionChangesReader(r VersionChangesReader) PushHandlerOption {
-	return func(h *PushHandler) { h.versionChanges = r }
 }
 
 // WithHeartbeatRecorder wires the heartbeat sink and the leader check that decides
@@ -315,6 +294,35 @@ func NewPushHandler(follower *Follower, nodeID int64, opts ...PushHandlerOption)
 
 var _ pb.DataSyncServiceServer = (*PushHandler)(nil)
 
+func (h *PushHandler) isTombstoned(ctx context.Context, kbID string, versionID int64) bool {
+	if h.tombstones == nil || kbID == "" || versionID == 0 {
+		return false
+	}
+	if kbGone, kbErr := h.tombstones.ContainsKB(ctx, kbID); kbErr == nil && kbGone {
+		h.logger.Info("sync: refusing a pushed version of a knowledge base this node knows was deleted",
+			zap.String("kb_id", kbID), zap.Int64("version_id", versionID))
+		return true
+	}
+	gone, tombErr := h.tombstones.Contains(ctx, kbID, versionID)
+	switch {
+	case tombErr != nil:
+		// "I could not read the table" is not "the version is alive". An
+		// unreadable answer must not silently turn into a refusal (the push is
+		// a legitimate arrival in every case but the one it could not check),
+		// and it must not be silent either — the reverse reconciliation still
+		// covers this node, which is exactly what that pass is for.
+		h.logger.Warn("sync: could not read the tombstone table; accepting the pushed version",
+			zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(tombErr))
+		return false
+	case gone:
+		h.logger.Info("sync: refusing a pushed version this node knows was deleted",
+			zap.String("kb_id", kbID), zap.Int64("version_id", versionID))
+		return true
+	default:
+		return false
+	}
+}
+
 // PushVersionData implements DataSyncService.PushVersionData.
 func (h *PushHandler) PushVersionData(stream pb.DataSyncService_PushVersionDataServer) error {
 	// Applying a pushed version needs the local stores. A control node has none,
@@ -366,6 +374,9 @@ func (h *PushHandler) PushVersionData(stream pb.DataSyncService_PushVersionDataS
 					prevRelease()
 				}
 			}
+			// Check tombstones immediately once metadata names the version so
+			// 0-frame empty-doc-set pushes cannot bypass deletion checks.
+			deletedHere = h.isTombstoned(ctx, kbID, versionID)
 		}
 	}
 	for {
@@ -409,29 +420,8 @@ func (h *PushHandler) PushVersionData(stream pb.DataSyncService_PushVersionDataS
 			// set named this transfer's target, these rows cannot change it.
 			versionID = v
 		}
-		if !deletedHere && versionID != 0 && h.tombstones != nil {
-			if kbGone, kbErr := h.tombstones.ContainsKB(ctx, kbID); kbErr == nil && kbGone {
-				deletedHere = true
-				h.logger.Info("sync: refusing a pushed version of a knowledge base this node knows was deleted",
-					zap.String("kb_id", kbID), zap.Int64("version_id", versionID))
-			}
-		}
-		if !deletedHere && versionID != 0 && h.tombstones != nil {
-			gone, tombErr := h.tombstones.Contains(ctx, kbID, versionID)
-			switch {
-			case tombErr != nil:
-				// "I could not read the table" is not "the version is alive". An
-				// unreadable answer must not silently turn into a refusal (the push is
-				// a legitimate arrival in every case but the one it could not check),
-				// and it must not be silent either — the reverse reconciliation still
-				// covers this node, which is exactly what that pass is for.
-				h.logger.Warn("sync: could not read the tombstone table; accepting the pushed version",
-					zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(tombErr))
-			case gone:
-				deletedHere = true
-				h.logger.Info("sync: refusing a pushed version this node knows was deleted",
-					zap.String("kb_id", kbID), zap.Int64("version_id", versionID))
-			}
+		if !deletedHere && versionID != 0 {
+			deletedHere = h.isTombstoned(ctx, kbID, versionID)
 		}
 		if deletedHere {
 			continue
@@ -481,9 +471,13 @@ func (h *PushHandler) PushVersionData(stream pb.DataSyncService_PushVersionDataS
 		if err := coverage.finish(); err != nil {
 			return status.Error(codes.InvalidArgument, err.Error())
 		}
-		// ACK and the persisted contiguous cursor must not outlive chunk data,
-		// and VersionDocList must not become visible before chunk/doc rows land.
-		if err := h.follower.flushAndCommitVersionDocList(ctx, kbID, pendingDocVersion, pendingDocIDs); err != nil {
+		commitVersion := pendingDocVersion
+		if commitVersion <= 0 {
+			commitVersion = versionID
+		}
+		// ACK and the commit marker must not outlive chunk data, and
+		// VersionDocList must not become visible before chunk/doc rows land.
+		if err := h.follower.flushAndCommitVersionDocList(ctx, kbID, commitVersion, pendingDocIDs); err != nil {
 			return err
 		}
 		// Same post-apply step as the pull path: the records are in the local
@@ -593,45 +587,6 @@ func (h *PushHandler) ExecuteVersionWrite(ctx context.Context, req *pb.ExecuteVe
 			"sync: ExecuteVersionWrite(%s v%d): %v", kbID, versionID, err)
 	}
 	return &pb.ExecuteVersionWriteResponse{NodeId: h.nodeID, Completed: true}, nil
-}
-
-// PullVersionChanges implements DataSyncService.PullVersionChanges: it streams the
-// recorded changes for (fromExclusive, toInclusive], so a peer that is behind can
-// replay the delta instead of transferring each version's full record set (§7.5).
-//
-// Versions this node holds no record for are simply skipped — the caller has to
-// SEE the gap and fall back to a full state transfer, rather than replay a range
-// that silently omits versions.
-func (h *PushHandler) PullVersionChanges(req *pb.PullVersionChangesRequest, stream pb.DataSyncService_PullVersionChangesServer) error {
-	if h.versionChanges == nil {
-		return status.Errorf(codes.FailedPrecondition, "sync: PullVersionChanges: no changes reader wired")
-	}
-	kbID := req.GetKnowledgeBaseId()
-	deltas, err := h.versionChanges.ChangesInRange(stream.Context(), kbID, req.GetFromExclusive(), req.GetToInclusive())
-	if err != nil {
-		return status.Errorf(codes.Internal, "sync: PullVersionChanges(%s, (%d,%d]): %v",
-			kbID, req.GetFromExclusive(), req.GetToInclusive(), err)
-	}
-
-	// Ascending version order: the peer replays in sequence, so it should not have
-	// to buffer and sort the whole range first.
-	versions := make([]int64, 0, len(deltas))
-	for v := range deltas {
-		versions = append(versions, v)
-	}
-	sort.Slice(versions, func(i, j int) bool { return versions[i] < versions[j] })
-
-	for _, v := range versions {
-		d := deltas[v]
-		if err := stream.Send(&pb.VersionChanges{
-			VersionId:       d.VersionID,
-			ParentVersionId: d.ParentVersionID,
-			Changes:         DocChangesToProto(d.Changes),
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // DeleteVersionData implements DataSyncService.DeleteVersionData: it reclaims

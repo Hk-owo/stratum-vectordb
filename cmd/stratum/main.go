@@ -157,7 +157,7 @@ func main() {
 	logger.Info("Stratum gRPC server listening", zap.String("addr", cfg.GRPCAddr))
 	stor.markServing(logger)
 
-	go reportEpochWhenPeersAreUp(ctx, logger, a.dataPlane, a.controlPlane, epochDurable,
+	go reportEpochWhenPeersAreUp(ctx, logger, a.dataPlane, a.controlPlane, a.rn, epochDurable,
 		cfg.EpochReportRetryInterval, cfg.EpochReportRetryWindow)
 
 	if err := grpcServer.Serve(lis); err != nil {

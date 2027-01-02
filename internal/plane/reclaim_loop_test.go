@@ -3,28 +3,23 @@ package plane
 import (
 	"context"
 	"errors"
-	"reflect"
 	"testing"
 	"time"
 
 	"go.uber.org/zap"
 )
 
-// stubReclaimer answers ReclaimChanges from a fixed table and counts the passes.
+// stubReclaimer answers ReclaimChanges and counts the passes.
 type stubReclaimer struct {
-	used  map[string]int64
 	err   error
 	calls int
 }
 
-func (s *stubReclaimer) ReclaimChanges(context.Context) (map[string]int64, error) {
+func (s *stubReclaimer) ReclaimChanges(context.Context) error {
 	s.calls++
-	return s.used, s.err
+	return s.err
 }
 
-// One pass hands exactly what the storage layer reported back out, and a failure is
-// surfaced rather than swallowed: an operator must be able to tell "could not shrink"
-// from "nothing to shrink".
 func TestWALReclaimer_ReclaimOnceSurfacesFailures(t *testing.T) {
 	boom := errors.New("disk full")
 	r := NewWALReclaimer(WALReclaimerConfig{
@@ -35,13 +30,13 @@ func TestWALReclaimer_ReclaimOnceSurfacesFailures(t *testing.T) {
 		t.Fatalf("ReclaimOnce = %v, want the reclaimer's error", err)
 	}
 
-	ok := &stubReclaimer{used: map[string]int64{"kb-1": 9}}
+	ok := &stubReclaimer{}
 	r = NewWALReclaimer(WALReclaimerConfig{Reclaimer: ok, Logger: zap.NewNop()})
 	if err := r.ReclaimOnce(context.Background()); err != nil {
 		t.Fatalf("ReclaimOnce: %v", err)
 	}
-	if !reflect.DeepEqual(ok.used, map[string]int64{"kb-1": 9}) {
-		t.Errorf("used = %v", ok.used)
+	if ok.calls != 1 {
+		t.Errorf("calls = %d, want 1", ok.calls)
 	}
 }
 

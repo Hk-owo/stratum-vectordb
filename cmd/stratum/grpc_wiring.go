@@ -197,6 +197,7 @@ func startGRPCServer(d grpcDeps) (*grpc.Server, net.Listener, error) {
 			d.controlPlane.SetIndexPresence(presenceChecker.HasIndex)
 		}
 		querySvc := service.NewQueryService(rn, indexMgr, cdm, vd, ds, versionViews,
+			service.WithVersionCommitStore(vd),
 			service.WithLocalVersionReporter(dataPlane),
 			service.WithBackfiller(dataPlane),
 			service.WithIndexFetcher(dataPlane),
@@ -208,7 +209,6 @@ func startGRPCServer(d grpcDeps) (*grpc.Server, net.Listener, error) {
 			service.WithAdminLogger(logger),
 			service.WithDeleteVersionCoordinator(deleteVersionCoord),
 			service.WithAdminStorageDegradationSource(storageGateSource{controlPlane}),
-			service.WithReclaimDiagnosticsSource(reclaimDiagnosticsSource{dataPlane}),
 		}
 		if nodeState != nil {
 			adminOpts = append(adminOpts, service.WithNodeStateSource(nodeState))
@@ -247,32 +247,12 @@ func startGRPCServer(d grpcDeps) (*grpc.Server, net.Listener, error) {
 			// without an index manager passes no surface at all, so the step refuses
 			// instead of reporting readiness it cannot check.
 			stratumsync.WithMigrationServing(migrationServingSurface(indexMgr)),
-			// docs/已实施/index-owner-sharding-plan.md §5.2: only the version's owner HEAD
-			// builds, so a push landing here does not start a build on every replica
-			// (the measured baseline was N builds per version, with §8.4's
-			// distribution never sending a byte). An empty member set — a single-node
-			// deployment, or a control node — leaves the behaviour unchanged.
-			stratumsync.WithLocalVersion(dataPlane),
-			// §9.3(2): receiving a version's records is what makes this node
-			// hold it; without this the cursor stays 0 and the station's
-			// freshness check refuses a replica whose data is complete.
 			stratumsync.WithLocalVersionAdvancer(dataPlane),
 			stratumsync.WithVersionDataDropper(writeCoord),
 			stratumsync.WithVersionWriteWatcher(dataPlane),
-			// §8.4(a): the presence probe's answer and its failures are only
-			// visible in the log, so the receive side gets this node's logger.
 			stratumsync.WithLogger(logger),
-			// §8.5: record the writers' data-source announcements (they ride the
-			// §7.3 confirmation) so this node can resolve a version's data
-			// without asking the leader.
 			stratumsync.WithDataSourceRegistry(dataSources),
-			// §7.13.2: when the control layer dispatches a write to this node as
-			// its coordinator, the storage-layer transaction runs here.
 			stratumsync.WithVersionWriteExecutor(dataPlane),
-			// §7.5: a lagging peer can pull the recorded changes for a version
-			// range and replay them, instead of transferring each version's full
-			// record set. The WAL already holds them for crash recovery.
-			stratumsync.WithVersionChangesReader(walImpl),
 			// Only the control leader keeps the record of the storage nodes' heartbeats.
 			// The gate clears it on each leadership term, so a new leader never judges from
 			// heartbeats it never received.

@@ -327,3 +327,212 @@ func TestLagCatchup_SyncActiveOnCaughtUpAndAfterCatchUp(t *testing.T) {
 		t.Fatal("timed out waiting for SyncActive after catchUp on kb-2")
 	}
 }
+
+func TestLagCatchup_SetChainTailsDoesNotBlockOnSlowMissingHistory(t *testing.T) {
+	histRelease := make(chan struct{}, 1)
+	ensuredP1 := make(chan int64, 4)
+
+	lc := NewLagCatchup(LagCatchupConfig{
+		MinLagVersions:   1,
+		MaxConcurrentKBs: 2,
+		Cursor:           func() map[string]int64 { return map[string]int64{"kb-1": 10} },
+		HasVersion: func(_ context.Context, _ string, v int64) bool {
+			return v == 10
+		},
+		MissingHistory: func(ctx context.Context, _ string, _ int64) ([]int64, error) {
+			select {
+			case <-histRelease:
+				return []int64{7}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+		Ensure: func(_ context.Context, _ string, versionID int64) error {
+			ensuredP1 <- versionID
+			return nil
+		},
+	})
+
+	start := time.Now()
+	lc.SetChainTails(map[string]int64{"kb-1": 10})
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("SetChainTails blocked for %s waiting on slow MissingHistory", elapsed)
+	}
+
+	// Unblock async MissingHistory (buffered send cannot block even if ctx timed out).
+	histRelease <- struct{}{}
+	select {
+	case got := <-ensuredP1:
+		if got != 7 {
+			t.Fatalf("ensured P1 version = %d, want 7", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async MissingHistory P1 dispatch")
+	}
+}
+
+func TestLagCatchup_MissingHistoryAdmissionRotatesAcrossKBs(t *testing.T) {
+	var mu sync.Mutex
+	queried := make(map[string]int)
+	ensuredC := make(chan int64, 4)
+
+	lc := NewLagCatchup(LagCatchupConfig{
+		MinLagVersions:   1,
+		MaxConcurrentKBs: 2,
+		Cursor:           func() map[string]int64 { return map[string]int64{"a": 10, "b": 10, "c": 10} },
+		HasVersion:       func(_ context.Context, _ string, v int64) bool { return v == 10 },
+		MissingHistory: func(_ context.Context, kbID string, _ int64) ([]int64, error) {
+			mu.Lock()
+			queried[kbID]++
+			mu.Unlock()
+			if kbID == "c" {
+				return []int64{4}, nil
+			}
+			return nil, nil
+		},
+		Ensure: func(_ context.Context, kbID string, versionID int64) error {
+			if kbID == "c" {
+				ensuredC <- versionID
+			}
+			return nil
+		},
+	})
+
+	// Heartbeat 1 admits a & b; heartbeat 2 must rotate and admit c.
+	for i := 0; i < 4; i++ {
+		lc.SetChainTails(map[string]int64{"a": 10, "b": 10, "c": 10})
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	select {
+	case v := <-ensuredC:
+		if v != 4 {
+			t.Fatalf("ensured P1 for kb c = %d, want 4", v)
+		}
+	case <-time.After(2 * time.Second):
+		mu.Lock()
+		defer mu.Unlock()
+		t.Fatalf("kb c starved out of MissingHistory admission; queried=%v", queried)
+	}
+}
+
+func TestLagCatchup_MissingHistoryErrorPreservesP1AndAging(t *testing.T) {
+	now := time.Unix(1000, 0)
+	var nowMu sync.Mutex
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+
+	var failNext sync.Mutex
+	shouldFail := false
+	histDone := make(chan struct{}, 4)
+	ensureHold := make(chan struct{})
+	defer close(ensureHold)
+
+	lc := NewLagCatchup(LagCatchupConfig{
+		MinLagVersions:   1,
+		MaxConcurrentKBs: 1,
+		AgingThreshold:   5 * time.Minute,
+		now:              getNow,
+		Cursor:           func() map[string]int64 { return map[string]int64{"kb-1": 10} },
+		HasVersion:       func(_ context.Context, _ string, v int64) bool { return v == 10 },
+		MissingHistory: func(_ context.Context, _ string, _ int64) ([]int64, error) {
+			defer func() { histDone <- struct{}{} }()
+			failNext.Lock()
+			fail := shouldFail
+			failNext.Unlock()
+			if fail {
+				return nil, errors.New("control plane timeout")
+			}
+			return []int64{3, 4}, nil
+		},
+		Ensure: func(_ context.Context, _ string, _ int64) error {
+			<-ensureHold
+			return nil
+		},
+	})
+
+	// Seed P1=[3, 4] at t0 directly via scheduler (4 will be dispatched first as
+	// newest and held in Ensure; 3 stays queued), then trigger a failing refresh at t0+3m.
+	lc.mu.Lock()
+	lc.sched.UpdateP1("kb-1", []int64{3, 4}, getNow())
+	lc.mu.Unlock()
+
+	failNext.Lock()
+	shouldFail = true
+	failNext.Unlock()
+	nowMu.Lock()
+	now = now.Add(3 * time.Minute)
+	nowMu.Unlock()
+
+	lc.SetChainTails(map[string]int64{"kb-1": 10})
+	select {
+	case <-histDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for failing MissingHistory")
+	}
+
+	// Wait until refreshMissingHistory finishes releasing histRefreshing under lc.mu
+	// (histDone fires before refreshMissingHistory acquires lc.mu to process the error).
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		lc.mu.Lock()
+		refreshing := lc.histRefreshing["kb-1"]
+		lc.mu.Unlock()
+		if !refreshing {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for refreshMissingHistory to finish")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Verify P1=[3] and its original t0 timestamp were preserved (not wiped by error).
+	lc.mu.Lock()
+	p1List := append([]int64(nil), lc.sched.p1Pending["kb-1"]...)
+	firstSeen, ok := lc.sched.p1FirstSeen[kbVersionKey{kbID: "kb-1", versionID: 3}]
+	lc.mu.Unlock()
+	hasV3 := false
+	for _, v := range p1List {
+		if v == 3 {
+			hasV3 = true
+			break
+		}
+	}
+	if !hasV3 {
+		t.Fatalf("p1Pending[kb-1] = %v, want version 3 preserved after MissingHistory error", p1List)
+	}
+	if !ok {
+		t.Fatal("P1 version 3 firstSeen was wiped when MissingHistory returned an error")
+	}
+	if !firstSeen.Equal(time.Unix(1000, 0)) {
+		t.Fatalf("p1FirstSeen = %v, want original %v", firstSeen, time.Unix(1000, 0))
+	}
+}
+
+func TestLagCatchup_HasVersionSkipsAlreadyCommittedTailAfterRestart(t *testing.T) {
+	ensured := make(chan int64, 4)
+	lc := NewLagCatchup(LagCatchupConfig{
+		MinLagVersions: 1,
+		// Simulated restarted node: in-memory cursor is empty, but Pebble commit
+		// store reports v10 is already committed.
+		Cursor: func() map[string]int64 { return map[string]int64{} },
+		HasVersion: func(_ context.Context, kbID string, v int64) bool {
+			return kbID == "kb-1" && v == 10
+		},
+		Ensure: func(_ context.Context, _ string, versionID int64) error {
+			ensured <- versionID
+			return nil
+		},
+	})
+
+	lc.SetChainTails(map[string]int64{"kb-1": 10})
+	select {
+	case v := <-ensured:
+		t.Fatalf("unexpected Ensure(v%d) for tail already committed on disk", v)
+	case <-time.After(150 * time.Millisecond):
+	}
+}

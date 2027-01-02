@@ -3,7 +3,10 @@ package versiondoc
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"math"
+	"sort"
+	"sync"
 
 	"github.com/cockroachdb/pebble"
 
@@ -20,6 +23,27 @@ import (
 // carried.
 type PebbleVersionDocList struct {
 	db *pebble.DB
+
+	// commitMu guards the lazy per-KB in-memory mirror of durable commit
+	// markers. Populated on first read per KB and updated strictly AFTER
+	// pebble.Sync commits on CommitVersion/DeleteByVersion/DeleteByKB, keeping
+	// Query freshness checks in-memory (~ns) without sacrificing durability.
+	commitMu     sync.RWMutex
+	commitLoaded map[string]bool
+	commitCache  map[string]map[int64]struct{}
+	commitMax    map[string]int64
+
+	// kbWriteLocks serializes disk commit + cache update per KB across
+	// CommitVersion/DeleteByVersion/DeleteByKB so concurrent mutations on the
+	// same KB apply to PebbleDB and commitCache in the exact same order without
+	// blocking read-path commitMu.RLock() callers on disk fsyncs.
+	kbWriteLocks [64]sync.Mutex
+}
+
+func (v *PebbleVersionDocList) kbWriteLock(kbID string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(kbID))
+	return &v.kbWriteLocks[h.Sum32()%uint32(len(v.kbWriteLocks))]
 }
 
 // NewPebbleVersionDocList opens (creating if necessary) a PebbleDB
@@ -39,7 +63,12 @@ func NewPebbleVersionDocListWithCache(path string, cache *pebble.Cache) (*Pebble
 	if err != nil {
 		return nil, fmt.Errorf("versiondoc: open PebbleDB at %s: %w", path, err)
 	}
-	return &PebbleVersionDocList{db: db}, nil
+	return &PebbleVersionDocList{
+		db:           db,
+		commitLoaded: make(map[string]bool),
+		commitCache:  make(map[string]map[int64]struct{}),
+		commitMax:    make(map[string]int64),
+	}, nil
 }
 
 // Close releases the underlying PebbleDB handle.
@@ -67,6 +96,24 @@ func encodeVersionPrefix(kbID string, versionID int64) []byte {
 func encodeVDLKBPrefix(kbID string) []byte {
 	return pebbleutil.EncodeString(kbID)
 }
+
+// Commit-marker keys live under a disjoint namespace prefixed by EncodeString("")
+// (four zero bytes). Because valid kbIDs are non-empty, their EncodeString(kbID)
+// prefix never starts with four zero bytes, so commit markers are completely
+// isolated from ScanDocIDs, ListDocIDs, and ListVersions scans.
+func encodeCommitKBPrefix(kbID string) []byte {
+	key := pebbleutil.EncodeString("")
+	key = append(key, pebbleutil.EncodeString(kbID)...)
+	return key
+}
+
+func encodeCommitKey(kbID string, versionID int64) []byte {
+	key := encodeCommitKBPrefix(kbID)
+	key = append(key, pebbleutil.EncodeVersionID(versionID)...)
+	return key
+}
+
+var commitMarkerValue = []byte{1}
 
 // Write implements VersionDocList. Idempotent: Set on an already-present
 // key (same empty value) is a no-op in effect.
@@ -204,30 +251,245 @@ func (v *PebbleVersionDocList) ListVersions(_ context.Context, kbID string) ([]i
 	return out, nil
 }
 
-// DeleteByVersion implements VersionDocList: range-deletes every entry for
-// a single (kbID, versionID).
+// CommitVersion implements CommitStore: atomically writes docIDs (which may be
+// empty for an empty-document-set version) and the version's commit marker in
+// one durable PebbleDB batch.
+func (v *PebbleVersionDocList) CommitVersion(_ context.Context, kbID string, versionID int64, docIDs []string) error {
+	if kbID == "" || versionID <= 0 {
+		return fmt.Errorf("versiondoc: CommitVersion(%q,%d): invalid kbID or versionID", kbID, versionID)
+	}
+	wmu := v.kbWriteLock(kbID)
+	wmu.Lock()
+	defer wmu.Unlock()
+	batch := v.db.NewBatch()
+	defer batch.Close()
+	for _, docID := range docIDs {
+		if err := batch.Set(encodeVersionDocKey(kbID, versionID, docID), nil, nil); err != nil {
+			return fmt.Errorf("versiondoc: CommitVersion(%s,%d): set %s: %w", kbID, versionID, docID, err)
+		}
+	}
+	if err := batch.Set(encodeCommitKey(kbID, versionID), commitMarkerValue, nil); err != nil {
+		return fmt.Errorf("versiondoc: CommitVersion(%s,%d): set commit marker: %w", kbID, versionID, err)
+	}
+	if err := batch.Commit(pebble.Sync); err != nil {
+		return fmt.Errorf("versiondoc: CommitVersion(%s,%d): commit: %w", kbID, versionID, err)
+	}
+	v.commitMu.Lock()
+	if v.commitLoaded[kbID] {
+		set := v.commitCache[kbID]
+		if set == nil {
+			set = make(map[int64]struct{})
+			v.commitCache[kbID] = set
+		}
+		set[versionID] = struct{}{}
+		if versionID > v.commitMax[kbID] {
+			v.commitMax[kbID] = versionID
+		}
+	}
+	v.commitMu.Unlock()
+	return nil
+}
+
+// ensureCommitCacheLocked loads kbID's commit markers from PebbleDB into memory
+// on first access. Caller must hold v.commitMu.Lock().
+func (v *PebbleVersionDocList) ensureCommitCacheLocked(ctx context.Context, kbID string) error {
+	if v.commitLoaded[kbID] {
+		return nil
+	}
+	prefix := encodeCommitKBPrefix(kbID)
+	upperBound := pebbleutil.PrefixSuccessor(prefix)
+	iter, err := v.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: upperBound})
+	if err != nil {
+		return fmt.Errorf("versiondoc: load commit cache (%s): new iterator: %w", kbID, err)
+	}
+	defer iter.Close()
+
+	afterPrefix := len(prefix)
+	var set map[int64]struct{}
+	var maxV int64
+	for iter.First(); iter.Valid(); iter.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		versionID, ok := pebbleutil.DecodeVersionID(iter.Key()[afterPrefix:])
+		if !ok {
+			return fmt.Errorf("versiondoc: load commit cache (%s): malformed key %q", kbID, iter.Key())
+		}
+		if set == nil {
+			set = make(map[int64]struct{})
+		}
+		set[versionID] = struct{}{}
+		if versionID > maxV {
+			maxV = versionID
+		}
+	}
+	if err := iter.Error(); err != nil {
+		return fmt.Errorf("versiondoc: load commit cache (%s): iterator error: %w", kbID, err)
+	}
+	v.commitCache[kbID] = set
+	v.commitMax[kbID] = maxV
+	v.commitLoaded[kbID] = true
+	return nil
+}
+
+// HasCommittedVersion implements CommitStore: O(1) in-memory lookup backed by
+// lazy per-KB loading from PebbleDB.
+func (v *PebbleVersionDocList) HasCommittedVersion(ctx context.Context, kbID string, versionID int64) (bool, error) {
+	if kbID == "" || versionID <= 0 {
+		return false, nil
+	}
+	v.commitMu.RLock()
+	if v.commitLoaded[kbID] {
+		_, ok := v.commitCache[kbID][versionID]
+		v.commitMu.RUnlock()
+		return ok, nil
+	}
+	v.commitMu.RUnlock()
+
+	v.commitMu.Lock()
+	defer v.commitMu.Unlock()
+	if err := v.ensureCommitCacheLocked(ctx, kbID); err != nil {
+		return false, err
+	}
+	_, ok := v.commitCache[kbID][versionID]
+	return ok, nil
+}
+
+// ListCommittedVersions implements CommitStore: returns all committed version
+// IDs for kbID in ascending order from the per-KB cache (loaded lazily on first
+// read).
+func (v *PebbleVersionDocList) ListCommittedVersions(ctx context.Context, kbID string) ([]int64, error) {
+	if kbID == "" {
+		return nil, nil
+	}
+	v.commitMu.RLock()
+	if v.commitLoaded[kbID] {
+		set := v.commitCache[kbID]
+		out := make([]int64, 0, len(set))
+		for id := range set {
+			out = append(out, id)
+		}
+		v.commitMu.RUnlock()
+		sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+		return out, nil
+	}
+	v.commitMu.RUnlock()
+
+	v.commitMu.Lock()
+	if err := v.ensureCommitCacheLocked(ctx, kbID); err != nil {
+		v.commitMu.Unlock()
+		return nil, err
+	}
+	set := v.commitCache[kbID]
+	out := make([]int64, 0, len(set))
+	for id := range set {
+		out = append(out, id)
+	}
+	v.commitMu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out, nil
+}
+
+// MaxCommittedVersion implements CommitStore: O(1) lookup of the highest
+// committed version ID for kbID (0 if none).
+func (v *PebbleVersionDocList) MaxCommittedVersion(ctx context.Context, kbID string) (int64, error) {
+	if kbID == "" {
+		return 0, nil
+	}
+	v.commitMu.RLock()
+	if v.commitLoaded[kbID] {
+		maxV := v.commitMax[kbID]
+		v.commitMu.RUnlock()
+		return maxV, nil
+	}
+	v.commitMu.RUnlock()
+
+	v.commitMu.Lock()
+	defer v.commitMu.Unlock()
+	if err := v.ensureCommitCacheLocked(ctx, kbID); err != nil {
+		return 0, err
+	}
+	return v.commitMax[kbID], nil
+}
+
+// DeleteByVersion implements VersionDocList: atomically range-deletes every
+// doc entry and the commit marker for a single (kbID, versionID).
 func (v *PebbleVersionDocList) DeleteByVersion(_ context.Context, kbID string, versionID int64) error {
+	wmu := v.kbWriteLock(kbID)
+	wmu.Lock()
+	defer wmu.Unlock()
 	prefix := encodeVersionPrefix(kbID, versionID)
 	upperBound := pebbleutil.PrefixSuccessor(prefix)
 	if upperBound == nil {
 		return fmt.Errorf("versiondoc: DeleteByVersion(%s,%d): prefix has no successor (unexpected)", kbID, versionID)
 	}
-	if err := v.db.DeleteRange(prefix, upperBound, pebble.Sync); err != nil {
-		return fmt.Errorf("versiondoc: DeleteByVersion(%s,%d): %w", kbID, versionID, err)
+	batch := v.db.NewBatch()
+	defer batch.Close()
+	if err := batch.DeleteRange(prefix, upperBound, nil); err != nil {
+		return fmt.Errorf("versiondoc: DeleteByVersion(%s,%d): delete docs: %w", kbID, versionID, err)
+	}
+	if kbID != "" && versionID > 0 {
+		if err := batch.Delete(encodeCommitKey(kbID, versionID), nil); err != nil {
+			return fmt.Errorf("versiondoc: DeleteByVersion(%s,%d): delete commit marker: %w", kbID, versionID, err)
+		}
+	}
+	if err := batch.Commit(pebble.Sync); err != nil {
+		return fmt.Errorf("versiondoc: DeleteByVersion(%s,%d): commit: %w", kbID, versionID, err)
+	}
+	if kbID != "" && versionID > 0 {
+		v.commitMu.Lock()
+		if v.commitLoaded[kbID] {
+			delete(v.commitCache[kbID], versionID)
+			if v.commitMax[kbID] == versionID {
+				var newMax int64
+				for id := range v.commitCache[kbID] {
+					if id > newMax {
+						newMax = id
+					}
+				}
+				v.commitMax[kbID] = newMax
+			}
+		}
+		v.commitMu.Unlock()
 	}
 	return nil
 }
 
-// DeleteByKB implements VersionDocList: range-deletes every entry for
-// kbID across all versions.
+// DeleteByKB implements VersionDocList: atomically range-deletes every doc
+// entry and every commit marker for kbID across all versions.
 func (v *PebbleVersionDocList) DeleteByKB(_ context.Context, kbID string) error {
+	wmu := v.kbWriteLock(kbID)
+	wmu.Lock()
+	defer wmu.Unlock()
 	prefix := encodeVDLKBPrefix(kbID)
 	upperBound := pebbleutil.PrefixSuccessor(prefix)
 	if upperBound == nil {
 		return fmt.Errorf("versiondoc: DeleteByKB(%s): prefix has no successor (unexpected)", kbID)
 	}
-	if err := v.db.DeleteRange(prefix, upperBound, pebble.Sync); err != nil {
-		return fmt.Errorf("versiondoc: DeleteByKB(%s): %w", kbID, err)
+	batch := v.db.NewBatch()
+	defer batch.Close()
+	if err := batch.DeleteRange(prefix, upperBound, nil); err != nil {
+		return fmt.Errorf("versiondoc: DeleteByKB(%s): delete docs: %w", kbID, err)
+	}
+	if kbID != "" {
+		commitPrefix := encodeCommitKBPrefix(kbID)
+		commitUpper := pebbleutil.PrefixSuccessor(commitPrefix)
+		if commitUpper == nil {
+			return fmt.Errorf("versiondoc: DeleteByKB(%s): commit prefix has no successor (unexpected)", kbID)
+		}
+		if err := batch.DeleteRange(commitPrefix, commitUpper, nil); err != nil {
+			return fmt.Errorf("versiondoc: DeleteByKB(%s): delete commit markers: %w", kbID, err)
+		}
+	}
+	if err := batch.Commit(pebble.Sync); err != nil {
+		return fmt.Errorf("versiondoc: DeleteByKB(%s): commit: %w", kbID, err)
+	}
+	if kbID != "" {
+		v.commitMu.Lock()
+		delete(v.commitCache, kbID)
+		delete(v.commitMax, kbID)
+		delete(v.commitLoaded, kbID)
+		v.commitMu.Unlock()
 	}
 	return nil
 }
@@ -253,4 +515,5 @@ func decodeVDLSuffixString(key, prefix []byte) (string, error) {
 var (
 	_ VersionDocList = (*PebbleVersionDocList)(nil)
 	_ DocIDScanner   = (*PebbleVersionDocList)(nil)
+	_ CommitStore    = (*PebbleVersionDocList)(nil)
 )

@@ -288,10 +288,15 @@ type IndexManagerConfig struct {
 	// Base+Delta falls back to listing versionID's chunk set.
 	TargetChunkAlive func(ctx context.Context, kbID string, versionID int64, candidates []string) (map[string]struct{}, error)
 
+	// HasCommittedVersion optionally reports whether (kbID, versionID) has a
+	// durable local commit marker (backed by versiondoc.CommitStore's in-memory
+	// cache). Preferred over LocalDataCursor so Base+Delta works after restarts
+	// and across historical version gaps while still blocking partial catch-ups.
+	HasCommittedVersion func(ctx context.Context, kbID string, versionID int64) bool
+
 	// LocalDataCursor optionally reports this replica's contiguous durable data
-	// version for kbID (e.g. nodestate.Machine.Cursor). When set, Base+Delta
-	// refuses to serve or cache diffs for versions above the cursor so partial
-	// catch-up state can never poison deltaCache.
+	// version for kbID (e.g. nodestate.Machine.Cursor). Used only when
+	// HasCommittedVersion is nil (legacy tests).
 	LocalDataCursor func(kbID string) int64
 }
 

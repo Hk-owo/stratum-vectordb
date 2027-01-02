@@ -153,9 +153,6 @@ func TestFileWAL_FailedSyncRoundFailsClosed(t *testing.T) {
 	if err := w.WriteCommit(ctx, 8); err == nil {
 		t.Fatal("a log whose fsync failed accepted another record")
 	}
-	if err := w.WriteCursor(ctx, "kb-1", 1); err == nil {
-		t.Fatal("a log whose fsync failed accepted a cursor record")
-	}
 }
 
 // TestFileWAL_WritersShareFsyncsAcrossACompaction checks the two mechanisms against
@@ -180,8 +177,8 @@ func TestFileWAL_WritersShareFsyncsAcrossACompaction(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			if err := w.WriteCommit(ctx, int64(i+1)); err != nil {
-				t.Errorf("WriteCommit(%d): %v", i+1, err)
+			if err := w.WriteVersionID(ctx, "kb", int64(i+1)); err != nil {
+				t.Errorf("WriteVersionID(%d): %v", i+1, err)
 			}
 		}(i)
 	}
@@ -191,7 +188,7 @@ func TestFileWAL_WritersShareFsyncsAcrossACompaction(t *testing.T) {
 		// Nothing is reclaimable here (keepThrough is empty), so this is a pure
 		// rewrite — which is exactly the file swap the test needs.
 		for i := 0; i < 10; i++ {
-			if err := w.Compact(ctx, map[string]int64{}); err != nil {
+			if err := w.Compact(ctx); err != nil {
 				t.Errorf("Compact: %v", err)
 			}
 			time.Sleep(2 * time.Millisecond)
@@ -206,14 +203,14 @@ func TestFileWAL_WritersShareFsyncsAcrossACompaction(t *testing.T) {
 		t.Fatal("writers and compaction deadlocked")
 	}
 
-	// Every COMMIT survived the swaps.
+	// Every uncommitted VERSION_ID survived the swaps.
 	w2, err := NewFileWAL(w.path)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer w2.Close()
 	for i := 1; i <= 16; i++ {
-		if !w2.committedVersions[int64(i)] {
+		if !w2.versionIDsWritten[int64(i)] {
 			t.Fatalf("version %d did not survive the concurrent compactions", i)
 		}
 	}

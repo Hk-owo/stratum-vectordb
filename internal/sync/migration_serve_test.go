@@ -114,7 +114,7 @@ func TestMigrationServeRestoresLocalStateAndWaitsForIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if receipt.GetTargetNodeId() != 3 || receipt.GetActiveVersion() != f.versions[1] || receipt.GetCursorVersion() != f.versions[2] || receipt.GetBloomVersionCount() != 3 || !receipt.GetIndexReady() {
+	if receipt.GetTargetNodeId() != 3 || receipt.GetActiveVersion() != f.versions[1] || receipt.GetBloomVersionCount() != 3 || !receipt.GetIndexReady() {
 		t.Fatal("unexpected serving receipt", receipt)
 	}
 	if cursor.LocalVersionOf("kb") != f.versions[2] {

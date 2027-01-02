@@ -189,7 +189,7 @@ func TestMigrationServeRecordedWithoutActivationAndSurvivesRecovery(t *testing.T
 	if err := apply(recordMigrationInstallCommand(req.OperationID, install)); err != nil {
 		t.Fatal(err)
 	}
-	serve := storage.MigrationServeReceipt{TargetID: 4, ManifestHash: manifest.Hash(), ActiveVersion: manifest.ActiveVersion, CursorVersion: created.VersionID, BloomVersions: 1, IndexReady: true}
+	serve := storage.MigrationServeReceipt{TargetID: 4, ManifestHash: manifest.Hash(), ActiveVersion: manifest.ActiveVersion, BloomVersions: 1, IndexReady: true}
 	// The control layer refuses serving evidence that does not match the frozen
 	// DATA record: a target cannot swap manifests between the two steps.
 	bad := serve
@@ -236,7 +236,7 @@ func TestMigrationServeSchedulerRecordsOnlyVerifiedEvidence(t *testing.T) {
 	var served bool
 	scheduler := &storage.FenceScheduler{Manager: r, IsLeader: func() bool { return true }, Serve: func(c context.Context, target storage.Node, m storage.Migration) (storage.MigrationServeReceipt, error) {
 		served = true
-		return storage.MigrationServeReceipt{TargetID: target.ID, ManifestHash: m.Install.ManifestHash, ActiveVersion: 0, CursorVersion: 0, BloomVersions: 1, IndexReady: true}, nil
+		return storage.MigrationServeReceipt{TargetID: target.ID, ManifestHash: m.Install.ManifestHash, ActiveVersion: 0, BloomVersions: 1, IndexReady: true}, nil
 	}}
 	if err := scheduler.Step(ctx); err != nil {
 		t.Fatal(err)

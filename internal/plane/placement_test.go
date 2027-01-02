@@ -132,25 +132,6 @@ func TestPlacementNonMembersCannotWriteResumePullOrBuild(t *testing.T) {
 	}
 }
 
-func TestPlacementReclaimUsesEachKBRequiredSet(t *testing.T) {
-	dir := overlapDirectory(t)
-	w := &recordingCompactorWAL{}
-	q := &peerCursors{cursors: map[string]map[string]int64{"s1": {"A": 8}, "s3": {"A": 7}, "s4": {"B": 5}, "s5": {"B": 6}}}
-	dp := reclaimPlane(t, w, q, nil, "A", "B")
-	dp.placements = resolverOf(dir)
-	dp.nodeID = 2
-	used, err := dp.ReclaimChanges(context.Background())
-	if err != nil || !reflect.DeepEqual(used, map[string]int64{"A": 7, "B": 5}) {
-		t.Fatalf("watermarks=%v err=%v", used, err)
-	}
-	// Each peer is queried only for its own KB; a global scan would ask twice.
-	for addr, count := range q.asked {
-		if count != 1 {
-			t.Fatalf("%s queried %d times across unrelated KBs", addr, count)
-		}
-	}
-}
-
 func TestPlacementDispatcherNeverAppendsNonmemberSelf(t *testing.T) {
 	dir := overlapDirectory(t)
 	d := NewCoordinatorDispatcher(CoordinatorDispatcherConfig{Placement: resolverOf(dir), SelfAddr: "control", LocalWrite: func(context.Context, string, int64, int64, []types.DocChange) error { panic("nonmember fallback") }})

@@ -18,12 +18,12 @@ type stubSyncClient struct {
 	calls *int
 }
 
-func (s stubSyncClient) LocalVersion(context.Context, *pb.LocalVersionRequest, ...grpc.CallOption) (*pb.LocalVersionResponse, error) {
+func (s stubSyncClient) Ping(context.Context, *pb.PingRequest, ...grpc.CallOption) (*pb.PingResponse, error) {
 	*s.calls++
 	if s.err != nil {
 		return nil, s.err
 	}
-	return &pb.LocalVersionResponse{}, nil
+	return &pb.PingResponse{}, nil
 }
 
 // TestProbeOnce_ClosesOnlyTheNodesThatAnswered also pins that a closed breaker costs

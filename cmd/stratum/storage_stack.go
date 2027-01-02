@@ -251,6 +251,10 @@ func buildStorageStack(
 			}
 			return alive, nil
 		},
+		HasCommittedVersion: func(ctx context.Context, kbID string, versionID int64) bool {
+			ok, err := versiondoc.HasCommittedVersion(ctx, stack.VersionDocList, kbID, versionID)
+			return err == nil && ok
+		},
 		LocalDataCursor: localDataCursor,
 	},
 		index.WithVecstoreConn(vecstoreConn),

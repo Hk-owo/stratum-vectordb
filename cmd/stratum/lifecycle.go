@@ -119,7 +119,14 @@ func newLagCatchup(d lagCatchupDeps) (stratumsync.ChainTailSink, func() map[stri
 			HoldersRefreshInterval: cfg.LagCatchupHoldersRefresh,
 			Ensure:                 dataPlane.EnsureData,
 			Cursor:                 dataPlane.DataVersionsSnapshot,
+			HasVersion:             dataPlane.HasCommittedVersion,
+			MissingHistory:         dataPlane.MissingHistoryVersions,
 			SyncActive:             dataPlane.SyncActiveArtifactToDisk,
+			FindHoldersForVersion: func(ctx context.Context, kbID string, versionID int64) {
+				if addrs, ok := dataPlane.PeerHoldersForVersion(ctx, kbID, versionID); ok {
+					holdersCache.StoreExact(kbID, versionID, addrs)
+				}
+			},
 			FindHolders: func(ctx context.Context, kbID string) {
 				if version, addrs, ok := dataPlane.PeerHolders(ctx, kbID); ok {
 					holdersCache.Store(kbID, version, addrs)

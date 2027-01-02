@@ -273,29 +273,6 @@ export function SystemStatus() {
         </Section>
       )}
 
-      {s.reclaim !== undefined && (
-        <Section
-          title="WAL 回收阻塞诊断（reclaim）"
-          count={s.reclaim.blocked.length}
-          tone={s.reclaim.blocked.length > 0 ? 'warn' : ''}
-          hint={
-            s.reclaim.judgement_available
-              ? '当必需副本失联或缺少游标时，该知识库的 WAL 回收水位会暂停推进。'
-              : '当前节点尚未完成一次回收检查，尚无法判断是否存在阻塞。'
-          }
-        >
-          {s.reclaim.blocked.map((b) => (
-            <li key={b.kb_id}>
-              <code>{b.kb_id}</code>{' '}
-              <span className="muted small">
-                阻塞副本：
-                {b.blockers.map((bl) => `${bl.address} (${bl.reason})`).join('，')}
-              </span>
-            </li>
-          ))}
-        </Section>
-      )}
-
       <Section title="WAL 告警（wal_alerts）" count={s.wal_alerts.length} tone="warn">
         {s.wal_alerts.map((a, i) => (
           <li key={i}>

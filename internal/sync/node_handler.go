@@ -135,13 +135,46 @@ func (h *NodeHandler) PullVersionData(
 	if _, err := h.receiver.bindPlacement(stream.Context(), req.GetKnowledgeBaseId()); err != nil {
 		return serrors.ToGRPCStatus(err)
 	}
-	// A node with no storage of its own exports nothing — a control node is
-	// exactly that, and it still serves this service for the cursor reports it
-	// owns as leader. Saying so is better than a nil dereference.
 	if h.exporter == nil {
 		return status.Errorf(codes.Unimplemented, "sync: PullVersionData: this node exports no data")
 	}
 	return h.exporter.PullVersionData(req, stream)
+}
+
+// PullVersionManifest streams a version's doc_ids and chunk_ids for diff pull.
+func (h *NodeHandler) PullVersionManifest(
+	req *pb.PullVersionManifestRequest,
+	stream pb.DataSyncService_PullVersionManifestServer,
+) error {
+	if _, err := h.receiver.bindPlacement(stream.Context(), req.GetKnowledgeBaseId()); err != nil {
+		return serrors.ToGRPCStatus(err)
+	}
+	if h.exporter == nil {
+		return status.Errorf(codes.Unimplemented, "sync: PullVersionManifest: this node exports no data")
+	}
+	return h.exporter.PullVersionManifest(req, stream)
+}
+
+// PullVersionDiff streams only the requested missing docs and chunk vectors.
+func (h *NodeHandler) PullVersionDiff(
+	req *pb.PullVersionDiffRequest,
+	stream pb.DataSyncService_PullVersionDiffServer,
+) error {
+	if _, err := h.receiver.bindPlacement(stream.Context(), req.GetKnowledgeBaseId()); err != nil {
+		return serrors.ToGRPCStatus(err)
+	}
+	if h.exporter == nil {
+		return status.Errorf(codes.Unimplemented, "sync: PullVersionDiff: this node exports no data")
+	}
+	return h.exporter.PullVersionDiff(req, stream)
+}
+
+// Ping answers lightweight liveness probes without touching the control plane.
+func (h *NodeHandler) Ping(ctx context.Context, req *pb.PingRequest) (*pb.PingResponse, error) {
+	if h.receiver != nil {
+		return h.receiver.Ping(ctx, req)
+	}
+	return &pb.PingResponse{}, nil
 }
 
 // PushVersionData accepts a version pushed by its write coordinator.
@@ -154,11 +187,6 @@ func (h *NodeHandler) VersionPresence(ctx context.Context, req *pb.VersionPresen
 	return h.receiver.VersionPresence(ctx, req)
 }
 
-// LocalVersion reports how far this node's contiguous history reaches.
-func (h *NodeHandler) LocalVersion(ctx context.Context, req *pb.LocalVersionRequest) (*pb.LocalVersionResponse, error) {
-	return h.receiver.LocalVersion(ctx, req)
-}
-
 // DeleteVersionData reclaims a version's physical data on this node.
 func (h *NodeHandler) DeleteVersionData(ctx context.Context, req *pb.DeleteVersionDataRequest) (*pb.DeleteVersionDataResponse, error) {
 	return h.receiver.DeleteVersionData(ctx, req)
@@ -168,15 +196,6 @@ func (h *NodeHandler) DeleteVersionData(ctx context.Context, req *pb.DeleteVersi
 // quorum, so the §7.3 takeover timer it started can stand down.
 func (h *NodeHandler) ConfirmVersionWrite(ctx context.Context, req *pb.ConfirmVersionWriteRequest) (*pb.ConfirmVersionWriteResponse, error) {
 	return h.receiver.ConfirmVersionWrite(ctx, req)
-}
-
-// PullVersionChanges serves a lagging peer replaying a range of versions'
-// recorded changes instead of pulling each version in full (§7.5).
-func (h *NodeHandler) PullVersionChanges(req *pb.PullVersionChangesRequest, stream pb.DataSyncService_PullVersionChangesServer) error {
-	if _, err := h.receiver.bindPlacement(stream.Context(), req.GetKnowledgeBaseId()); err != nil {
-		return serrors.ToGRPCStatus(err)
-	}
-	return h.receiver.PullVersionChanges(req, stream)
 }
 
 // Heartbeat accepts a storage node's periodic "I am alive", which the control leader

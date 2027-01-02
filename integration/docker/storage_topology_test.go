@@ -161,20 +161,6 @@ func waitForPlacement(t *testing.T, ctx context.Context, kbID string, want []int
 	}
 }
 
-// localVersion asks one storage node for its contiguous cursor for a KB.
-func localVersion(ctx context.Context, addr, kbID string) (int64, error) {
-	ds, conn, err := dialDataSync(addr)
-	if err != nil {
-		return 0, err
-	}
-	defer conn.Close()
-	resp, err := ds.LocalVersion(ctx, &pb.LocalVersionRequest{KnowledgeBaseId: kbID})
-	if err != nil {
-		return 0, err
-	}
-	return resp.GetVersion(), nil
-}
-
 // versionPresent asks one storage node whether it holds (kbID, version).
 func versionPresent(ctx context.Context, addr, kbID string, versionID int64) (bool, error) {
 	ds, conn, err := dialDataSync(addr)
@@ -196,12 +182,10 @@ func versionPresent(ctx context.Context, addr, kbID string, versionID int64) (bo
 func waitLocalVersion(t *testing.T, ctx context.Context, addr, kbID string, want int64, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
-	var last int64
 	var lastErr error
 	for time.Now().Before(deadline) {
-		if v, err := localVersion(ctx, addr, kbID); err == nil {
-			last = v
-			if v >= want {
+		if ok, err := versionPresent(ctx, addr, kbID, want); err == nil {
+			if ok {
 				return
 			}
 		} else {
@@ -209,7 +193,7 @@ func waitLocalVersion(t *testing.T, ctx context.Context, addr, kbID string, want
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-	t.Fatalf("%s cursor for %s = %d (last error %v), want >= %d", addr, kbID, last, lastErr, want)
+	t.Fatalf("%s does not hold %s v%d (last error %v)", addr, kbID, want, lastErr)
 }
 
 // queryDirect asks one storage node itself, bypassing the station's routing.
@@ -464,9 +448,6 @@ func TestStorageTopology_OverlappingPlacementsStayInScope(t *testing.T) {
 	} {
 		for _, id := range c.outsi {
 			addr := storageAddrOf(t, id)
-			if v, err := localVersion(ctx, addr, c.kb); err == nil && v != 0 {
-				t.Errorf("node %d is outside %s but its cursor for %s is %d, want 0", id, c.what, c.kb, v)
-			}
 			if present, err := versionPresent(ctx, addr, c.kb, c.ver); err == nil && present {
 				t.Errorf("node %d is outside %s but holds %s v%d", id, c.what, c.kb, c.ver)
 			}
@@ -617,11 +598,6 @@ func TestStorageTopology_OfflineReplicaStaysInQuorumAndNonMemberDoesNotPull(t *t
 	// that nothing happens to a non-member even when it is fully online.
 	time.Sleep(20 * time.Second)
 	addr := storageAddrOf(t, int64(outsider))
-	if v, err := localVersion(ctx, addr, kbID); err != nil {
-		t.Logf("non-member %d: LocalVersion error (acceptable, it owes this KB nothing): %v", outsider, err)
-	} else if v != 0 {
-		t.Errorf("non-member %d pulled KB %s: cursor = %d, want 0", outsider, kbID, v)
-	}
 	if present, err := versionPresent(ctx, addr, kbID, v4); err == nil && present {
 		t.Errorf("non-member %d holds %s v%d after restarting", outsider, kbID, v4)
 	}

@@ -7,6 +7,7 @@ import (
 
 	"stratum/internal/bloom"
 	"stratum/internal/types"
+	"stratum/internal/versiondoc"
 	"stratum/internal/wal"
 )
 
@@ -210,6 +211,9 @@ func TestWriteCoordinator_FailedFlushFailsBeforeTheCommit(t *testing.T) {
 	if len(w.atCommit) != 0 {
 		t.Fatalf("WAL.WriteCommit was called %d time(s) after the vecstore flush failed, want 0: "+
 			"the COMMIT would vouch for vectors still in the page cache", len(w.atCommit))
+	}
+	if ok, checkErr := versiondoc.HasCommittedVersion(context.Background(), vdl, "kb-1", 1); checkErr != nil || ok {
+		t.Fatalf("HasCommittedVersion(kb-1, 1) = (%v, %v), want (false, nil): commit marker must not be persisted before ChunkStore.FlushWAL succeeds", ok, checkErr)
 	}
 }
 

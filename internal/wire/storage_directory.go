@@ -120,11 +120,11 @@ func migrationServeToProto(r *storage.MigrationServeReceipt) *pb.MigrationServeE
 	if r == nil {
 		return nil
 	}
-	return &pb.MigrationServeEntry{TargetNodeId: r.TargetID, ManifestSha256: r.ManifestHash, ActiveVersion: r.ActiveVersion, CursorVersion: r.CursorVersion, BloomVersionCount: r.BloomVersions, IndexReady: r.IndexReady}
+	return &pb.MigrationServeEntry{TargetNodeId: r.TargetID, ManifestSha256: r.ManifestHash, ActiveVersion: r.ActiveVersion, BloomVersionCount: r.BloomVersions, IndexReady: r.IndexReady}
 }
 func migrationServeFromProto(r *pb.MigrationServeEntry) *storage.MigrationServeReceipt {
 	if r == nil {
 		return nil
 	}
-	return &storage.MigrationServeReceipt{TargetID: r.TargetNodeId, ManifestHash: r.ManifestSha256, ActiveVersion: r.ActiveVersion, CursorVersion: r.CursorVersion, BloomVersions: r.BloomVersionCount, IndexReady: r.IndexReady}
+	return &storage.MigrationServeReceipt{TargetID: r.TargetNodeId, ManifestHash: r.ManifestSha256, ActiveVersion: r.ActiveVersion, BloomVersions: r.BloomVersionCount, IndexReady: r.IndexReady}
 }

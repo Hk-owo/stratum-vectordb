@@ -78,8 +78,8 @@ func TestFileWAL_RuntimePairsVersionIDFirstWithoutRestart(t *testing.T) {
 	ctx := context.Background()
 	w := mustOpenFileWAL(t, filepath.Join(t.TempDir(), "runtime.wal"))
 
-	// Two consecutive transactions in the dispatch order: the version ID is
-	// applied first, the BEGIN arrives with the storage write.
+	// Two consecutive uncommitted transactions in dispatch order: VERSION_ID
+	// lands before BEGIN. Recover must pair each version with its own BEGIN.
 	for id := int64(1); id <= 2; id++ {
 		if err := w.WriteVersionID(ctx, "kb-1", id); err != nil {
 			t.Fatalf("WriteVersionID(%d): %v", id, err)
@@ -92,27 +92,27 @@ func TestFileWAL_RuntimePairsVersionIDFirstWithoutRestart(t *testing.T) {
 		if err := w.WriteBegin(ctx, "kb-1", id-1, changes); err != nil {
 			t.Fatalf("WriteBegin(%d): %v", id, err)
 		}
-		if err := w.WriteCommit(ctx, id); err != nil {
-			t.Fatalf("WriteCommit(%d): %v", id, err)
-		}
 	}
 
-	got, err := w.ChangesInRange(ctx, "kb-1", 0, 2)
+	recs, err := w.Recover(ctx)
 	if err != nil {
-		t.Fatalf("ChangesInRange: %v", err)
+		t.Fatalf("Recover: %v", err)
+	}
+	byID := make(map[int64]types.PendingRecord, len(recs))
+	for _, r := range recs {
+		byID[r.VersionID] = r
 	}
 	for id := int64(1); id <= 2; id++ {
-		delta, ok := got[id]
+		rec, ok := byID[id]
 		if !ok {
-			t.Fatalf("version %d has no recorded replay input; got %v", id, got)
+			t.Fatalf("version %d missing from Recover: %+v", id, recs)
 		}
-		if delta.ParentVersionID != id-1 {
-			t.Errorf("v%d parent = %d, want %d — it bound to another version's BEGIN",
-				id, delta.ParentVersionID, id-1)
+		if rec.ParentVersionID != id-1 {
+			t.Errorf("v%d parent = %d, want %d", id, rec.ParentVersionID, id-1)
 		}
 		want := fmt.Sprintf("c%d", id)
-		if len(delta.Changes) != 1 || delta.Changes[0].Content != want {
-			t.Errorf("v%d changes = %+v, want %s", id, delta.Changes, want)
+		if len(rec.Changes) != 1 || rec.Changes[0].Content != want {
+			t.Errorf("v%d changes = %+v, want %s", id, rec.Changes, want)
 		}
 	}
 }

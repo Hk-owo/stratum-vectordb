@@ -42,10 +42,10 @@ type QueryServiceImpl struct {
 	logger *zap.Logger
 
 	// localVersion is where §9.3(2)'s freshness check reads this node's
-	// contiguous cursor. nil means "cannot verify a credential", which makes the
-	// check skip rather than fail — an unconfigured node behaves as it did
-	// before §9 rather than refusing everything.
+	// local version state. Prefer commitStore (exact per-version commit marker)
+	// when wired; localVersion remains only during transition before cleanup.
 	localVersion LocalVersionReporter
+	commitStore  versiondoc.CommitStore
 
 	// backfiller pulls this node's history up to a version on demand. It is what
 	// turns §9.3(2)'s freshness refusal from a dead end into a repair: without it
@@ -101,6 +101,13 @@ type LocalVersionReporter interface {
 // which is the pre-§9 behaviour rather than a broken one.
 func WithLocalVersionReporter(r LocalVersionReporter) QueryOption {
 	return func(s *QueryServiceImpl) { s.localVersion = r }
+}
+
+// WithVersionCommitStore wires the atomic PebbleDB version commit-marker store
+// for exact per-version freshness checks (out-of-order versions never block a
+// newer committed version).
+func WithVersionCommitStore(cs versiondoc.CommitStore) QueryOption {
+	return func(s *QueryServiceImpl) { s.commitStore = cs }
 }
 
 // Backfiller fetches a knowledge base's data on this node up to versionID — the
@@ -365,6 +372,27 @@ func NewQueryService(
 // come from anywhere.
 const MaxQueryTopK = 1024
 
+// checkVersionFreshness reports whether this node holds the required version
+// locally, plus a monotonic version hint for router lagRecords when refusing.
+// When commitStore is wired, freshness is an exact per-version commit check so
+// an older missing version (e.g. v4) never blocks serving a committed newer
+// version (e.g. v5).
+func (s *QueryServiceImpl) checkVersionFreshness(ctx context.Context, kbID string, want int64) (bool, int64) {
+	if s.commitStore != nil {
+		ok, err := s.commitStore.HasCommittedVersion(ctx, kbID, want)
+		if err == nil && ok {
+			return true, want
+		}
+		maxV, _ := s.commitStore.MaxCommittedVersion(ctx, kbID)
+		return false, maxV
+	}
+	if s.localVersion != nil {
+		have := s.localVersion.LocalVersionOf(kbID)
+		return have >= want, have
+	}
+	return true, 0
+}
+
 // Query implements QueryServiceServer.
 func (s *QueryServiceImpl) Query(ctx context.Context, req *pb.QueryRequest) (*pb.QueryResponse, error) {
 	kbID := req.KnowledgeBaseId
@@ -457,37 +485,16 @@ func (s *QueryServiceImpl) Query(ctx context.Context, req *pb.QueryRequest) (*pb
 	// where it genuinely did not help. The refusal carries a retryable wire name,
 	// so a caller with another replica to ask (the station always has) moves on
 	// instead of treating it as terminal — see router.retryableReasons.
-	if want := req.GetMinVersion(); want > 0 && s.localVersion != nil {
-		if have := s.localVersion.LocalVersionOf(kbID); have < want {
+	if want := req.GetMinVersion(); want > 0 && (s.commitStore != nil || s.localVersion != nil) {
+		haveVersion, _ := s.checkVersionFreshness(ctx, kbID, want)
+		if !haveVersion {
 			if s.backfiller != nil {
-				// Asynchronous, and on its own context. The pull has to outlive this
-				// request: tied to the caller's ctx (as this was) it is cancelled by
-				// the very deadline that made the caller ask — measured as
-				// DeadlineExceeded on every single attempt, a fraction of the way in,
-				// so the node never caught up and never answered. Off the request,
-				// this caller is told to ask someone else (retryably, below) while
-				// the pull runs to completion behind it, and the next query is
-				// served from here.
-				//
-				// Re-triggering is harmless: EnsureIndex re-checks the cursor on every
-				// pass and returns immediately once it is satisfied (see its pull loop).
-				//
-				// M1 of docs/参考/code-review-2026-09-24.md: "harmless" was true of the
-				// WORK but not of the cost. Every query that missed on the same
-				// (kbID, version) started its own goroutine and its own four-attempt
-				// full pull, so N concurrent queries meant N pulls of the same
-				// version — RPC and IO amplification an unauthenticated caller could
-				// ask for at will. startBackgroundPull keeps exactly one in flight.
 				s.startBackgroundPull(kbID, want)
 			}
-			if have = s.localVersion.LocalVersionOf(kbID); have < want {
-				// The wire name keeps it retryable for a caller with another replica
-				// to ask, the message keeps the diagnosis, and the structured cursor
-				// lets the station remember how far behind this node is. A bare
-				// sentinel throws away the only information that makes the refusal
-				// actionable (see TestQueryService_RefusesAStaleNodeForAFreshness…).
+			var haveHint int64
+			if haveVersion, haveHint = s.checkVersionFreshness(ctx, kbID, want); !haveVersion {
 				return nil, stratumerrors.ToGRPCStatus(&stratumerrors.ReplicaBehindError{
-					KBID: kbID, Have: have, Want: want,
+					KBID: kbID, Have: haveHint, Want: want,
 				})
 			}
 		}

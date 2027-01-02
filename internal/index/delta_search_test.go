@@ -579,6 +579,75 @@ func TestTrySearchWithWarmHint_SkipsBaseDeltaAndCacheWhenLocalCursorBehind(t *te
 	}
 }
 
+// TestBaseDeltaSearch_UsesCommitMarkerAfterRestartAndWithHistoryGap verifies
+// that when HasCommittedVersion is wired, Base+Delta serves committed targets
+// even when LocalDataCursor is 0 (restarted node with no new writes) or stuck
+// below a historical version gap, while still refusing uncommitted targets.
+func TestBaseDeltaSearch_UsesCommitMarkerAfterRestartAndWithHistoryGap(t *testing.T) {
+	ds := newDocSource()
+	ds.addDoc(1, "d1", []string{"c1"}, map[string][]float32{"c1": {0.0, 1.0}})
+	ds.addDoc(2, "d1", []string{"c1"}, map[string][]float32{"c1": {0.0, 1.0}})
+	ds.addDoc(3, "d1", []string{"c1"}, map[string][]float32{"c1": {0.0, 1.0}})
+	ds.addDoc(3, "d3", []string{"c3"}, map[string][]float32{"c3": {1.0, 0.0}})
+
+	committed := map[int64]bool{1: true, 3: true} // v2 uncommitted (historical gap)
+	vc := newMockVectorIndexClient()
+	wrapped := &interceptingMockVecClient{
+		mockVectorIndexClient: vc,
+		onSearch: func(_ context.Context, _ *vecstorepb.SearchIndexRequest) (*vecstorepb.SearchIndexResponse, error) {
+			return &vecstorepb.SearchIndexResponse{
+				Results: []*vecstorepb.SearchResultProto{{ChunkId: "c1", Score: 0.1}},
+			}, nil
+		},
+	}
+
+	im := newTestManager(t, vc, ds, IndexManagerConfig{
+		LRUCapacity:               4,
+		LoadWaitTimeout:           5 * time.Second,
+		IndexDataDir:              t.TempDir(),
+		DeltaSearchMaxChunks:      10,
+		MaterializeMinDeltaChunks: 5,
+		// Simulated restarted node: in-memory cursor is 0, while commit store holds v1 and v3.
+		LocalDataCursor: func(string) int64 { return 0 },
+		HasCommittedVersion: func(_ context.Context, _ string, v int64) bool {
+			return committed[v]
+		},
+	}, WithVersionParentGetter(func(_ context.Context, _ string, v int64) (int64, error) {
+		switch v {
+		case 3:
+			return 2, nil
+		case 2:
+			return 1, nil
+		default:
+			return 0, nil
+		}
+	}))
+	im.vectorIndexClient = wrapped
+	defer func() { _ = im.Close() }()
+
+	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
+		t.Fatalf("TriggerBuild v1: %v", err)
+	}
+	waitIndexLoaded(t, im, "kb-1", 1)
+
+	// 1. Uncommitted gap version v2 must still be declined without poisoning deltaCache.
+	if _, answered, _, err := im.tryBaseDeltaSearch(context.Background(), "kb-1", 2, []float32{1.0, 0.0}, 2); err != nil || answered {
+		t.Fatalf("uncommitted v2: answered=%v err=%v, want false/nil", answered, err)
+	}
+	if _, cached := im.getDeltaCache(deltaCacheKey{kbID: "kb-1", baseVersionID: 1, targetVersionID: 2}); cached {
+		t.Fatal("uncommitted v2 poisoned deltaCache")
+	}
+
+	// 2. Committed v3 must be served via Base+Delta from base v1 despite LocalDataCursor==0 and gap at v2.
+	results, answered, shouldWarm, err := im.tryBaseDeltaSearch(context.Background(), "kb-1", 3, []float32{1.0, 0.0}, 2)
+	if err != nil || !answered || shouldWarm {
+		t.Fatalf("committed v3 after restart with v2 gap: answered=%v shouldWarm=%v err=%v, want true/false/nil", answered, shouldWarm, err)
+	}
+	if len(results) != 2 || results[0].ChunkID != "c3" {
+		t.Fatalf("expected Base+Delta on v3 to return c3 first, got %+v", results)
+	}
+}
+
 // Regression test for PR #23 chained replacement finding (A -> B -> C):
 // if A is still running Drop cleanup, B is queued (waiting on A.done) and
 // superseded before starting, C must inherit A.done so C never races A's Drop.

@@ -16,7 +16,6 @@ import (
 	"stratum/internal/tombstone"
 	"stratum/internal/types"
 	"stratum/internal/versionview"
-	"stratum/service"
 )
 
 // loggerAtLevel returns base rebuilt at the configured level (zap's names:
@@ -286,29 +285,6 @@ func newCoalescedDeleteTrigger(
 			return
 		}
 	}
-}
-
-// reclaimDiagnosticsSource adapts the data plane's reclaim diagnosis
-// (plane.ReclaimBlocker) to the shape the admin service reports
-// (service.ReclaimBlockedReplica). It is bridged here because service does not import
-// plane, the same reason storageGateSource exists.
-type reclaimDiagnosticsSource struct {
-	dp *plane.LocalDataPlane
-}
-
-// ReclaimBlockedReplicas reports which replicas kept kbID's reclaim watermark unavailable
-// on this node's last pass. ok=false means no pass has judged anything yet: the admin
-// service reports that as "judgement unavailable", never as "nothing is blocked".
-func (s reclaimDiagnosticsSource) ReclaimBlockedReplicas(kbID string) ([]service.ReclaimBlockedReplica, bool) {
-	blockers, ok := s.dp.ReclaimBlockers(kbID)
-	if !ok {
-		return nil, false
-	}
-	out := make([]service.ReclaimBlockedReplica, 0, len(blockers))
-	for _, b := range blockers {
-		out = append(out, service.ReclaimBlockedReplica{Address: b.Address, Reason: b.Reason})
-	}
-	return out, true
 }
 
 // storageGateSource adapts the control plane's redundancy verdict to the shape the

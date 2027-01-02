@@ -370,7 +370,7 @@ func (r *Router) probeOnce(ctx context.Context) {
 			continue
 		}
 		probeCtx, cancel := context.WithTimeout(r.mark.Stamp(ctx), breakerProbeTimeout)
-		_, err := r.syncs[idx].LocalVersion(probeCtx, &pb.LocalVersionRequest{})
+		_, err := r.syncs[idx].Ping(probeCtx, &pb.PingRequest{})
 		cancel()
 		// Only a node-level failure keeps it open: an answer of any kind means the node
 		// is up and handling requests.

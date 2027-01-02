@@ -60,6 +60,7 @@ type HoldersCacheConfig struct {
 // no evidence about who reached 10.
 type holdersEntry struct {
 	queriedVersion int64
+	exact          bool
 	addrs          []string
 	fetchedAt      time.Time
 }
@@ -147,8 +148,14 @@ func (c *HoldersCache) Lookup(kbID string, versionID int64) ([]string, bool) {
 		c.stats.Miss++
 		return nil, false
 	}
-	// A higher version is not covered by a lower one, even a fresh one.
-	if versionID > entry.queriedVersion {
+	// Exact-version entries (from VersionPresence probes) only answer for the
+	// exact version they proved; legacy cursor entries cover <= queriedVersion.
+	if entry.exact {
+		if versionID != entry.queriedVersion {
+			c.stats.Miss++
+			return nil, false
+		}
+	} else if versionID > entry.queriedVersion {
 		c.stats.Miss++
 		return nil, false
 	}
@@ -172,6 +179,17 @@ func (c *HoldersCache) Lookup(kbID string, versionID int64) ([]string, bool) {
 // older, higher-versioned entry would silently shrink the candidate set for
 // later, lower questions.
 func (c *HoldersCache) Store(kbID string, versionID int64, addrs []string) {
+	c.store(kbID, versionID, false, addrs)
+}
+
+// StoreExact records peers proven via VersionPresence to hold the exact version
+// versionID. Lookup will only return this entry for versionID itself, never
+// assuming those peers also hold lower historical versions.
+func (c *HoldersCache) StoreExact(kbID string, versionID int64, addrs []string) {
+	c.store(kbID, versionID, true, addrs)
+}
+
+func (c *HoldersCache) store(kbID string, versionID int64, exact bool, addrs []string) {
 	if c == nil || len(addrs) == 0 {
 		return
 	}
@@ -179,6 +197,7 @@ func (c *HoldersCache) Store(kbID string, versionID int64, addrs []string) {
 	defer c.mu.Unlock()
 	c.entries[kbID] = holdersEntry{
 		queriedVersion: versionID,
+		exact:          exact,
 		addrs:          append([]string(nil), addrs...),
 		fetchedAt:      c.now(),
 	}

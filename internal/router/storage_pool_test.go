@@ -163,11 +163,11 @@ type poolProbeClient struct {
 	resume  chan struct{}
 }
 
-func (c poolProbeClient) LocalVersion(ctx context.Context, _ *pb.LocalVersionRequest, _ ...grpc.CallOption) (*pb.LocalVersionResponse, error) {
+func (c poolProbeClient) Ping(ctx context.Context, _ *pb.PingRequest, _ ...grpc.CallOption) (*pb.PingResponse, error) {
 	close(c.entered)
 	select {
 	case <-c.resume:
-		return &pb.LocalVersionResponse{}, nil
+		return &pb.PingResponse{}, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}

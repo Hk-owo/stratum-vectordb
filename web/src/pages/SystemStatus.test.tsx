@@ -35,7 +35,6 @@ function status(): GetSystemStatusResponse {
       },
     ],
     gc_blocked_versions: [],
-    reclaim: undefined,
     node_state: undefined,
     version_states: [],
   }
@@ -64,7 +63,7 @@ describe('SystemStatus', () => {
     expect(html).toContain('放弃')
   })
 
-  it('渲染新增的 node_state、version_states、reclaim 与存储目录', () => {
+  it('渲染新增的 node_state、version_states 与存储目录', () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     qc.setQueryData(qk.systemStatus, {
       ...status(),
@@ -84,15 +83,6 @@ describe('SystemStatus', () => {
           detail: '',
         },
       ],
-      reclaim: {
-        judgement_available: true,
-        blocked: [
-          {
-            kb_id: 'kb-blocked',
-            blockers: [{ reason: 'unreachable', address: '127.0.0.1:7102' }],
-          },
-        ],
-      },
     } satisfies GetSystemStatusResponse)
     qc.setQueryData(qk.storageDirectory, {
       revision: '12',
@@ -113,8 +103,6 @@ describe('SystemStatus', () => {
     expect(html).toContain('SERVING')
     expect(html).toContain('2 of 3 replicas live')
     expect(html).toContain('BUILDING')
-    expect(html).toContain('kb-blocked')
-    expect(html).toContain('127.0.0.1:7102')
     expect(html).toContain('127.0.0.1:7100')
   })
 })

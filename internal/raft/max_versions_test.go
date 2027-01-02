@@ -440,7 +440,6 @@ func TestStateMachine_MaxVersions_MigrationCancelAndActivateResumePruning(t *tes
 		TargetID:      3,
 		ManifestHash:  manifest.Hash(),
 		ActiveVersion: 0,
-		CursorVersion: a3,
 		BloomVersions: uint64(len(manifest.Versions)),
 		IndexReady:    true,
 	}
