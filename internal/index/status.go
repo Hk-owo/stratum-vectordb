@@ -49,6 +49,40 @@ type buildCancelRecorder interface {
 	BuildCancelled(kbID string, versionID int64) error
 }
 
+func (im *IndexManagerImpl) reportBuildScheduledForHandle(kbID string, versionID int64, handle *activeBuild) {
+	im.buildStateMu.Lock()
+	defer im.buildStateMu.Unlock()
+
+	key := indexKey{kbID, versionID}
+	im.mu.Lock()
+	shouldReport := handle != nil && !handle.superseded && im.activeBuilds[key] == handle
+	if shouldReport {
+		handle.stateScheduled = true
+	}
+	im.mu.Unlock()
+
+	if shouldReport {
+		im.reportBuildScheduled(kbID, versionID)
+	}
+}
+
+func (im *IndexManagerImpl) reportBuildCancelledForHandle(kbID string, versionID int64, handle *activeBuild) {
+	im.buildStateMu.Lock()
+	defer im.buildStateMu.Unlock()
+
+	key := indexKey{kbID, versionID}
+	im.mu.Lock()
+	shouldReport := handle != nil && handle.stateScheduled && im.activeBuilds[key] == handle
+	if shouldReport {
+		handle.stateScheduled = false
+	}
+	im.mu.Unlock()
+
+	if shouldReport {
+		im.reportBuildCancelled(kbID, versionID)
+	}
+}
+
 func (im *IndexManagerImpl) reportBuildCancelled(kbID string, versionID int64) {
 	if im.cfg.BuildState == nil {
 		return

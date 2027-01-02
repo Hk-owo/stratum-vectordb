@@ -228,6 +228,19 @@ func buildStorageStack(
 		BuildState:                 buildState,
 		VersionView:                stack.VersionViews,
 		MapChunksByDocs:            cdm.MapChunksByDocs,
+		TargetChunkAlive: func(ctx context.Context, kbID string, versionID int64, candidates []string) (map[string]struct{}, error) {
+			view, err := stack.VersionViews.Get(ctx, kbID, versionID, "")
+			if err != nil {
+				return nil, err
+			}
+			alive := make(map[string]struct{}, len(candidates))
+			for _, id := range candidates {
+				if len(view.LookupChunk(id)) > 0 {
+					alive[id] = struct{}{}
+				}
+			}
+			return alive, nil
+		},
 	},
 		index.WithVecstoreConn(vecstoreConn),
 		index.WithLogger(logger.Named("index")),

@@ -441,9 +441,187 @@ func TestDeltaCache_OversizedDiffDoesNotRetainChunkSlices(t *testing.T) {
 	if cached.eligible {
 		t.Fatalf("expected cached.eligible=false for oversized diff")
 	}
-	if len(cached.deltaChunkIDs) != 0 || len(cached.deadSet) != 0 {
-		t.Fatalf("oversized negative cache must not retain chunk slices/maps, got delta=%d dead=%d",
-			len(cached.deltaChunkIDs), len(cached.deadSet))
+	if len(cached.deltaChunkIDs) != 0 {
+		t.Fatalf("oversized negative cache must not retain chunk slices, got delta=%d",
+			len(cached.deltaChunkIDs))
+	}
+}
+
+// Regression test for PR #23 Major finding: an append-reused HNSW base index
+// (v2) may still physically hold chunks deleted in v1->v2. When v3 uses v2 as
+// its base with deadCount=0, filtering by target-version membership (not just
+// base\target diff) must still exclude those historical tombstones.
+func TestTrySearchWithWarmHint_FiltersHistoricalHNSWTombstonesFromBase(t *testing.T) {
+	ds := newDocSource()
+	// v2's logical set has c-alive; v3 adds c-new (deadCount(v2->v3) == 0).
+	ds.addDoc(2, "d-alive", []string{"c-alive"}, map[string][]float32{"c-alive": {0.2, 0.98}})
+	ds.addDoc(3, "d-alive", []string{"c-alive"}, map[string][]float32{"c-alive": {0.2, 0.98}})
+	ds.addDoc(3, "d-new", []string{"c-new"}, map[string][]float32{"c-new": {0.6, 0.8}})
+
+	vc := newMockVectorIndexClient()
+	wrapped := &interceptingMockVecClient{
+		mockVectorIndexClient: vc,
+		onSearch: func(_ context.Context, req *vecstorepb.SearchIndexRequest) (*vecstorepb.SearchIndexResponse, error) {
+			// Simulate historical physical tombstones from v1 still resident in v2's HNSW graph.
+			res := []*vecstorepb.SearchResultProto{
+				{ChunkId: "hist-dead-1", Score: 0.99},
+				{ChunkId: "hist-dead-2", Score: 0.98},
+				{ChunkId: "c-alive", Score: 0.20},
+			}
+			if int(req.GetTopK()) < len(res) {
+				res = res[:req.GetTopK()]
+			}
+			return &vecstorepb.SearchIndexResponse{Results: res}, nil
+		},
+	}
+
+	im := newTestManager(t, vc, ds, IndexManagerConfig{
+		LRUCapacity:               4,
+		LoadWaitTimeout:           5 * time.Second,
+		IndexDataDir:              t.TempDir(),
+		BruteForceMaxChunks:       1, // force Base+Delta path
+		DeltaSearchMaxChunks:      10,
+		MaterializeMinDeltaChunks: 5,
+	}, WithVersionParentGetter(func(_ context.Context, _ string, v int64) (int64, error) {
+		if v == 3 {
+			return 2, nil
+		}
+		return 0, nil
+	}))
+	im.vectorIndexClient = wrapped
+	defer func() { _ = im.Close() }()
+
+	if err := im.TriggerBuild(context.Background(), "kb-1", 2); err != nil {
+		t.Fatalf("TriggerBuild v2: %v", err)
+	}
+	waitIndexLoaded(t, im, "kb-1", 2)
+
+	results, answered, _, err := im.TrySearchWithWarmHint(context.Background(), "kb-1", 3, []float32{1.0, 0.0}, 2)
+	if err != nil || !answered {
+		t.Fatalf("v3: answered=%v err=%v", answered, err)
+	}
+	if len(results) != 2 || results[0].ChunkID != "c-new" || results[1].ChunkID != "c-alive" {
+		t.Fatalf("expected [c-new, c-alive] after filtering historical tombstones, got %+v", results)
+	}
+}
+
+// Regression test for PR #23 chained replacement finding (A -> B -> C):
+// if A is still running Drop cleanup, B is queued (waiting on A.done) and
+// superseded before starting, C must inherit A.done so C never races A's Drop.
+func TestTriggerBuildReplaceable_ChainedSupersedePreservesPrevDoneBarrier(t *testing.T) {
+	ds := newDocSource()
+	ds.addDoc(1, "d1", []string{"c1"}, map[string][]float32{"c1": {1.0, 0.0}})
+	ds.addDoc(2, "d1", []string{"c1"}, map[string][]float32{"c1": {1.0, 0.0}})
+	ds.addDoc(3, "d1", []string{"c1"}, map[string][]float32{"c1": {1.0, 0.0}})
+
+	aEnteredSave := make(chan struct{})
+	dropStarted := make(chan struct{})
+	releaseDrop := make(chan struct{})
+
+	var (
+		mu           sync.Mutex
+		v1BuildCount int
+		events       []string
+	)
+
+	vc := newMockVectorIndexClient()
+	wrapped := &interceptingMockVecClient{
+		mockVectorIndexClient: vc,
+		onBuild: func(_ context.Context, req *vecstorepb.BuildIndexRequest) error {
+			if req.GetVersionId() == 1 {
+				mu.Lock()
+				v1BuildCount++
+				events = append(events, fmt.Sprintf("build-%d", v1BuildCount))
+				mu.Unlock()
+			}
+			return nil
+		},
+		onSave: func(ctx context.Context, req *vecstorepb.SaveIndexRequest) error {
+			if req.GetVersionId() == 1 {
+				mu.Lock()
+				n := v1BuildCount
+				mu.Unlock()
+				if n == 1 {
+					close(aEnteredSave)
+					<-ctx.Done()
+					return ctx.Err()
+				}
+			}
+			return nil
+		},
+		onDrop: func(_ context.Context, req *vecstorepb.DropIndexRequest) error {
+			if req.GetVersionId() == 1 {
+				mu.Lock()
+				events = append(events, "drop-A-start")
+				mu.Unlock()
+				select {
+				case <-dropStarted:
+				default:
+					close(dropStarted)
+				}
+				<-releaseDrop
+				mu.Lock()
+				events = append(events, "drop-A-end")
+				mu.Unlock()
+			}
+			return nil
+		},
+	}
+
+	im := newTestManager(t, vc, ds, IndexManagerConfig{
+		LRUCapacity:      4,
+		LoadWaitTimeout:  5 * time.Second,
+		IndexDataDir:     t.TempDir(),
+		BuildConcurrency: 4,
+	})
+	im.vectorIndexClient = wrapped
+	defer func() { _ = im.Close() }()
+
+	// Build A (v1, replaceable) enters Save.
+	if err := im.TriggerBuildReplaceable(context.Background(), "kb-1", 1); err != nil {
+		t.Fatalf("TriggerBuildReplaceable v1 (A): %v", err)
+	}
+	<-aEnteredSave
+
+	// v2 supersedes A -> A enters blocked Drop.
+	if err := im.TriggerBuildReplaceable(context.Background(), "kb-1", 2); err != nil {
+		t.Fatalf("TriggerBuildReplaceable v2: %v", err)
+	}
+	<-dropStarted
+
+	// Build B (v1, replaceable) chains behind A.done (started=false while waiting).
+	if err := im.TriggerBuildReplaceable(context.Background(), "kb-1", 1); err != nil {
+		t.Fatalf("TriggerBuildReplaceable v1 (B): %v", err)
+	}
+	// v3 supersedes B before B starts.
+	if err := im.TriggerBuildReplaceable(context.Background(), "kb-1", 3); err != nil {
+		t.Fatalf("TriggerBuildReplaceable v3: %v", err)
+	}
+	// Build C (v1, non-replaceable) must inherit A.done from B.
+	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
+		t.Fatalf("TriggerBuild v1 (C): %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	mu.Lock()
+	if v1BuildCount != 1 {
+		t.Fatalf("build C started before build A's Drop finished! events=%v", events)
+	}
+	mu.Unlock()
+
+	close(releaseDrop)
+	waitIndexLoaded(t, im, "kb-1", 1)
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"build-1", "drop-A-start", "drop-A-end", "build-2"}
+	if len(events) != len(want) {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Fatalf("events = %v, want %v", events, want)
+		}
 	}
 }
 

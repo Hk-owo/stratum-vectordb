@@ -91,11 +91,13 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 		}
 		// Previous build for the exact same key was superseded: if it already
 		// started executing, chain this new build behind its done channel so
-		// their vecstore operations never overlap. If it never started, it will
-		// short-circuit on pickup without touching vecstore, avoiding any
-		// single-worker cross-priority deadlock.
+		// their vecstore operations never overlap. If it never started, inherit
+		// its own prevDone barrier (in case an even earlier build A is still
+		// finishing cleanup across an A -> B -> C replacement chain).
 		if existing.started {
 			prevDone = existing.done
+		} else {
+			prevDone = existing.prevDone
 		}
 	} else if im.loading[key] {
 		// A loadFromDisk is in progress for this key.
@@ -107,13 +109,14 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 		return fmt.Errorf("%w: %s: version %d index build circuit open until %s: %s",
 			stratumerrors.ErrVersionFailed, kbID, versionID, snap.RetryAfter.Format(time.RFC3339), snap.LastError)
 	}
-	supersededVersions := im.supersedeStaleReplaceableBuildsLocked(kbID, versionID)
+	supersededBuilds := im.supersedeStaleReplaceableBuildsLocked(kbID, versionID)
 	reqCtx, cancel := context.WithCancel(context.Background())
 	handle := &activeBuild{
 		gen:         im.buildGen[key],
 		ctx:         reqCtx,
 		cancel:      cancel,
 		replaceable: replaceable,
+		prevDone:    prevDone,
 		done:        make(chan struct{}),
 	}
 	if im.activeBuilds == nil {
@@ -123,15 +126,14 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 	im.loading[key] = true
 	im.mu.Unlock()
 
-	for _, oldV := range supersededVersions {
-		im.reportBuildCancelled(kbID, oldV)
+	for _, sb := range supersededBuilds {
+		im.reportBuildCancelledForHandle(kbID, sb.versionID, sb.handle)
 	}
 
-	// Reported with the lock released, and BEFORE the build is queued: the fact
-	// is "a build is on its way", and the queueing below is what could refuse
-	// it. A version already building is not an error — the early return above
-	// makes this a no-op on the state machine, which treats a repeat as idempotent.
-	im.reportBuildScheduled(kbID, versionID)
+	// Reported with im.mu released, serialized under buildStateMu and bound to
+	// handle so a concurrent supersede cannot interleave BuildCancelled ahead of
+	// BuildScheduled and leave BUILDING stranded.
+	im.reportBuildScheduledForHandle(kbID, versionID, handle)
 
 	// Queued, not spawned. The pool bounds how many builds run at once, and lets a
 	// build somebody is waiting for jump ahead of a reconcile sweep's backfill.

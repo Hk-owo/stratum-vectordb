@@ -282,6 +282,11 @@ type IndexManagerConfig struct {
 	// both the deduplicated chunk list and the chunk -> []docIdx inverted map
 	// are produced in one reverse pass and forwarded to VersionView.Warm.
 	MapChunksByDocs func(ctx context.Context, kbID string, docIDs []string) ([]string, map[string][]uint32, error)
+
+	// TargetChunkAlive optionally checks which candidate chunk IDs belong to
+	// versionID (typically backed by VersionView.LookupChunk). When nil,
+	// Base+Delta falls back to listing versionID's chunk set.
+	TargetChunkAlive func(ctx context.Context, kbID string, versionID int64, candidates []string) (map[string]struct{}, error)
 }
 
 // DefaultIndexServingReplicaMin is the default for IndexServingReplicaMin (§8.6(d)):
@@ -395,6 +400,11 @@ type IndexManagerImpl struct {
 	cond    *sync.Cond
 	loaded  map[indexKey]*loadedIndex
 	loading map[indexKey]bool // builds or loads currently in progress
+
+	// buildStateMu serializes BuildScheduled/BuildCancelled notifications bound
+	// to specific activeBuild handles so concurrent admission and superseding
+	// never interleave out of order on nodestate.Machine.
+	buildStateMu sync.Mutex
 
 	// installShards serialise InstallIndex per version (see install.go). They
 	// exist because one version can be shipped more than once, and two installs

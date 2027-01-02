@@ -38,8 +38,12 @@ const (
 	// Base+Delta-served version triggers an asynchronous checkpoint index build.
 	DefaultMaterializeMaxVersionSpan = 16
 
-	defaultDeltaCacheCapacity   = 256
-	defaultDeltaCacheMaxDeadSet = 4096
+	defaultDeltaCacheCapacity = 256
+
+	// vecstoreMaxSearchTopK matches vecstore/src/grpc_service.cpp's hard top_k
+	// ceiling so retry/fallback exhaustion checks never compare against a limit
+	// larger than vecstore can actually return.
+	vecstoreMaxSearchTopK = 4096
 )
 
 type deltaCacheKey struct {
@@ -50,11 +54,10 @@ type deltaCacheKey struct {
 
 type deltaCacheEntry struct {
 	// eligible is false when the version pair exceeds Base+Delta serving bounds.
-	// In that case deltaChunkIDs and deadSet are kept nil so oversized diffs
-	// never retain large string slices or maps in memory.
+	// In that case deltaChunkIDs is nil so oversized diffs never retain large
+	// string slices in memory.
 	eligible      bool
 	deltaChunkIDs []string
-	deadSet       map[string]struct{}
 	deadCount     int
 	baseTotal     int
 	targetTotal   int
@@ -208,7 +211,6 @@ func (im *IndexManagerImpl) computeOrLoadDelta(ctx context.Context, kbID string,
 
 	maxDelta := im.deltaSearchMaxChunks()
 	maxDeadRatio := im.deltaSearchMaxDeadRatio()
-	maxDeadSet := max(maxDelta*2, defaultDeltaCacheMaxDeadSet)
 
 	baseSet := make(map[string]struct{}, len(baseChunks))
 	for _, id := range baseChunks {
@@ -234,9 +236,9 @@ func (im *IndexManagerImpl) computeOrLoadDelta(ctx context.Context, kbID string,
 		}
 	}
 	deadRatio := float64(deadCount) / float64(max(len(baseChunks), 1))
-	if oversizedDelta || deadRatio > maxDeadRatio || deadCount > maxDeadSet {
+	if oversizedDelta || deadRatio > maxDeadRatio {
 		// Cache only a lightweight negative marker so oversized diffs do not
-		// pin large ChunkID slices or maps in memory.
+		// pin large ChunkID slices in memory.
 		entry := deltaCacheEntry{
 			eligible:    false,
 			deadCount:   deadCount,
@@ -247,20 +249,9 @@ func (im *IndexManagerImpl) computeOrLoadDelta(ctx context.Context, kbID string,
 		return entry, true, nil
 	}
 
-	var deadSet map[string]struct{}
-	if deadCount > 0 {
-		deadSet = make(map[string]struct{}, deadCount)
-		for _, id := range baseChunks {
-			if _, inTarget := targetSet[id]; !inTarget {
-				deadSet[id] = struct{}{}
-			}
-		}
-	}
-
 	entry := deltaCacheEntry{
 		eligible:      true,
 		deltaChunkIDs: delta,
-		deadSet:       deadSet,
 		deadCount:     deadCount,
 		baseTotal:     len(baseChunks),
 		targetTotal:   len(targetChunks),
@@ -269,23 +260,50 @@ func (im *IndexManagerImpl) computeOrLoadDelta(ctx context.Context, kbID string,
 	return entry, true, nil
 }
 
-func filterAliveBaseResults(baseResults []types.SearchResult, deadSet map[string]struct{}) []types.SearchResult {
-	if len(deadSet) == 0 || len(baseResults) == 0 {
-		return baseResults
+// filterBaseResultsForTarget keeps only base candidates that are members of
+// versionID's actual logical chunk set. Filtering by target membership (rather
+// than base\target difference alone) also eliminates historical physical
+// tombstones carried forward inside an append-reused HNSW base index.
+func (im *IndexManagerImpl) filterBaseResultsForTarget(
+	ctx context.Context, kbID string, versionID int64, baseResults []types.SearchResult,
+) ([]types.SearchResult, error) {
+	if len(baseResults) == 0 {
+		return baseResults, nil
+	}
+	var aliveSet map[string]struct{}
+	if im.cfg.TargetChunkAlive != nil {
+		candidates := make([]string, len(baseResults))
+		for i, r := range baseResults {
+			candidates[i] = r.ChunkID
+		}
+		var err error
+		aliveSet, err = im.cfg.TargetChunkAlive(ctx, kbID, versionID, candidates)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		targetChunks, err := im.listChunkIDs(ctx, kbID, versionID)
+		if err != nil {
+			return nil, err
+		}
+		aliveSet = make(map[string]struct{}, len(targetChunks))
+		for _, id := range targetChunks {
+			aliveSet[id] = struct{}{}
+		}
 	}
 	alive := make([]types.SearchResult, 0, len(baseResults))
 	for _, r := range baseResults {
-		if _, dead := deadSet[r.ChunkID]; !dead {
+		if _, ok := aliveSet[r.ChunkID]; ok {
 			alive = append(alive, r)
 		}
 	}
-	return alive
+	return alive, nil
 }
 
 // tryBaseDeltaSearch answers a query for an unmaterialized version by searching
 // the nearest local ancestor index (base) with oversampling for deleted chunks,
-// filtering out chunks deleted in versionID before merging, and combining with
-// exact scan results over the newly added delta chunks.
+// filtering candidates by target-version membership before merging, and
+// combining with exact scan results over the newly added delta chunks.
 //
 // It returns (results, answered, shouldWarm, err):
 //   - answered=true, shouldWarm=false: served within checkpoint thresholds;
@@ -331,7 +349,7 @@ func (im *IndexManagerImpl) tryBaseDeltaSearch(
 		}
 	}
 
-	baseTopK := topK
+	baseTopK := min(topK, vecstoreMaxSearchTopK)
 	if entry.deadCount > 0 {
 		surviving := 1.0 - deadRatio
 		if surviving < 0.25 {
@@ -341,7 +359,7 @@ func (im *IndexManagerImpl) tryBaseDeltaSearch(
 		if oversampled > baseTopK {
 			baseTopK = oversampled
 		}
-		maxCap := max(topK*4, 1000)
+		maxCap := min(max(topK*4, 1000), vecstoreMaxSearchTopK)
 		if baseTopK > maxCap {
 			baseTopK = maxCap
 		}
@@ -355,25 +373,39 @@ func (im *IndexManagerImpl) tryBaseDeltaSearch(
 		}
 		return nil, false, true, nil
 	}
-	aliveBase := filterAliveBaseResults(baseSearch.results, entry.deadSet)
+	aliveBase, filterErr := im.filterBaseResultsForTarget(ctx, kbID, versionID, baseSearch.results)
+	if filterErr != nil {
+		if ctx.Err() != nil {
+			return nil, true, false, ctx.Err()
+		}
+		return nil, false, true, nil
+	}
 
-	// If deletions clustered in the top-ranked region starved surviving base
-	// candidates, widen the base search once before merging.
+	// If deletions (either direct base->target deletions or historical HNSW
+	// tombstones carried in the base artifact) clustered in the top-ranked
+	// region and starved surviving base candidates, widen the base search once
+	// up to vecstore's hard limit before merging.
 	aliveTarget := min(topK, max(entry.baseTotal-entry.deadCount, 0))
-	if entry.deadCount > 0 && len(aliveBase) < aliveTarget && len(baseSearch.results) >= baseTopK {
-		retryCap := max(topK*16, 4000)
-		retryTopK := min(max(baseTopK*4, topK*8), retryCap)
+	if len(aliveBase) < aliveTarget && len(baseSearch.results) >= baseTopK {
+		retryTopK := min(max(baseTopK*4, topK*8), vecstoreMaxSearchTopK)
 		if retryTopK > baseTopK {
 			if retrySearch, retryErr := im.searchLoaded(ctx, baseKey, vector, retryTopK); retryErr == nil {
 				baseSearch = retrySearch
-				aliveBase = filterAliveBaseResults(baseSearch.results, entry.deadSet)
 				baseTopK = retryTopK
+				aliveBase, filterErr = im.filterBaseResultsForTarget(ctx, kbID, versionID, baseSearch.results)
+				if filterErr != nil {
+					if ctx.Err() != nil {
+						return nil, true, false, ctx.Err()
+					}
+					return nil, false, true, nil
+				}
 			} else if ctx.Err() != nil {
 				return nil, true, false, ctx.Err()
 			}
 		}
-		// Still starved after widening: if the version is small enough to scan
-		// directly, fall back to exact scan rather than returning truncated recall.
+		// Still starved after hitting the effective baseTopK ceiling: if the
+		// version is small enough to scan directly, fall back to exact scan
+		// rather than returning truncated recall.
 		if len(aliveBase) < aliveTarget && len(baseSearch.results) >= baseTopK && entry.targetTotal <= im.bruteForceMaxChunks() {
 			return nil, false, true, nil
 		}
@@ -391,7 +423,8 @@ func (im *IndexManagerImpl) tryBaseDeltaSearch(
 	}
 
 	// Both aliveBase and deltaResults contain only chunks alive in versionID, so
-	// deleted base chunks can never evict valid delta or surviving base hits.
+	// deleted base chunks (including historical HNSW tombstones) can never evict
+	// valid delta or surviving base hits.
 	merged := mergeSearchResults(aliveBase, deltaResults, topK)
 	shouldWarm := len(entry.deltaChunkIDs) >= im.materializeMinDeltaChunks() ||
 		deadRatio >= im.materializeMaxDeadRatio() ||

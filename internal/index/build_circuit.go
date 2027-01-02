@@ -12,13 +12,15 @@ import (
 // context so Discard, InstallIndex, and DeleteFilesByKB can supersede and
 // cancel a queued or in-flight build in one place.
 type activeBuild struct {
-	gen         uint64
-	ctx         context.Context
-	cancel      context.CancelFunc
-	replaceable bool
-	superseded  bool
-	started     bool
-	done        chan struct{}
+	gen            uint64
+	ctx            context.Context
+	cancel         context.CancelFunc
+	replaceable    bool
+	superseded     bool
+	started        bool
+	stateScheduled bool
+	prevDone       <-chan struct{}
+	done           chan struct{}
 }
 
 // BuildFailureSnapshot is a read-only copy of a version's local in-memory
@@ -133,19 +135,24 @@ func (im *IndexManagerImpl) supersedeBuildsByKBLocked(kbID string) {
 	}
 }
 
+type supersededBuild struct {
+	versionID int64
+	handle    *activeBuild
+}
+
 // supersedeStaleReplaceableBuildsLocked cancels and supersedes any queued or
 // in-flight replaceable builds for older versions of the same KB. Non-replaceable
 // builds (e.g. pinned historical queries or explicit RebuildIndex) are untouched.
-// Returns the superseded version IDs so the caller can report BuildCancelled
-// after releasing im.mu. Caller holds im.mu.
-func (im *IndexManagerImpl) supersedeStaleReplaceableBuildsLocked(kbID string, newerVersionID int64) []int64 {
-	var superseded []int64
+// Returns the superseded build handles so the caller can report BuildCancelled
+// bound to each specific handle after releasing im.mu. Caller holds im.mu.
+func (im *IndexManagerImpl) supersedeStaleReplaceableBuildsLocked(kbID string, newerVersionID int64) []supersededBuild {
+	var superseded []supersededBuild
 	for key, ab := range im.activeBuilds {
 		if key.kbID == kbID && key.versionID < newerVersionID && ab.replaceable && !ab.superseded {
 			im.advanceBuildGenLocked(key)
 			ab.superseded = true
 			ab.cancel()
-			superseded = append(superseded, key.versionID)
+			superseded = append(superseded, supersededBuild{versionID: key.versionID, handle: ab})
 		}
 	}
 	if len(superseded) > 0 && im.cond != nil {
