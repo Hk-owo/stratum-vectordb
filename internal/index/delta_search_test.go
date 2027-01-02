@@ -2,12 +2,15 @@ package index
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
 	vecstorepb "stratum/api/proto/vecstore"
+	"stratum/internal/nodestate"
 )
 
 func TestTrySearchWithWarmHint_BaseDeltaServesWithoutWarmBelowThreshold(t *testing.T) {
@@ -175,6 +178,275 @@ func TestTrySearchWithWarmHint_BaseDeltaOversamplesForDeletions(t *testing.T) {
 	}
 }
 
+// Migrated from Milvus/LanceDB adversarial high-churn deletion recall tests:
+// when the highest-scoring base chunks are all deleted in the target version,
+// they MUST be filtered out before merging/truncating so they never evict a
+// lower-scoring newly added delta chunk.
+func TestTrySearchWithWarmHint_AdversarialHighScoreDeletionsDoNotEvictDelta(t *testing.T) {
+	ds := newDocSource()
+	// v1 has 100 chunks: 10 deleted high-score chunks (dead-0..9) + 90 surviving low-score chunks.
+	deletedChunks := make([]string, 0, 10)
+	deletedVecs := make(map[string][]float32, 10)
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("dead-%02d", i)
+		deletedChunks = append(deletedChunks, id)
+		deletedVecs[id] = []float32{1.0, 0.0}
+	}
+	aliveChunks := make([]string, 0, 90)
+	aliveVecs := make(map[string][]float32, 90)
+	for i := 0; i < 90; i++ {
+		id := fmt.Sprintf("alive-%02d", i)
+		aliveChunks = append(aliveChunks, id)
+		aliveVecs[id] = []float32{0.1, 0.99}
+	}
+	ds.addDoc(1, "doc-deleted", deletedChunks, deletedVecs)
+	ds.addDoc(1, "doc-alive", aliveChunks, aliveVecs)
+
+	// v2 deletes doc-deleted (deadRatio = 10/100 = 0.10) and adds 1 valid delta chunk.
+	ds.addDoc(2, "doc-alive", aliveChunks, aliveVecs)
+	ds.addDoc(2, "doc-new", []string{"delta-new"}, map[string][]float32{"delta-new": {0.5, 0.866}})
+
+	vc := newMockVectorIndexClient()
+	wrapped := &interceptingMockVecClient{
+		mockVectorIndexClient: vc,
+		onSearch: func(_ context.Context, req *vecstorepb.SearchIndexRequest) (*vecstorepb.SearchIndexResponse, error) {
+			// Base index returns all 10 deleted high-score chunks first, followed by surviving chunks.
+			res := make([]*vecstorepb.SearchResultProto, 0, req.GetTopK())
+			for _, id := range deletedChunks {
+				if int32(len(res)) >= req.GetTopK() {
+					break
+				}
+				res = append(res, &vecstorepb.SearchResultProto{ChunkId: id, Score: 0.99})
+			}
+			for _, id := range aliveChunks {
+				if int32(len(res)) >= req.GetTopK() {
+					break
+				}
+				res = append(res, &vecstorepb.SearchResultProto{ChunkId: id, Score: 0.10})
+			}
+			return &vecstorepb.SearchIndexResponse{Results: res}, nil
+		},
+	}
+
+	im := newTestManager(t, vc, ds, IndexManagerConfig{
+		LRUCapacity:               4,
+		LoadWaitTimeout:           5 * time.Second,
+		IndexDataDir:              t.TempDir(),
+		BruteForceMaxChunks:       10, // force Base+Delta path
+		DeltaSearchMaxChunks:      100,
+		DeltaSearchMaxDeadRatio:   0.25,
+		MaterializeMinDeltaChunks: 50,
+		MaterializeMaxDeadRatio:   0.15,
+	}, WithVersionParentGetter(func(_ context.Context, _ string, v int64) (int64, error) {
+		if v == 2 {
+			return 1, nil
+		}
+		return 0, nil
+	}))
+	im.vectorIndexClient = wrapped
+	defer func() { _ = im.Close() }()
+
+	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
+		t.Fatalf("TriggerBuild v1: %v", err)
+	}
+	waitIndexLoaded(t, im, "kb-1", 1)
+
+	results, answered, _, err := im.TrySearchWithWarmHint(context.Background(), "kb-1", 2, []float32{1.0, 0.0}, 5)
+	if err != nil {
+		t.Fatalf("TrySearchWithWarmHint v2: %v", err)
+	}
+	if !answered {
+		t.Fatalf("expected v2 to be answered")
+	}
+	if len(results) != 5 {
+		t.Fatalf("expected 5 surviving results, got %d (%+v)", len(results), results)
+	}
+	if results[0].ChunkID != "delta-new" {
+		t.Fatalf("expected delta-new to rank first after filtering deleted base hits, got %+v", results)
+	}
+	for _, r := range results {
+		for _, dead := range deletedChunks {
+			if r.ChunkID == dead {
+				t.Fatalf("deleted base chunk %s leaked into Base+Delta results", dead)
+			}
+		}
+	}
+}
+
+// Migrated from LanceDB versioned mutation oracle tests: across a chain of
+// incremental additions and deletions, Base+Delta results must match the exact
+// brute-force oracle for every version with zero ghost (deleted) chunks.
+func TestTrySearchWithWarmHint_MultiVersionMutationOracle(t *testing.T) {
+	ds := newDocSource()
+	allVecs := make(map[string][]float32)
+	makeUnit := func(angle float64) []float32 {
+		return []float32{float32(math.Cos(angle)), float32(math.Sin(angle))}
+	}
+
+	// Build 20 base docs in v1.
+	activeDocs := make(map[string]string) // docID -> chunkID
+	for i := 0; i < 20; i++ {
+		docID := fmt.Sprintf("doc-%02d", i)
+		chunkID := fmt.Sprintf("chunk-%02d", i)
+		allVecs[chunkID] = makeUnit(float64(i) * 0.15)
+		activeDocs[docID] = chunkID
+		ds.addDoc(1, docID, []string{chunkID}, allVecs)
+	}
+
+	// Evolve v2..v8 with interleaved inserts and deletes.
+	for v := int64(2); v <= 8; v++ {
+		// Delete one older doc every even version (keeps deadRatio <= 20%).
+		if v%2 == 0 {
+			delete(activeDocs, fmt.Sprintf("doc-%02d", v))
+		}
+		// Add a new doc on every version.
+		docID := fmt.Sprintf("doc-v%d", v)
+		chunkID := fmt.Sprintf("chunk-v%d", v)
+		allVecs[chunkID] = makeUnit(0.05*float64(v) + 0.017)
+		activeDocs[docID] = chunkID
+		for d, c := range activeDocs {
+			ds.addDoc(v, d, []string{c}, allVecs)
+		}
+	}
+
+	queryVec := []float32{1.0, 0.0}
+	vc := newMockVectorIndexClient()
+	wrapped := &interceptingMockVecClient{
+		mockVectorIndexClient: vc,
+		onSearch: func(ctx context.Context, req *vecstorepb.SearchIndexRequest) (*vecstorepb.SearchIndexResponse, error) {
+			// Exact cosine search over v1's chunks to isolate Base+Delta merge correctness.
+			v1Chunks := make([]string, 0, 20)
+			for i := 0; i < 20; i++ {
+				v1Chunks = append(v1Chunks, fmt.Sprintf("chunk-%02d", i))
+			}
+			type item struct {
+				id    string
+				score float32
+			}
+			items := make([]item, 0, len(v1Chunks))
+			for _, id := range v1Chunks {
+				sc, _ := similarityScore("COSINE", req.GetVector(), allVecs[id])
+				items = append(items, item{id: id, score: sc})
+			}
+			// Simple descending sort.
+			for i := 0; i < len(items); i++ {
+				for j := i + 1; j < len(items); j++ {
+					if items[j].score > items[i].score || (items[j].score == items[i].score && items[j].id < items[i].id) {
+						items[i], items[j] = items[j], items[i]
+					}
+				}
+			}
+			limit := int(req.GetTopK())
+			if limit > len(items) {
+				limit = len(items)
+			}
+			out := make([]*vecstorepb.SearchResultProto, 0, limit)
+			for i := 0; i < limit; i++ {
+				out = append(out, &vecstorepb.SearchResultProto{ChunkId: items[i].id, Score: items[i].score})
+			}
+			return &vecstorepb.SearchIndexResponse{Results: out}, nil
+		},
+	}
+
+	im := newTestManager(t, vc, ds, IndexManagerConfig{
+		LRUCapacity:               4,
+		LoadWaitTimeout:           5 * time.Second,
+		IndexDataDir:              t.TempDir(),
+		BruteForceMaxChunks:       5,
+		DeltaSearchMaxChunks:      100,
+		DeltaSearchMaxDeadRatio:   0.25,
+		DeltaSearchMaxVersionSpan: 16,
+		MaterializeMinDeltaChunks: 50,
+		MaterializeMaxVersionSpan: 16,
+	}, WithVersionParentGetter(func(_ context.Context, _ string, v int64) (int64, error) {
+		if v > 1 {
+			return v - 1, nil
+		}
+		return 0, nil
+	}))
+	im.vectorIndexClient = wrapped
+	defer func() { _ = im.Close() }()
+
+	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
+		t.Fatalf("TriggerBuild v1: %v", err)
+	}
+	waitIndexLoaded(t, im, "kb-1", 1)
+
+	for v := int64(2); v <= 8; v++ {
+		got, answered, _, err := im.TrySearchWithWarmHint(context.Background(), "kb-1", v, queryVec, 5)
+		if err != nil || !answered {
+			t.Fatalf("v%d: answered=%v err=%v", v, answered, err)
+		}
+		chunks, err := im.listChunkIDs(context.Background(), "kb-1", v)
+		if err != nil {
+			t.Fatalf("listChunkIDs v%d: %v", v, err)
+		}
+		oracle, err := im.bruteForceSearch(context.Background(), "kb-1", v, chunks, queryVec, 5)
+		if err != nil {
+			t.Fatalf("oracle v%d: %v", v, err)
+		}
+		if len(got) != len(oracle) {
+			t.Fatalf("v%d: got %d results, oracle has %d", v, len(got), len(oracle))
+		}
+		for i := range oracle {
+			if got[i].ChunkID != oracle[i].ChunkID {
+				t.Fatalf("v%d rank %d: got %s (%.4f), want oracle %s (%.4f)",
+					v, i, got[i].ChunkID, got[i].Score, oracle[i].ChunkID, oracle[i].Score)
+			}
+		}
+	}
+}
+
+func TestDeltaCache_OversizedDiffDoesNotRetainChunkSlices(t *testing.T) {
+	ds := newDocSource()
+	ds.addDoc(1, "d1", []string{"c1"}, map[string][]float32{"c1": {1.0, 0.0}})
+	newChunks := make([]string, 0, 10)
+	vecs := map[string][]float32{"c1": {1.0, 0.0}}
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("new-%d", i)
+		newChunks = append(newChunks, id)
+		vecs[id] = []float32{1.0, 0.0}
+	}
+	ds.addDoc(2, "d1", []string{"c1"}, vecs)
+	ds.addDoc(2, "d2", newChunks, vecs)
+
+	vc := newMockVectorIndexClient()
+	im := newTestManager(t, vc, ds, IndexManagerConfig{
+		LRUCapacity:          4,
+		LoadWaitTimeout:      5 * time.Second,
+		IndexDataDir:         t.TempDir(),
+		BruteForceMaxChunks:  1,
+		DeltaSearchMaxChunks: 3, // v2 has 10 new chunks > 3
+	}, WithVersionParentGetter(func(_ context.Context, _ string, v int64) (int64, error) {
+		if v == 2 {
+			return 1, nil
+		}
+		return 0, nil
+	}))
+	defer func() { _ = im.Close() }()
+
+	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
+		t.Fatalf("TriggerBuild v1: %v", err)
+	}
+	waitIndexLoaded(t, im, "kb-1", 1)
+
+	_, answered, _, err := im.TrySearchWithWarmHint(context.Background(), "kb-1", 2, []float32{1.0, 0.0}, 2)
+	if err != nil || answered {
+		t.Fatalf("expected oversized delta to decline Base+Delta (answered=false, err=nil), got answered=%v err=%v", answered, err)
+	}
+	cached, ok := im.getDeltaCache(deltaCacheKey{kbID: "kb-1", baseVersionID: 1, targetVersionID: 2})
+	if !ok {
+		t.Fatalf("expected negative cache entry for oversized diff")
+	}
+	if cached.eligible {
+		t.Fatalf("expected cached.eligible=false for oversized diff")
+	}
+	if len(cached.deltaChunkIDs) != 0 || len(cached.deadSet) != 0 {
+		t.Fatalf("oversized negative cache must not retain chunk slices/maps, got delta=%d dead=%d",
+			len(cached.deltaChunkIDs), len(cached.deadSet))
+	}
+}
+
 func TestAppendBase_MultiHopAncestorReuse(t *testing.T) {
 	ds := newDocSource()
 	ds.addDoc(1, "d1", []string{"c1", "c2"}, map[string][]float32{"c1": {1.0, 0.0}, "c2": {1.0, 0.0}})
@@ -197,7 +469,6 @@ func TestAppendBase_MultiHopAncestorReuse(t *testing.T) {
 	}))
 	defer func() { _ = im.Close() }()
 
-	// Build only v1 and persist its files; v2 is intentionally skipped (never materialized).
 	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
 		t.Fatalf("TriggerBuild v1: %v", err)
 	}
@@ -208,7 +479,6 @@ func TestAppendBase_MultiHopAncestorReuse(t *testing.T) {
 	vc.loadForAppendBaseNtotal = 2
 	vc.mu.Unlock()
 
-	// Building v3 should walk past unmaterialized v2 and append onto v1.
 	if err := im.TriggerBuild(context.Background(), "kb-1", 3); err != nil {
 		t.Fatalf("TriggerBuild v3: %v", err)
 	}
@@ -225,55 +495,73 @@ func TestAppendBase_MultiHopAncestorReuse(t *testing.T) {
 	}
 }
 
-func TestBuildPool_CoalescesStaleReplaceableBuilds(t *testing.T) {
-	gate := make(chan struct{})
-	started := make(chan int64, 10)
-	var (
-		mu       sync.Mutex
-		executed []int64
-	)
-	pool := newBuildPool(1, func(r buildRequest) {
-		started <- r.versionID
-		if r.versionID == 100 {
-			<-gate
-		}
-		mu.Lock()
-		executed = append(executed, r.versionID)
-		mu.Unlock()
-	}, nil)
+// Regression test for PR #23 Major bug: a queued replaceable build upgraded to
+// non-replaceable via TriggerBuild (e.g. WarmupVersion or pinned query) MUST
+// survive when a newer version is submitted and complete cleanly.
+func TestTriggerBuildReplaceable_UpgradedQueuedBuildIsNotDroppedByNewerVersion(t *testing.T) {
+	ds := newDocSource()
+	ds.addDoc(100, "d0", []string{"c0"}, map[string][]float32{"c0": {1.0, 0.0}})
+	ds.addDoc(1, "d1", []string{"c1"}, map[string][]float32{"c1": {1.0, 0.0}})
+	ds.addDoc(2, "d1", []string{"c1"}, map[string][]float32{"c1": {1.0, 0.0}})
+	ds.addDoc(2, "d2", []string{"c2"}, map[string][]float32{"c2": {0.0, 1.0}})
 
-	// Block the single worker with an unrelated KB build.
-	pool.Submit(buildRequest{kbID: "kb-other", versionID: 100, priority: BuildPriorityInteractive})
-	<-started
+	blockerEntered := make(chan struct{})
+	releaseBlocker := make(chan struct{})
 
-	// Queue replaceable v2, non-replaceable pinned v1, replaceable v3, replaceable v4 for kb-1.
-	pool.Submit(buildRequest{kbID: "kb-1", versionID: 2, priority: BuildPriorityInteractive, replaceable: true})
-	pool.Submit(buildRequest{kbID: "kb-1", versionID: 1, priority: BuildPriorityInteractive, replaceable: false})
-	pool.Submit(buildRequest{kbID: "kb-1", versionID: 3, priority: BuildPriorityInteractive, replaceable: true})
-	pool.Submit(buildRequest{kbID: "kb-1", versionID: 4, priority: BuildPriorityInteractive, replaceable: true})
-
-	close(gate)
-	pool.Close()
-
-	mu.Lock()
-	defer mu.Unlock()
-	// v2 and v3 must be pruned; pinned v1 and latest v4 must run.
-	want := []int64{100, 1, 4}
-	if len(executed) != len(want) {
-		t.Fatalf("executed = %v, want %v", executed, want)
+	vc := newMockVectorIndexClient()
+	wrapped := &interceptingMockVecClient{
+		mockVectorIndexClient: vc,
+		onBuild: func(_ context.Context, req *vecstorepb.BuildIndexRequest) error {
+			if req.GetKbId() == "kb-other" {
+				close(blockerEntered)
+				<-releaseBlocker
+			}
+			return nil
+		},
 	}
-	for i := range want {
-		if executed[i] != want[i] {
-			t.Fatalf("executed = %v, want %v", executed, want)
-		}
+
+	im := newTestManager(t, vc, ds, IndexManagerConfig{
+		LRUCapacity:      4,
+		LoadWaitTimeout:  5 * time.Second,
+		IndexDataDir:     t.TempDir(),
+		BuildConcurrency: 1, // single worker so v1 stays queued while upgraded
+	})
+	im.vectorIndexClient = wrapped
+	defer func() { _ = im.Close() }()
+
+	// Occupy the single worker with an unrelated KB.
+	if err := im.TriggerBuild(context.Background(), "kb-other", 100); err != nil {
+		t.Fatalf("TriggerBuild blocker: %v", err)
 	}
+	<-blockerEntered
+
+	// 1. Queue v1 as replaceable.
+	if err := im.TriggerBuildReplaceable(context.Background(), "kb-1", 1); err != nil {
+		t.Fatalf("TriggerBuildReplaceable v1: %v", err)
+	}
+	// 2. Upgrade queued v1 to non-replaceable via regular TriggerBuild.
+	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
+		t.Fatalf("TriggerBuild upgrade v1: %v", err)
+	}
+	// 3. Submit newer v2 as replaceable — must NOT cancel or drop upgraded v1.
+	if err := im.TriggerBuildReplaceable(context.Background(), "kb-1", 2); err != nil {
+		t.Fatalf("TriggerBuildReplaceable v2: %v", err)
+	}
+
+	close(releaseBlocker)
+	waitIndexLoaded(t, im, "kb-1", 1)
+	waitIndexLoaded(t, im, "kb-1", 2)
 }
 
-func TestTriggerBuildReplaceable_SupersedesOlderInFlightBuild(t *testing.T) {
+func TestTriggerBuildReplaceable_SupersedesOlderInFlightBuildAndClearsNodeState(t *testing.T) {
 	ds := newDocSource()
 	ds.addDoc(1, "d1", []string{"c1"}, map[string][]float32{"c1": {1.0, 0.0}})
 	ds.addDoc(2, "d1", []string{"c1"}, map[string][]float32{"c1": {1.0, 0.0}})
 	ds.addDoc(2, "d2", []string{"c2"}, map[string][]float32{"c2": {0.0, 1.0}})
+
+	ns := nodestate.New(nodestate.Options{})
+	_ = ns.DataLanded("kb-1", 1)
+	_ = ns.DataLanded("kb-1", 2)
 
 	v1Entered := make(chan struct{})
 	v1Cancelled := make(chan struct{})
@@ -297,6 +585,7 @@ func TestTriggerBuildReplaceable_SupersedesOlderInFlightBuild(t *testing.T) {
 		LoadWaitTimeout:  5 * time.Second,
 		IndexDataDir:     t.TempDir(),
 		BuildConcurrency: 2,
+		BuildState:       ns,
 	})
 	im.vectorIndexClient = wrapped
 	defer func() { _ = im.Close() }()
@@ -306,7 +595,6 @@ func TestTriggerBuildReplaceable_SupersedesOlderInFlightBuild(t *testing.T) {
 	}
 	<-v1Entered
 
-	// Scheduling v2 should cancel in-flight replaceable v1 and build v2 cleanly.
 	if err := im.TriggerBuildReplaceable(context.Background(), "kb-1", 2); err != nil {
 		t.Fatalf("TriggerBuildReplaceable v2: %v", err)
 	}
@@ -318,14 +606,133 @@ func TestTriggerBuildReplaceable_SupersedesOlderInFlightBuild(t *testing.T) {
 	}
 
 	waitIndexLoaded(t, im, "kb-1", 2)
-	if im.Resident("kb-1", 1) {
-		t.Fatalf("superseded v1 must not remain resident")
+	if st := ns.VersionState("kb-1", 1); st != nodestate.VersionDataPresent {
+		t.Fatalf("superseded v1 nodestate = %s, want DATA_PRESENT (must not remain stuck in BUILDING)", st)
+	}
+	if _, open := im.BuildCircuitOpen("kb-1", 1); open {
+		t.Fatalf("superseded v1 must not trip the build failure circuit breaker")
+	}
+}
+
+// Regression test for PR #23 stability finding: if a superseded build is still
+// running abortRewrite/Drop cleanup, a fresh build for the exact same (kb, v)
+// must wait for the old cleanup to finish before calling Build on vecstore.
+func TestTriggerBuildReplaceable_SameKeyRebuildSerializesBehindSupersededDrop(t *testing.T) {
+	ds := newDocSource()
+	ds.addDoc(1, "d1", []string{"c1"}, map[string][]float32{"c1": {1.0, 0.0}})
+	ds.addDoc(2, "d1", []string{"c1"}, map[string][]float32{"c1": {1.0, 0.0}})
+	ds.addDoc(2, "d2", []string{"c2"}, map[string][]float32{"c2": {0.0, 1.0}})
+
+	v1EnteredSave := make(chan struct{})
+	dropStarted := make(chan struct{})
+	releaseDrop := make(chan struct{})
+
+	var (
+		mu           sync.Mutex
+		v1BuildCount int
+		events       []string
+	)
+
+	vc := newMockVectorIndexClient()
+	wrapped := &interceptingMockVecClient{
+		mockVectorIndexClient: vc,
+		onBuild: func(_ context.Context, req *vecstorepb.BuildIndexRequest) error {
+			if req.GetVersionId() == 1 {
+				mu.Lock()
+				v1BuildCount++
+				n := v1BuildCount
+				events = append(events, fmt.Sprintf("build-%d", n))
+				mu.Unlock()
+			}
+			return nil
+		},
+		onSave: func(ctx context.Context, req *vecstorepb.SaveIndexRequest) error {
+			if req.GetVersionId() == 1 {
+				mu.Lock()
+				n := v1BuildCount
+				mu.Unlock()
+				if n == 1 {
+					close(v1EnteredSave)
+					<-ctx.Done()
+					return ctx.Err()
+				}
+			}
+			return nil
+		},
+		onDrop: func(_ context.Context, req *vecstorepb.DropIndexRequest) error {
+			if req.GetVersionId() == 1 {
+				mu.Lock()
+				events = append(events, "drop-1-start")
+				mu.Unlock()
+				select {
+				case <-dropStarted:
+				default:
+					close(dropStarted)
+				}
+				<-releaseDrop
+				mu.Lock()
+				events = append(events, "drop-1-end")
+				mu.Unlock()
+			}
+			return nil
+		},
+	}
+
+	im := newTestManager(t, vc, ds, IndexManagerConfig{
+		LRUCapacity:      4,
+		LoadWaitTimeout:  5 * time.Second,
+		IndexDataDir:     t.TempDir(),
+		BuildConcurrency: 3,
+	})
+	im.vectorIndexClient = wrapped
+	defer func() { _ = im.Close() }()
+
+	if err := im.TriggerBuildReplaceable(context.Background(), "kb-1", 1); err != nil {
+		t.Fatalf("TriggerBuildReplaceable v1: %v", err)
+	}
+	<-v1EnteredSave
+
+	// Supersede v1 with v2 -> triggers abortRewrite/Drop for v1.
+	if err := im.TriggerBuildReplaceable(context.Background(), "kb-1", 2); err != nil {
+		t.Fatalf("TriggerBuildReplaceable v2: %v", err)
+	}
+	<-dropStarted
+
+	// Immediately schedule a fresh non-replaceable build for v1 while old Drop is blocked.
+	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
+		t.Fatalf("TriggerBuild v1 rebuild: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	// New build-2 must NOT have started before drop-1 finishes.
+	mu.Lock()
+	if v1BuildCount != 1 {
+		t.Fatalf("v1 build-2 started before superseded drop-1 finished! events=%v", events)
+	}
+	mu.Unlock()
+
+	close(releaseDrop)
+	waitIndexLoaded(t, im, "kb-1", 1)
+	waitIndexLoaded(t, im, "kb-1", 2)
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"build-1", "drop-1-start", "drop-1-end", "build-2"}
+	if len(events) != len(want) {
+		t.Fatalf("event order = %v, want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Fatalf("event order = %v, want %v", events, want)
+		}
 	}
 }
 
 type interceptingMockVecClient struct {
 	*mockVectorIndexClient
 	onBuild  func(ctx context.Context, req *vecstorepb.BuildIndexRequest) error
+	onSave   func(ctx context.Context, req *vecstorepb.SaveIndexRequest) error
+	onDrop   func(ctx context.Context, req *vecstorepb.DropIndexRequest) error
 	onSearch func(ctx context.Context, req *vecstorepb.SearchIndexRequest) (*vecstorepb.SearchIndexResponse, error)
 }
 
@@ -336,6 +743,24 @@ func (c *interceptingMockVecClient) Build(ctx context.Context, req *vecstorepb.B
 		}
 	}
 	return c.mockVectorIndexClient.Build(ctx, req, opts...)
+}
+
+func (c *interceptingMockVecClient) Save(ctx context.Context, req *vecstorepb.SaveIndexRequest, opts ...grpc.CallOption) (*vecstorepb.SaveIndexResponse, error) {
+	if c.onSave != nil {
+		if err := c.onSave(ctx, req); err != nil {
+			return nil, err
+		}
+	}
+	return c.mockVectorIndexClient.Save(ctx, req, opts...)
+}
+
+func (c *interceptingMockVecClient) Drop(ctx context.Context, req *vecstorepb.DropIndexRequest, opts ...grpc.CallOption) (*vecstorepb.DropIndexResponse, error) {
+	if c.onDrop != nil {
+		if err := c.onDrop(ctx, req); err != nil {
+			return nil, err
+		}
+	}
+	return c.mockVectorIndexClient.Drop(ctx, req, opts...)
 }
 
 func (c *interceptingMockVecClient) Search(ctx context.Context, req *vecstorepb.SearchIndexRequest, opts ...grpc.CallOption) (*vecstorepb.SearchIndexResponse, error) {

@@ -80,27 +80,41 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 		im.mu.Unlock()
 		return fmt.Errorf("index: trigger build %s/%d: %w", kbID, versionID, stratumerrors.ErrVersionNotFound)
 	}
-	if im.loading[key] {
-		if !replaceable {
-			if ab, ok := im.activeBuilds[key]; ok {
-				ab.replaceable = false
+	var prevDone <-chan struct{}
+	if existing, ok := im.activeBuilds[key]; ok {
+		if !existing.superseded {
+			if !replaceable {
+				existing.replaceable = false
 			}
+			im.mu.Unlock()
+			return nil // build already in progress
 		}
+		// Previous build for the exact same key was superseded: if it already
+		// started executing, chain this new build behind its done channel so
+		// their vecstore operations never overlap. If it never started, it will
+		// short-circuit on pickup without touching vecstore, avoiding any
+		// single-worker cross-priority deadlock.
+		if existing.started {
+			prevDone = existing.done
+		}
+	} else if im.loading[key] {
+		// A loadFromDisk is in progress for this key.
 		im.mu.Unlock()
-		return nil // build already in progress
+		return nil
 	}
 	if snap, open := im.buildCircuitOpenLocked(key, time.Now()); open {
 		im.mu.Unlock()
 		return fmt.Errorf("%w: %s: version %d index build circuit open until %s: %s",
 			stratumerrors.ErrVersionFailed, kbID, versionID, snap.RetryAfter.Format(time.RFC3339), snap.LastError)
 	}
-	im.supersedeStaleReplaceableBuildsLocked(kbID, versionID)
+	supersededVersions := im.supersedeStaleReplaceableBuildsLocked(kbID, versionID)
 	reqCtx, cancel := context.WithCancel(context.Background())
 	handle := &activeBuild{
 		gen:         im.buildGen[key],
 		ctx:         reqCtx,
 		cancel:      cancel,
 		replaceable: replaceable,
+		done:        make(chan struct{}),
 	}
 	if im.activeBuilds == nil {
 		im.activeBuilds = make(map[indexKey]*activeBuild)
@@ -108,6 +122,10 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 	im.activeBuilds[key] = handle
 	im.loading[key] = true
 	im.mu.Unlock()
+
+	for _, oldV := range supersededVersions {
+		im.reportBuildCancelled(kbID, oldV)
+	}
 
 	// Reported with the lock released, and BEFORE the build is queued: the fact
 	// is "a build is on its way", and the queueing below is what could refuse
@@ -118,13 +136,13 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 	// Queued, not spawned. The pool bounds how many builds run at once, and lets a
 	// build somebody is waiting for jump ahead of a reconcile sweep's backfill.
 	if !im.submitBuild(buildRequest{
-		kbID:        kbID,
-		versionID:   versionID,
-		graphFree:   graphFree,
-		priority:    priority,
-		replaceable: replaceable,
-		handle:      handle,
-		enqueuedAt:  time.Now(),
+		kbID:       kbID,
+		versionID:  versionID,
+		graphFree:  graphFree,
+		priority:   priority,
+		handle:     handle,
+		prevDone:   prevDone,
+		enqueuedAt: time.Now(),
 	}) {
 		// The pool is shut down and will never run this. Clear the in-progress marker
 		// so the state stays truthful — a version that is NOT being built must not
@@ -137,6 +155,7 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 		}
 		im.mu.Unlock()
 		cancel()
+		close(handle.done)
 		// The state machine needs the same correction, and it is exactly the case a
 		// callback-based report would miss: no build ever ran, so no completion
 		// callback will fire, and the version would read BUILDING forever.
@@ -177,6 +196,7 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 		}
 	}
 	if req.handle != nil {
+		defer close(req.handle.done)
 		defer req.handle.cancel()
 	}
 
@@ -198,12 +218,19 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 		defer stop()
 	}
 
+	if req.prevDone != nil {
+		select {
+		case <-req.prevDone:
+		case <-buildCtx.Done():
+		}
+	}
+
 	im.mu.Lock()
 	startGen := im.buildGen[key]
 	if req.handle != nil {
 		startGen = req.handle.gen
 	}
-	if im.deletedVersions[key] || im.deletedKBs[kbID] || im.buildGen[key] != startGen || buildCtx.Err() != nil {
+	if im.deletedVersions[key] || im.deletedKBs[kbID] || im.buildGen[key] != startGen || buildCtx.Err() != nil || (req.handle != nil && req.handle.superseded) {
 		clearActiveLocked()
 		im.cond.Broadcast()
 		im.mu.Unlock()
@@ -211,6 +238,9 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 			hook(kbID, versionID)
 		}
 		return
+	}
+	if req.handle != nil {
+		req.handle.started = true
 	}
 	im.mu.Unlock()
 

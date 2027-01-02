@@ -38,7 +38,8 @@ const (
 	// Base+Delta-served version triggers an asynchronous checkpoint index build.
 	DefaultMaterializeMaxVersionSpan = 16
 
-	defaultDeltaCacheCapacity = 256
+	defaultDeltaCacheCapacity   = 256
+	defaultDeltaCacheMaxDeadSet = 4096
 )
 
 type deltaCacheKey struct {
@@ -48,7 +49,12 @@ type deltaCacheKey struct {
 }
 
 type deltaCacheEntry struct {
+	// eligible is false when the version pair exceeds Base+Delta serving bounds.
+	// In that case deltaChunkIDs and deadSet are kept nil so oversized diffs
+	// never retain large string slices or maps in memory.
+	eligible      bool
 	deltaChunkIDs []string
+	deadSet       map[string]struct{}
 	deadCount     int
 	baseTotal     int
 	targetTotal   int
@@ -200,16 +206,25 @@ func (im *IndexManagerImpl) computeOrLoadDelta(ctx context.Context, kbID string,
 		return deltaCacheEntry{}, false, nil
 	}
 
+	maxDelta := im.deltaSearchMaxChunks()
+	maxDeadRatio := im.deltaSearchMaxDeadRatio()
+	maxDeadSet := max(maxDelta*2, defaultDeltaCacheMaxDeadSet)
+
 	baseSet := make(map[string]struct{}, len(baseChunks))
 	for _, id := range baseChunks {
 		baseSet[id] = struct{}{}
 	}
 	targetSet := make(map[string]struct{}, len(targetChunks))
 	delta := make([]string, 0)
+	oversizedDelta := false
 	for _, id := range targetChunks {
 		targetSet[id] = struct{}{}
 		if _, inBase := baseSet[id]; !inBase {
-			delta = append(delta, id)
+			if len(delta) < maxDelta {
+				delta = append(delta, id)
+			} else {
+				oversizedDelta = true
+			}
 		}
 	}
 	deadCount := 0
@@ -218,9 +233,34 @@ func (im *IndexManagerImpl) computeOrLoadDelta(ctx context.Context, kbID string,
 			deadCount++
 		}
 	}
+	deadRatio := float64(deadCount) / float64(max(len(baseChunks), 1))
+	if oversizedDelta || deadRatio > maxDeadRatio || deadCount > maxDeadSet {
+		// Cache only a lightweight negative marker so oversized diffs do not
+		// pin large ChunkID slices or maps in memory.
+		entry := deltaCacheEntry{
+			eligible:    false,
+			deadCount:   deadCount,
+			baseTotal:   len(baseChunks),
+			targetTotal: len(targetChunks),
+		}
+		im.putDeltaCache(cacheKey, entry)
+		return entry, true, nil
+	}
+
+	var deadSet map[string]struct{}
+	if deadCount > 0 {
+		deadSet = make(map[string]struct{}, deadCount)
+		for _, id := range baseChunks {
+			if _, inTarget := targetSet[id]; !inTarget {
+				deadSet[id] = struct{}{}
+			}
+		}
+	}
 
 	entry := deltaCacheEntry{
+		eligible:      true,
 		deltaChunkIDs: delta,
+		deadSet:       deadSet,
 		deadCount:     deadCount,
 		baseTotal:     len(baseChunks),
 		targetTotal:   len(targetChunks),
@@ -229,9 +269,23 @@ func (im *IndexManagerImpl) computeOrLoadDelta(ctx context.Context, kbID string,
 	return entry, true, nil
 }
 
+func filterAliveBaseResults(baseResults []types.SearchResult, deadSet map[string]struct{}) []types.SearchResult {
+	if len(deadSet) == 0 || len(baseResults) == 0 {
+		return baseResults
+	}
+	alive := make([]types.SearchResult, 0, len(baseResults))
+	for _, r := range baseResults {
+		if _, dead := deadSet[r.ChunkID]; !dead {
+			alive = append(alive, r)
+		}
+	}
+	return alive
+}
+
 // tryBaseDeltaSearch answers a query for an unmaterialized version by searching
-// the nearest local ancestor index (base) with oversampling for deleted chunks
-// and merging exact scan results over the newly added delta chunks.
+// the nearest local ancestor index (base) with oversampling for deleted chunks,
+// filtering out chunks deleted in versionID before merging, and combining with
+// exact scan results over the newly added delta chunks.
 //
 // It returns (results, answered, shouldWarm, err):
 //   - answered=true, shouldWarm=false: served within checkpoint thresholds;
@@ -240,7 +294,8 @@ func (im *IndexManagerImpl) computeOrLoadDelta(ctx context.Context, kbID string,
 //     but thresholds were reached so caller should asynchronously materialize a
 //     new checkpoint index for versionID.
 //   - answered=false: no usable base or delta exceeded DeltaSearchMaxChunks /
-//     DeltaSearchMaxDeadRatio; caller falls back to brute-force or pending build.
+//     DeltaSearchMaxDeadRatio (or deletions starved base recall on a scannable
+//     version); caller falls back to brute-force or pending build.
 func (im *IndexManagerImpl) tryBaseDeltaSearch(
 	ctx context.Context, kbID string, versionID int64, vector []float32, topK int,
 ) ([]types.SearchResult, bool, bool, error) {
@@ -261,7 +316,7 @@ func (im *IndexManagerImpl) tryBaseDeltaSearch(
 	}
 
 	entry, ok, err := im.computeOrLoadDelta(ctx, kbID, baseID, versionID)
-	if err != nil || !ok {
+	if err != nil || !ok || !entry.eligible {
 		return nil, false, true, nil
 	}
 
@@ -292,12 +347,36 @@ func (im *IndexManagerImpl) tryBaseDeltaSearch(
 		}
 	}
 
-	baseSearch, err := im.searchLoaded(ctx, indexKey{kbID, baseID}, vector, baseTopK)
+	baseKey := indexKey{kbID, baseID}
+	baseSearch, err := im.searchLoaded(ctx, baseKey, vector, baseTopK)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, true, false, ctx.Err()
 		}
 		return nil, false, true, nil
+	}
+	aliveBase := filterAliveBaseResults(baseSearch.results, entry.deadSet)
+
+	// If deletions clustered in the top-ranked region starved surviving base
+	// candidates, widen the base search once before merging.
+	aliveTarget := min(topK, max(entry.baseTotal-entry.deadCount, 0))
+	if entry.deadCount > 0 && len(aliveBase) < aliveTarget && len(baseSearch.results) >= baseTopK {
+		retryCap := max(topK*16, 4000)
+		retryTopK := min(max(baseTopK*4, topK*8), retryCap)
+		if retryTopK > baseTopK {
+			if retrySearch, retryErr := im.searchLoaded(ctx, baseKey, vector, retryTopK); retryErr == nil {
+				baseSearch = retrySearch
+				aliveBase = filterAliveBaseResults(baseSearch.results, entry.deadSet)
+				baseTopK = retryTopK
+			} else if ctx.Err() != nil {
+				return nil, true, false, ctx.Err()
+			}
+		}
+		// Still starved after widening: if the version is small enough to scan
+		// directly, fall back to exact scan rather than returning truncated recall.
+		if len(aliveBase) < aliveTarget && len(baseSearch.results) >= baseTopK && entry.targetTotal <= im.bruteForceMaxChunks() {
+			return nil, false, true, nil
+		}
 	}
 
 	var deltaResults []types.SearchResult
@@ -311,7 +390,9 @@ func (im *IndexManagerImpl) tryBaseDeltaSearch(
 		}
 	}
 
-	merged := mergeSearchResults(baseSearch.results, deltaResults, baseTopK)
+	// Both aliveBase and deltaResults contain only chunks alive in versionID, so
+	// deleted base chunks can never evict valid delta or surviving base hits.
+	merged := mergeSearchResults(aliveBase, deltaResults, topK)
 	shouldWarm := len(entry.deltaChunkIDs) >= im.materializeMinDeltaChunks() ||
 		deadRatio >= im.materializeMaxDeadRatio() ||
 		hops >= im.materializeMaxVersionSpan()

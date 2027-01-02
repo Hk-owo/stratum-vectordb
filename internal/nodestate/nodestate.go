@@ -245,11 +245,13 @@ func (s VersionState) String() string {
 //   - READY -> DATA_PRESENT is the retention policy dropping an artifact, or
 //     the on-disk index being lost (a replaced vecstore data directory). The
 //     version stays queryable in the sense that it can be rebuilt on demand.
+//   - BUILDING -> DATA_PRESENT is a replaceable build superseded by a newer
+//     version before completion: nothing failed and the version stays buildable.
 //   - BUILD_FAILED -> BUILDING is a retry.
 var versionTransitions = map[VersionState][]VersionState{
 	VersionAbsent:      {VersionDataPresent},
 	VersionDataPresent: {VersionBuilding},
-	VersionBuilding:    {VersionReady, VersionBuildFailed},
+	VersionBuilding:    {VersionReady, VersionBuildFailed, VersionDataPresent},
 	VersionReady:       {VersionDataPresent},
 	VersionBuildFailed: {VersionBuilding},
 }

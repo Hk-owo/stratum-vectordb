@@ -45,6 +45,24 @@ func (im *IndexManagerImpl) reportBuildFailed(kbID string, versionID int64, deta
 	}
 }
 
+type buildCancelRecorder interface {
+	BuildCancelled(kbID string, versionID int64) error
+}
+
+func (im *IndexManagerImpl) reportBuildCancelled(kbID string, versionID int64) {
+	if im.cfg.BuildState == nil {
+		return
+	}
+	rec, ok := im.cfg.BuildState.(buildCancelRecorder)
+	if !ok {
+		return
+	}
+	if err := rec.BuildCancelled(kbID, versionID); err != nil {
+		im.loggerOrNop().Debug("index: state machine declined BuildCancelled",
+			zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(err))
+	}
+}
+
 func (im *IndexManagerImpl) reportIndexDropped(kbID string, versionID int64) {
 	if im.cfg.BuildState == nil {
 		return

@@ -164,8 +164,16 @@ func TestDirectoryHealthGatesOnlyItsOwnKnowledgeBase(t *testing.T) {
 
 func TestDirectoryPinnedVersionUsesItsOwnOwnerWithinKB(t *testing.T) {
 	d := testRouteDirectory(t)
+	// Use an active version in a different owner bucket so active and pinned
+	// versions have distinct primary owners; otherwise ignoring WithPinnedVersion
+	// would still route to the same node and pass silently.
+	d.ActiveVersions["A"] = 33
 	r := directoryRouter(t, func(context.Context) (routeSnapshot, error) { return routeSnapshot{directory: &d}, nil })
 	want := owner.BucketedOwners("A", 3, []string{"s1", "s2", "s3"}, 1, owner.DefaultVersionBucketSize)[0]
+	activeOwner := owner.BucketedOwners("A", d.ActiveVersions["A"], []string{"s1", "s2", "s3"}, 1, owner.DefaultVersionBucketSize)[0]
+	if want == activeOwner {
+		t.Fatalf("precondition failed: pinned v3 and active v%d share primary owner %s", d.ActiveVersions["A"], want)
+	}
 	got, err := Forward(r, context.Background(), pb.QueryService_Query_FullMethodName, "A", func(i int, _ context.Context) (string, error) { return r.storageAddrs[i], nil }, WithPinnedVersion(3))
 	if err != nil || got != want {
 		t.Fatalf("pinned version owner=%s want=%s err=%v", got, want, err)

@@ -89,7 +89,7 @@ func TestVersionState_TransitionTable(t *testing.T) {
 	legal := map[VersionState]map[VersionState]bool{
 		VersionAbsent:      {VersionDataPresent: true},
 		VersionDataPresent: {VersionBuilding: true},
-		VersionBuilding:    {VersionReady: true, VersionBuildFailed: true},
+		VersionBuilding:    {VersionReady: true, VersionBuildFailed: true, VersionDataPresent: true},
 		VersionReady:       {VersionDataPresent: true},
 		VersionBuildFailed: {VersionBuilding: true},
 	}

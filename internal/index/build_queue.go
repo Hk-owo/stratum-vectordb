@@ -26,12 +26,15 @@ const (
 
 // buildRequest is one queued build.
 type buildRequest struct {
-	kbID        string
-	versionID   int64
-	graphFree   bool
-	priority    BuildPriority
-	replaceable bool
-	handle      *activeBuild
+	kbID      string
+	versionID int64
+	graphFree bool
+	priority  BuildPriority
+	handle    *activeBuild
+	// prevDone, when non-nil, is the completion channel of a superseded build
+	// for the exact same (kbID, versionID). doBuild waits for it before touching
+	// vecstore so an outgoing abortRewrite/Drop cannot race the new build.
+	prevDone <-chan struct{}
 
 	// enqueuedAt is when this request was handed to the pool. The pool carries it
 	// rather than letting the worker read the clock on pickup, because the
@@ -151,34 +154,12 @@ func (p *buildPool) worker() {
 //
 // It returns false only when the pool is closed, so a refused build stays visible to
 // the caller rather than looking like a scheduled one.
-// pruneSupersededLocked drops queued replaceable requests for older versions of
-// the same KB so rapid version updates do not accumulate stale builds in the queue.
-// Callers must hold p.mu.
-func pruneSupersededLocked(queue []buildRequest, kbID string, newerVersionID int64) []buildRequest {
-	if len(queue) == 0 {
-		return queue
-	}
-	out := queue[:0]
-	for _, r := range queue {
-		if r.kbID == kbID && r.replaceable && r.versionID < newerVersionID {
-			if r.handle != nil {
-				r.handle.cancel()
-			}
-			continue
-		}
-		out = append(out, r)
-	}
-	return out
-}
-
 func (p *buildPool) Submit(req buildRequest) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
 		return false
 	}
-	p.interactive = pruneSupersededLocked(p.interactive, req.kbID, req.versionID)
-	p.backfill = pruneSupersededLocked(p.backfill, req.kbID, req.versionID)
 	if req.priority == BuildPriorityInteractive {
 		p.interactive = append(p.interactive, req)
 	} else {
