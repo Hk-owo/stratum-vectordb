@@ -390,46 +390,36 @@ func TestT4_ActiveLagCatchupCatchesUpWithoutAQuery(t *testing.T) {
 	// (TestMain points it at the station), while DataSyncService is node-to-node and
 	// must be dialled directly. Poll, because the node was restarted a moment ago
 	// and its gRPC socket may not be accepting yet.
-	var cursor int64
 	{
 		deadline := time.Now().Add(60 * time.Second)
 		var lastErr error
 		for {
-			c, err := cursorOn(ctx, storageHostAddrs[behind], kbID)
-			if err == nil {
-				cursor = c
+			present, err := versionPresentOn(ctx, storageHostAddrs[behind], kbID, parent)
+			if err == nil && present {
 				break
 			}
 			lastErr = err
 			if time.Now().After(deadline) {
-				t.Fatalf("LocalVersion on %s never answered: %v", behindSvc, lastErr)
+				t.Fatalf("VersionPresence on %s never confirmed v%d: present=%v err=%v", behindSvc, parent, present, lastErr)
 			}
 			time.Sleep(500 * time.Millisecond)
 		}
 	}
-	t.Logf("cursor on the returning node: %d (chain tail v%d)", cursor, parent)
-	if cursor < parent {
-		t.Errorf("%s cursor = %d, want >= %d (the chain tail it was away from)",
-			behindSvc, cursor, parent)
-	}
 }
 
-// cursorOn asks ONE node how far its contiguous history reaches for kbID, via the
-// node-to-node DataSyncService — §9.3(5) gates the client-facing services, not this
-// one, so no station trust mark is needed and the answer is about that node's own
-// state rather than the tier's.
-func cursorOn(ctx context.Context, hostAddr, kbID string) (int64, error) {
+func versionPresentOn(ctx context.Context, hostAddr, kbID string, versionID int64) (bool, error) {
 	conn, err := storageDial(hostAddr)
 	if err != nil {
-		return 0, err
+		return false, err
 	}
 	defer conn.Close()
 
-	resp, err := pb.NewDataSyncServiceClient(conn).LocalVersion(ctx, &pb.LocalVersionRequest{
+	resp, err := pb.NewDataSyncServiceClient(conn).VersionPresence(ctx, &pb.VersionPresenceRequest{
 		KnowledgeBaseId: kbID,
+		VersionId:       versionID,
 	})
 	if err != nil {
-		return 0, err
+		return false, err
 	}
-	return resp.GetVersion(), nil
+	return resp.GetPresent(), nil
 }

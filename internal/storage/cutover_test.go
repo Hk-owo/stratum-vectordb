@@ -14,7 +14,7 @@ func readyCutover(t *testing.T) (Directory, MigrationRequest, MigrationManifest,
 	if err := d.RecordMigrationInstall(req.OperationID, install, manifest); err != nil {
 		t.Fatal(err)
 	}
-	serve := MigrationServeReceipt{TargetID: req.ToID, ManifestHash: manifest.Hash(), ActiveVersion: 1, CursorVersion: 1, BloomVersions: 1, IndexReady: true}
+	serve := MigrationServeReceipt{TargetID: req.ToID, ManifestHash: manifest.Hash(), ActiveVersion: 1, BloomVersions: 1, IndexReady: true}
 	if err := d.RecordMigrationServe(req.OperationID, serve, manifest); err != nil {
 		t.Fatal(err)
 	}
@@ -139,13 +139,12 @@ func TestStorageAddressChangeRequiresDrainAndRevocation(t *testing.T) {
 	}
 }
 
-func TestMigrationCutoverRefreshesServingCursorAfterRestart(t *testing.T) {
+func TestMigrationCutoverRetainsServingEvidence(t *testing.T) {
 	d, req, manifest, a := readyCutover(t)
-	a.Serve.CursorVersion++
 	if err := d.ActivateMigration(req.OperationID, a, manifest); err != nil {
-		t.Fatal("fresh valid cursor conflicted with historical serving evidence", err)
+		t.Fatal("valid serving evidence failed activation", err)
 	}
-	if d.Migrations[req.OperationID].Serve.CursorVersion != a.Serve.CursorVersion {
-		t.Fatal("activation did not retain fresh evidence")
+	if d.Migrations[req.OperationID].Serve.ActiveVersion != a.Serve.ActiveVersion {
+		t.Fatal("activation did not retain serving evidence")
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"stratum/internal/fsutil"
 	"stratum/internal/storage"
 	"stratum/internal/types"
+	"stratum/internal/versiondoc"
 )
 
 // Installing a staged artifact is the target's own work: it replays the verified
@@ -231,6 +232,9 @@ func (h *NodeHandler) InstallKBMigration(ctx context.Context, req *pb.MigrationT
 	if err != nil {
 		return nil, serrors.ToGRPCStatus(err)
 	}
+	if err := h.receiver.follower.commitMigratedVersions(ctx, manifest); err != nil {
+		return nil, serrors.ToGRPCStatus(err)
+	}
 	receipt.SourceID = task.Stage.SourceID
 	receipt.TargetID = target.ID
 	receipt.ManifestHash = manifest.Hash()
@@ -278,6 +282,28 @@ func installReceiptToProto(r storage.MigrationInstallReceipt) *pb.MigrationInsta
 }
 func installReceiptFromProto(r *pb.MigrationInstallReceipt) storage.MigrationInstallReceipt {
 	return storage.MigrationInstallReceipt{SourceID: r.GetSourceNodeId(), TargetID: r.GetTargetNodeId(), ManifestHash: r.GetManifestSha256(), StageHash: r.GetStageSha256(), Versions: r.GetVersionCount(), Documents: r.GetDocumentCount(), Chunks: r.GetChunkCount()}
+}
+
+// commitMigratedVersions persists the atomic version commit markers for every
+// DURABLE version in the verified migration manifest (including empty-doc-set
+// versions whose doc list has zero entries).
+func (f *Follower) commitMigratedVersions(ctx context.Context, manifest storage.MigrationManifest) error {
+	if f == nil || f.versionDoc == nil {
+		return serrors.ErrPlacementChangeUnsafe
+	}
+	for _, version := range manifest.Versions {
+		if version.DataStatus != types.DataStatusDurable {
+			continue
+		}
+		docs, err := f.versionDoc.ListDocIDs(ctx, manifest.KBID, version.ID)
+		if err != nil {
+			return err
+		}
+		if err := versiondoc.CommitVersion(ctx, f.versionDoc, manifest.KBID, version.ID, docs); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // checkMigrationTarget bounds what an installation may find on the target: only

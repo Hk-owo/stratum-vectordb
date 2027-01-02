@@ -206,7 +206,6 @@ type MigrationServeReceipt struct {
 	TargetID      int64  `json:"target_id"`
 	ManifestHash  string `json:"manifest_hash"`
 	ActiveVersion int64  `json:"active_version"`
-	CursorVersion int64  `json:"cursor_version"`
 	BloomVersions uint64 `json:"bloom_versions"`
 	IndexReady    bool   `json:"index_ready"`
 }
@@ -240,11 +239,6 @@ func (d *Directory) RecordMigrationServe(op string, receipt MigrationServeReceip
 	}
 	if receipt.TargetID != m.Request.ToID || receipt.ActiveVersion != manifest.ActiveVersion {
 		return serrors.ErrMigrationConflict
-	}
-	// A target that has not reached the active version could not answer a query
-	// for it, so its cursor must cover the manifest — not merely the installation.
-	if receipt.CursorVersion < manifest.ActiveVersion {
-		return serrors.ErrMigrationBusy
 	}
 	if receipt.BloomVersions != durableVersionCount(manifest) {
 		return serrors.ErrMigrationBusy

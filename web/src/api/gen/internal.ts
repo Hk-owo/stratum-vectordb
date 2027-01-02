@@ -178,6 +178,11 @@ export interface ProposeResponse {
    * caller who to ask instead of forwarding the proposal onwards.
    */
   leader_id: string;
+  /**
+   * live_version_count is set by UpdateKBMaxVersions: remaining non-deleting
+   * versions after the update and any immediate prefix pruning.
+   */
+  live_version_count: number;
 }
 
 export interface StorageServiceBlock {
@@ -223,7 +228,6 @@ export interface MigrationServeEntry {
   target_node_id: string;
   manifest_sha256: string;
   active_version: string;
-  cursor_version: string;
   bloom_version_count: string;
   index_ready: boolean;
 }

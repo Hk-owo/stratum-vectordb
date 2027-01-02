@@ -50,7 +50,7 @@ func fullDirectory() storage.Directory {
 			FailedBlock:   storage.ServiceBlock{OperationID: "op-block-11", Revision: 3, Revoked: true},
 			Stage:         &storage.MigrationStageReceipt{SourceID: 11, TargetID: 12, ManifestHash: "manifest-a", PayloadHash: "payload-a", Entries: 8, Bytes: 4096},
 			Install:       &storage.MigrationInstallReceipt{SourceID: 11, TargetID: 12, ManifestHash: "manifest-a", StageHash: "stage-a", Versions: 3, Documents: 21, Chunks: 34},
-			Serve:         &storage.MigrationServeReceipt{TargetID: 12, ManifestHash: "manifest-a", ActiveVersion: 7, CursorVersion: 6, BloomVersions: 2, IndexReady: true},
+			Serve:         &storage.MigrationServeReceipt{TargetID: 12, ManifestHash: "manifest-a", ActiveVersion: 7, BloomVersions: 2, IndexReady: true},
 		},
 	}
 	return d
@@ -125,7 +125,7 @@ func TestStorageDirectoryToProto_CarriesEveryFieldInOrder(t *testing.T) {
 	if in := m.GetInstall(); in.GetStageSha256() != "stage-a" || in.GetVersionCount() != 3 || in.GetDocumentCount() != 21 || in.GetChunkCount() != 34 || in.GetManifestSha256() != "manifest-a" {
 		t.Errorf("migration install receipt = %+v", in)
 	}
-	if sv := m.GetServe(); sv.GetTargetNodeId() != 12 || sv.GetActiveVersion() != 7 || sv.GetCursorVersion() != 6 || sv.GetBloomVersionCount() != 2 || !sv.GetIndexReady() || sv.GetManifestSha256() != "manifest-a" {
+	if sv := m.GetServe(); sv.GetTargetNodeId() != 12 || sv.GetActiveVersion() != 7 || sv.GetBloomVersionCount() != 2 || !sv.GetIndexReady() || sv.GetManifestSha256() != "manifest-a" {
 		t.Errorf("migration serve receipt = %+v", sv)
 	}
 	if fb := m.GetFailedBlock(); fb.GetOperationId() != "op-block-11" || fb.GetRevision() != 3 || !fb.GetRevoked() {
@@ -209,7 +209,7 @@ func TestMigrationReceiptConverters_NilStaysNil(t *testing.T) {
 	if got := migrationInstallFromProto(migrationInstallToProto(install)); !reflect.DeepEqual(got, install) {
 		t.Errorf("install round trip = %+v, want %+v", got, install)
 	}
-	serve := &storage.MigrationServeReceipt{TargetID: 2, ManifestHash: "m", ActiveVersion: 3, CursorVersion: 4, BloomVersions: 5, IndexReady: true}
+	serve := &storage.MigrationServeReceipt{TargetID: 2, ManifestHash: "m", ActiveVersion: 3, BloomVersions: 5, IndexReady: true}
 	if got := migrationServeFromProto(migrationServeToProto(serve)); !reflect.DeepEqual(got, serve) {
 		t.Errorf("serve round trip = %+v, want %+v", got, serve)
 	}

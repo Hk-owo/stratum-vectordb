@@ -11,6 +11,7 @@ import (
 	serrors "stratum/internal/errors"
 	"stratum/internal/storage"
 	"stratum/internal/types"
+	"stratum/internal/versiondoc"
 )
 
 // PrepareKBMigrationServing is the target's second, separate step after
@@ -61,10 +62,10 @@ const serveIndexPoll = 200 * time.Millisecond
 const serveCheckpoint = 5 * time.Second
 
 func serveReceiptToProto(r storage.MigrationServeReceipt) *pb.MigrationServeReceipt {
-	return &pb.MigrationServeReceipt{TargetNodeId: r.TargetID, ManifestSha256: r.ManifestHash, ActiveVersion: r.ActiveVersion, CursorVersion: r.CursorVersion, BloomVersionCount: r.BloomVersions, IndexReady: r.IndexReady}
+	return &pb.MigrationServeReceipt{TargetNodeId: r.TargetID, ManifestSha256: r.ManifestHash, ActiveVersion: r.ActiveVersion, BloomVersionCount: r.BloomVersions, IndexReady: r.IndexReady}
 }
 func serveReceiptFromProto(r *pb.MigrationServeReceipt) storage.MigrationServeReceipt {
-	return storage.MigrationServeReceipt{TargetID: r.GetTargetNodeId(), ManifestHash: r.GetManifestSha256(), ActiveVersion: r.GetActiveVersion(), CursorVersion: r.GetCursorVersion(), BloomVersions: r.GetBloomVersionCount(), IndexReady: r.GetIndexReady()}
+	return storage.MigrationServeReceipt{TargetID: r.GetTargetNodeId(), ManifestHash: r.GetManifestSha256(), ActiveVersion: r.GetActiveVersion(), BloomVersions: r.GetBloomVersionCount(), IndexReady: r.GetIndexReady()}
 }
 
 // PrepareKBMigrationServing restores this target's local serving state and reports
@@ -96,7 +97,7 @@ func (h *NodeHandler) prepareMigrationServing(ctx context.Context, req *pb.Migra
 	if h.migration == nil || h.migration.dir == "" || h.receiver == nil || h.receiver.follower == nil || h.exporter == nil {
 		return nil, serrors.ToGRPCStatus(serrors.ErrPlacementChangeUnsafe)
 	}
-	if h.receiver.serving == nil || h.receiver.localVersion == nil {
+	if h.receiver.serving == nil {
 		return nil, serrors.ToGRPCStatus(serrors.ErrPlacementChangeUnsafe)
 	}
 	select {
@@ -162,9 +163,14 @@ func (h *NodeHandler) prepareMigrationServing(ctx context.Context, req *pb.Migra
 	for _, v := range durable {
 		h.receiver.follower.markVersionContiguous(manifest.KBID, v.ID)
 	}
-	cursor := h.receiver.localVersion.LocalVersionOf(manifest.KBID)
-	if cursor < manifest.ActiveVersion {
-		return nil, serrors.ToGRPCStatus(fmt.Errorf("%w: target cursor %d does not reach active version %d", serrors.ErrMigrationBusy, cursor, manifest.ActiveVersion))
+	if manifest.ActiveVersion > 0 {
+		committed, commitErr := versiondoc.HasCommittedVersion(ctx, h.receiver.follower.versionDoc, manifest.KBID, manifest.ActiveVersion)
+		if commitErr != nil {
+			return nil, serrors.ToGRPCStatus(commitErr)
+		}
+		if !committed {
+			return nil, serrors.ToGRPCStatus(fmt.Errorf("%w: target has not committed active version %d", serrors.ErrMigrationBusy, manifest.ActiveVersion))
+		}
 	}
 
 	indexReady := manifest.ActiveVersion == 0
@@ -180,7 +186,7 @@ func (h *NodeHandler) prepareMigrationServing(ctx context.Context, req *pb.Migra
 			return nil, serrors.ToGRPCStatus(err)
 		}
 	}
-	receipt := storage.MigrationServeReceipt{TargetID: target.ID, ManifestHash: manifest.Hash(), ActiveVersion: manifest.ActiveVersion, CursorVersion: cursor, BloomVersions: uint64(len(durable)), IndexReady: indexReady}
+	receipt := storage.MigrationServeReceipt{TargetID: target.ID, ManifestHash: manifest.Hash(), ActiveVersion: manifest.ActiveVersion, BloomVersions: uint64(len(durable)), IndexReady: indexReady}
 	if err := ctx.Err(); err != nil {
 		return nil, serrors.ToGRPCStatus(err)
 	}

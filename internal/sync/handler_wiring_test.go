@@ -19,19 +19,9 @@ import (
 // returned as an error and never as "this peer does not hold the version".
 type localVersionServer struct {
 	pb.UnimplementedDataSyncServiceServer
-	version  int64
 	present  bool
 	err      error
 	presence int
-	queries  int
-}
-
-func (s *localVersionServer) LocalVersion(context.Context, *pb.LocalVersionRequest) (*pb.LocalVersionResponse, error) {
-	s.queries++
-	if s.err != nil {
-		return nil, s.err
-	}
-	return &pb.LocalVersionResponse{Version: s.version}, nil
 }
 
 func (s *localVersionServer) VersionPresence(context.Context, *pb.VersionPresenceRequest) (*pb.VersionPresenceResponse, error) {
@@ -40,31 +30,6 @@ func (s *localVersionServer) VersionPresence(context.Context, *pb.VersionPresenc
 		return nil, s.err
 	}
 	return &pb.VersionPresenceResponse{Present: s.present}, nil
-}
-
-func TestLocalVersionQuerier_AsksThePeer(t *testing.T) {
-	ctx := context.Background()
-	server := &localVersionServer{version: 12}
-	querier := NewLocalVersionQuerier(PresenceCheckerConfig{Dial: migrationBufDial(t, server)})
-	got, err := querier.LocalVersionOf(ctx, "s1", "kb")
-	if err != nil || got != 12 {
-		t.Fatalf("LocalVersionOf = %d, %v; want 12", got, err)
-	}
-	if server.queries != 1 {
-		t.Errorf("queries = %d, want 1", server.queries)
-	}
-
-	// An unreachable peer is an error, not version 0: the caller uses this answer
-	// to pick a backfill source, and 0 would look like "nothing to fetch".
-	dialErr := errors.New("no route")
-	blind := NewLocalVersionQuerier(PresenceCheckerConfig{Dial: func(context.Context, string) (*grpc.ClientConn, error) { return nil, dialErr }})
-	if _, err := blind.LocalVersionOf(ctx, "s1", "kb"); !errors.Is(err, dialErr) {
-		t.Errorf("dial failure = %v, want %v", err, dialErr)
-	}
-	failing := NewLocalVersionQuerier(PresenceCheckerConfig{Dial: migrationBufDial(t, &localVersionServer{err: errors.New("rpc refused")})})
-	if _, err := failing.LocalVersionOf(ctx, "s1", "kb"); err == nil {
-		t.Error("an RPC failure was reported as a version number")
-	}
 }
 
 func TestPresenceChecker_HasVersion(t *testing.T) {

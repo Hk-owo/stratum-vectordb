@@ -36,40 +36,6 @@ func NewPresenceChecker(cfg PresenceCheckerConfig) *PresenceChecker {
 	return &PresenceChecker{pool: cfg.Pool, dial: cfg.Dial}
 }
 
-// LocalVersionQuerier asks a peer how far its contiguous history reaches —
-// the query a lagging node uses to pick a backfill source instead of always
-// asking the leader (docs/参考/历史/Stratum_设计文档v13.md §7.6). It shares
-// PresenceCheckerConfig: both are just "how to dial a peer".
-type LocalVersionQuerier struct {
-	pool *rpcpool.Pool
-	dial func(ctx context.Context, addr string) (*grpc.ClientConn, error)
-}
-
-// NewLocalVersionQuerier returns a querier that shares PresenceCheckerConfig.
-func NewLocalVersionQuerier(cfg PresenceCheckerConfig) *LocalVersionQuerier {
-	return &LocalVersionQuerier{pool: cfg.Pool, dial: cfg.Dial}
-}
-
-// LocalVersionOf asks the peer at addr for the highest version it holds
-// contiguously for kbID. A dial or RPC failure is returned as an error: an
-// unreachable peer is not a usable backfill source, but it is also not
-// evidence that the version is missing anywhere.
-func (q *LocalVersionQuerier) LocalVersionOf(ctx context.Context, addr, kbID string) (int64, error) {
-	conn, release, err := rpcpool.Acquire(ctx, q.pool, q.dial, nil, addr)
-	if err != nil {
-		return 0, fmt.Errorf("sync: dial replica %s: %w", addr, err)
-	}
-	defer release()
-
-	resp, err := pb.NewDataSyncServiceClient(conn).LocalVersion(ctx, &pb.LocalVersionRequest{
-		KnowledgeBaseId: kbID,
-	})
-	if err != nil {
-		return 0, fmt.Errorf("sync: LocalVersion(%s) at %s: %w", kbID, addr, err)
-	}
-	return resp.GetVersion(), nil
-}
-
 // VersionDataCleaner broadcasts a version's cleanup to a peer
 // (DataSyncService.DeleteVersionData). It implements plane.VersionDataCleaner
 // and shares PresenceCheckerConfig: all of these are just "how to dial a peer".

@@ -85,7 +85,6 @@ func TestFileWAL_RepeatedRecordsAreNotAppendedTwice(t *testing.T) {
 		"WriteVersionDeleteComplete": func(w *FileWAL) error {
 			return w.WriteVersionDeleteComplete(ctx, "kb1", 7)
 		},
-		"WriteCursor": func(w *FileWAL) error { return w.WriteCursor(ctx, "kb1", 5) },
 	}
 	for name, write := range writes {
 		t.Run(name, func(t *testing.T) {
@@ -113,27 +112,6 @@ func TestFileWAL_RepeatedRecordsAreNotAppendedTwice(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("WriteCursor does not move backwards", func(t *testing.T) {
-		w := newTestFileWAL(t)
-		if err := w.WriteCursor(ctx, "kb1", 5); err != nil {
-			t.Fatalf("WriteCursor(5): %v", err)
-		}
-		before := w.appendedSeq.Load()
-		if err := w.WriteCursor(ctx, "kb1", 4); err != nil {
-			t.Fatalf("WriteCursor(4): %v", err)
-		}
-		if got := w.appendedSeq.Load(); got != before {
-			t.Fatalf("WriteCursor(4) after WriteCursor(5) appended %d record(s), want 0", got-before)
-		}
-		cursors, err := w.RecoverCursors(ctx)
-		if err != nil {
-			t.Fatalf("RecoverCursors: %v", err)
-		}
-		if got := cursors["kb1"]; got != 5 {
-			t.Fatalf("cursor = %d, want 5 (it must not move backwards)", got)
-		}
-	})
 }
 
 // TestFileWAL_FailedAppendFailsClosed pins what a Write* does when the append itself
@@ -161,7 +139,6 @@ func TestFileWAL_FailedAppendFailsClosed(t *testing.T) {
 		"WriteDeleteComplete":        func(w *FileWAL) error { return w.WriteDeleteComplete(ctx, "kb1") },
 		"WriteVersionDeleteMark":     func(w *FileWAL) error { return w.WriteVersionDeleteMark(ctx, "kb1", 7) },
 		"WriteVersionDeleteComplete": func(w *FileWAL) error { return w.WriteVersionDeleteComplete(ctx, "kb1", 7) },
-		"WriteCursor":                func(w *FileWAL) error { return w.WriteCursor(ctx, "kb1", 3) },
 	}
 	for name, write := range writes {
 		t.Run(name, func(t *testing.T) {

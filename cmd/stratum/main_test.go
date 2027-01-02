@@ -17,6 +17,7 @@ import (
 	"stratum/internal/raft"
 	"stratum/internal/tombstone"
 	"stratum/internal/types"
+	"stratum/internal/versiondoc"
 	"stratum/internal/wal"
 )
 
@@ -558,33 +559,25 @@ func TestReconcileIndexStatus_ReadsTheCursorBackBeforeAnythingElse(t *testing.T)
 	// Not one artifact survived — the state the retention policy leaves behind.
 	im := &reconcileIndexMgr{exists: map[int64]bool{}, triggered: map[int64]bool{}}
 
-	w := wal.NewMockWAL()
-	if err := w.WriteCursor(ctx, kbID, 3); err != nil {
-		t.Fatalf("WriteCursor: %v", err)
+	vdl := versiondoc.NewMockVersionDocList()
+	if err := vdl.CommitVersion(ctx, kbID, 3, []string{"doc-1"}); err != nil {
+		t.Fatalf("CommitVersion: %v", err)
 	}
 
-	dp := plane.NewLocalDataPlane(plane.LocalDataPlaneConfig{IndexManager: im, CursorWAL: w})
+	dp := plane.NewLocalDataPlane(plane.LocalDataPlaneConfig{IndexManager: im, LocalVersions: vdl})
 	cp := plane.NewLocalControlPlane(rn)
 
 	durable := reconcileIndexStatus(ctx, logger, dp, cp, rn, 0)
 	reportEpoch(ctx, logger, dp, cp, durable)
 
-	// Read back, not inferred: the record says 3, and nothing on this node's disk
-	// could have produced that answer.
-	if got := dp.LocalVersionOf(kbID); got != 3 {
-		t.Fatalf("cursor after the startup reconcile = %d, want 3", got)
+	if !dp.HasCommittedVersion(ctx, kbID, 3) {
+		t.Fatalf("HasCommittedVersion(v3) = false after startup reconcile, want true")
 	}
-	// The reconcile half is unchanged: with no artifact anywhere, nothing is durable.
-	// The cursor being right is not the reconcile's doing.
 	if len(durable) != 0 {
 		t.Errorf("durable set = %v, want empty (no artifacts are on disk)", durable)
 	}
 }
 
-// TestReportEpoch_ChecksQuorumForPendingOnlyKBWithRecoveredCursor verifies that
-// when a KB's only version is still DATA_PENDING (so ReconcileIndexes returns an
-// empty durable slice), reportEpoch still checks quorum durability for every KB
-// with a recovered local data cursor and reports the safe version to ReportEpoch.
 func TestReportEpoch_ChecksQuorumForPendingOnlyKBWithRecoveredCursor(t *testing.T) {
 	ctx := context.Background()
 	logger := zap.NewNop()
@@ -600,21 +593,15 @@ func TestReportEpoch_ChecksQuorumForPendingOnlyKBWithRecoveredCursor(t *testing.
 	}
 	im := &reconcileIndexMgr{exists: map[int64]bool{1: true}, triggered: map[int64]bool{}}
 
-	w := wal.NewMockWAL()
-	if err := w.WriteCursor(ctx, kbID, 1); err != nil {
-		t.Fatalf("WriteCursor: %v", err)
-	}
-
-	// Two-node quorum (local=1, peer=1) so SafeDurableVersion returns safe=1.
 	dp := plane.NewLocalDataPlane(plane.LocalDataPlaneConfig{
 		IndexManager:    im,
-		CursorWAL:       w,
 		ResolveReplicas: func(context.Context) ([]string, error) { return []string{"peer-2:9000"}, nil },
 		ReplicaCount:    2,
 		CursorQuerier: staticCursorQuerierStub{
 			versions: map[string]int64{"peer-2:9000": 1},
 		},
 	})
+	dp.MarkVersionContiguous(kbID, 1)
 	cp := plane.NewLocalControlPlane(rn)
 
 	durable := reconcileIndexStatus(ctx, logger, dp, cp, rn, 0)

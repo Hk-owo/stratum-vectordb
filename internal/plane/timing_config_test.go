@@ -21,8 +21,6 @@ func TestLocalDataPlane_TimingKnobsDefaultWhenUnset(t *testing.T) {
 		got  time.Duration
 		want time.Duration
 	}{
-		{"cursorWriteTimeout", d.cursorWriteTimeout, cursorWriteTimeout},
-		{"cursorRetryDelay", d.cursorRetryDelay, cursorRetryDelay},
 		{"confirmAttemptTimeout", d.confirmAttemptTimeout, confirmAttemptTimeout},
 		{"confirmRetryBackoff", d.confirmRetryBackoff, confirmRetryBackoff},
 		{"confirmBudget", d.confirmBudget, confirmBroadcastBudget},
@@ -49,8 +47,6 @@ func TestLocalDataPlane_TimingKnobsDefaultWhenUnset(t *testing.T) {
 
 func TestLocalDataPlane_TimingKnobsTakeTheConfiguredValue(t *testing.T) {
 	d := NewLocalDataPlane(LocalDataPlaneConfig{
-		CursorWriteTimeout:      111 * time.Millisecond,
-		CursorRetryDelay:        222 * time.Millisecond,
 		ConfirmAttemptTimeout:   333 * time.Millisecond,
 		ConfirmRetryBackoff:     444 * time.Millisecond,
 		ConfirmBudget:           555 * time.Millisecond,
@@ -70,8 +66,6 @@ func TestLocalDataPlane_TimingKnobsTakeTheConfiguredValue(t *testing.T) {
 		got  time.Duration
 		want time.Duration
 	}{
-		{"cursorWriteTimeout", d.cursorWriteTimeout, 111 * time.Millisecond},
-		{"cursorRetryDelay", d.cursorRetryDelay, 222 * time.Millisecond},
 		{"confirmAttemptTimeout", d.confirmAttemptTimeout, 333 * time.Millisecond},
 		{"confirmRetryBackoff", d.confirmRetryBackoff, 444 * time.Millisecond},
 		{"confirmBudget", d.confirmBudget, 555 * time.Millisecond},

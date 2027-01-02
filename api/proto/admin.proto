@@ -93,7 +93,8 @@ message GetSystemStatusResponse {
   // weight than the ratio allows, but which this node cannot collect because too
   // few replicas would remain serving (§8.6(d)).
   repeated GCBlockedVersion gc_blocked_versions = 9;
-  ReclaimDiagnostics reclaim = 10;
+  reserved 10;
+  reserved "reclaim";
   NodeState node_state = 11;
   repeated VersionStateEntry version_states = 12;
   // Local per-node index build circuit-breaker state is exported per storage
@@ -166,38 +167,6 @@ message GCBlockedVersion {
   // deployment's call, and an operator looking at the age of a stuck version
   // knows better than a constant chosen in this repository.
   int64 blocked_since = 6;
-}
-
-// ReclaimDiagnostics answers "why is the §7.5 reclaim watermark not moving", which the
-// bare absence of a watermark cannot: reclaiming simply stops, and the only other trace
-// is a warning line in the node's log.
-message ReclaimDiagnostics {
-  // judgement_available=false means THIS NODE cannot answer yet (it has not finished a
-  // reclaim pass, or no replica topology is wired). blocked is then empty because it is
-  // UNKNOWN, not because nothing is blocked — the two fields have to be read together,
-  // or a node that has not judged reads as a clean bill of health.
-  bool judgement_available = 1;
-  repeated ReclaimBlockedKB blocked = 2;
-}
-
-// ReclaimBlockedKB is one knowledge base whose watermark cannot be established, with the
-// replicas that are keeping it that way.
-message ReclaimBlockedKB {
-  string kb_id = 1;
-  repeated ReclaimBlocker blockers = 2;
-}
-
-// ReclaimBlocker is one replica that kept a knowledge base's watermark unavailable on
-// the answering node's last reclaim pass.
-message ReclaimBlocker {
-  reserved 1, 3, 4;
-  reserved "node_id", "reached_version", "last_report_age_ms";
-  // reason is one of two stable wire names:
-  //   "unreachable"      — the replica could not be asked;
-  //   "no_cursor_for_kb" — it answers, but holds nothing for this knowledge base.
-  string reason = 2;
-  // address is the replica's storage address, or "local" for the answering node itself.
-  string address = 5;
 }
 
 // GetClusterStatusRequest is empty: the node reports its own view of the

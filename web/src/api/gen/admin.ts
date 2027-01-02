@@ -103,7 +103,6 @@ export interface GetSystemStatusResponse {
    * few replicas would remain serving (§8.6(d)).
    */
   gc_blocked_versions: GCBlockedVersion[];
-  reclaim: ReclaimDiagnostics | undefined;
   node_state: NodeState | undefined;
   version_states: VersionStateEntry[];
 }
@@ -191,46 +190,6 @@ export interface GCBlockedVersion {
    * knows better than a constant chosen in this repository.
    */
   blocked_since: string;
-}
-
-/**
- * ReclaimDiagnostics answers "why is the §7.5 reclaim watermark not moving", which the
- * bare absence of a watermark cannot: reclaiming simply stops, and the only other trace
- * is a warning line in the node's log.
- */
-export interface ReclaimDiagnostics {
-  /**
-   * judgement_available=false means THIS NODE cannot answer yet (it has not finished a
-   * reclaim pass, or no replica topology is wired). blocked is then empty because it is
-   * UNKNOWN, not because nothing is blocked — the two fields have to be read together,
-   * or a node that has not judged reads as a clean bill of health.
-   */
-  judgement_available: boolean;
-  blocked: ReclaimBlockedKB[];
-}
-
-/**
- * ReclaimBlockedKB is one knowledge base whose watermark cannot be established, with the
- * replicas that are keeping it that way.
- */
-export interface ReclaimBlockedKB {
-  kb_id: string;
-  blockers: ReclaimBlocker[];
-}
-
-/**
- * ReclaimBlocker is one replica that kept a knowledge base's watermark unavailable on
- * the answering node's last reclaim pass.
- */
-export interface ReclaimBlocker {
-  /**
-   * reason is one of two stable wire names:
-   *   "unreachable"      — the replica could not be asked;
-   *   "no_cursor_for_kb" — it answers, but holds nothing for this knowledge base.
-   */
-  reason: string;
-  /** address is the replica's storage address, or "local" for the answering node itself. */
-  address: string;
 }
 
 /**

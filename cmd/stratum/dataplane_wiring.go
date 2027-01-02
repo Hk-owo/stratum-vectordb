@@ -97,19 +97,13 @@ func (d dataPlaneDeps) config() plane.LocalDataPlaneConfig {
 		// the other half of that and needs no owner knowledge: when it IS asked for
 		// a version, it takes an existing artifact if a peer has one and builds the
 		// index itself if none does.
-		Liveness: liveness,
-		Puller:   syncFollower,
-		WAL:      walImpl,
-		// §7.8/docs/已实施/cursor-persistence-plan.md §3: the cursor is persisted in the
-		// WAL this node already fsyncs, so a restart reads it back instead of
-		// inferring it from index artifacts the retention policy may have
-		// deleted. Same file, one more record type.
-		CursorWAL:     walImpl,
-		Executor:      executor,
-		Control:       controlPlane,
-		ActiveMeta:    rn,
-		Pusher:        replicaPusher{pusher: syncPusher},
-		CursorQuerier: stratumsync.NewLocalVersionQuerier(peerCfg),
+		Liveness:   liveness,
+		Puller:     syncFollower,
+		WAL:        walImpl,
+		Executor:   executor,
+		Control:    controlPlane,
+		ActiveMeta: rn,
+		Pusher:     replicaPusher{pusher: syncPusher},
 		// §10.6: a permanently failed version's data is reclaimed locally and
 		// on every candidate replica.
 		DataDropper:       dataDropper,
@@ -154,10 +148,6 @@ func (d dataPlaneDeps) config() plane.LocalDataPlaneConfig {
 		// when there is one (it includes this node), the Raft members otherwise —
 		// the same choice resolveReplicaAddrs makes two lines up.
 		ReplicaCount: topology.replicaCount(),
-		// §7.5: a backfill can replay the changes a peer recorded instead of
-		// pulling each version in full. Same dialer config as the other
-		// peer-facing helpers.
-		ChangesFetcher: stratumsync.NewVersionChangesPuller(peerCfg),
 		// The control layer's bounded deletion log, read incrementally. Both shapes
 		// answer it (a voter from its own state machine, a storage node through the
 		// internal service), so the assertion succeeds for either role; a shape that

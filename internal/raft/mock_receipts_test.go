@@ -87,7 +87,7 @@ func TestMockRaftNode_RecordsInstallAndServeReceipts(t *testing.T) {
 		t.Errorf("phase = %q, want installed", node.directory.Migrations["move"].Phase)
 	}
 
-	serve := storage.MigrationServeReceipt{TargetID: 3, ManifestHash: manifest.Hash(), ActiveVersion: 1, CursorVersion: 1, BloomVersions: 1, IndexReady: true}
+	serve := storage.MigrationServeReceipt{TargetID: 3, ManifestHash: manifest.Hash(), ActiveVersion: 1, BloomVersions: 1, IndexReady: true}
 	if err := node.ProposeRecordKBMigrationServe(ctx, "move", serve); err != nil {
 		t.Fatalf("serve: %v", err)
 	}
@@ -98,7 +98,7 @@ func TestMockRaftNode_RecordsInstallAndServeReceipts(t *testing.T) {
 	// Evidence that does not cover the active version cannot be recorded: a target
 	// whose cursor stops short could not answer a query for it.
 	behind := serve
-	behind.CursorVersion = 0
+	behind.BloomVersions = 0
 	if err := node.ProposeRecordKBMigrationServe(ctx, "move", behind); !errors.Is(err, serrors.ErrMigrationConflict) && !errors.Is(err, serrors.ErrMigrationBusy) {
 		t.Errorf("lagging evidence = %v, want it refused", err)
 	}
@@ -125,7 +125,7 @@ func TestMockRaftNode_ActivatesAnInstalledTask(t *testing.T) {
 	if err := node.ProposeRecordKBMigrationInstall(ctx, "move", install); err != nil {
 		t.Fatal(err)
 	}
-	serve := storage.MigrationServeReceipt{TargetID: 3, ManifestHash: manifest.Hash(), ActiveVersion: 1, CursorVersion: 1, BloomVersions: 1, IndexReady: true}
+	serve := storage.MigrationServeReceipt{TargetID: 3, ManifestHash: manifest.Hash(), ActiveVersion: 1, BloomVersions: 1, IndexReady: true}
 	if err := node.ProposeRecordKBMigrationServe(ctx, "move", serve); err != nil {
 		t.Fatal(err)
 	}

@@ -14,9 +14,9 @@ import (
 const DefaultReclaimInterval = 5 * time.Minute
 
 // ChangeReclaimer is the storage-layer capability the loop drives:
-// *LocalDataPlane implements it. Narrow on purpose — the loop only needs "try once".
+// *LocalDataPlane implements it.
 type ChangeReclaimer interface {
-	ReclaimChanges(ctx context.Context) (map[string]int64, error)
+	ReclaimChanges(ctx context.Context) error
 }
 
 // WALReclaimerConfig configures a WALReclaimer.
@@ -79,16 +79,11 @@ func (r *WALReclaimer) ReclaimOnce(ctx context.Context) error {
 	if r.reclaimer == nil {
 		return nil
 	}
-	used, err := r.reclaimer.ReclaimChanges(ctx)
-	if err != nil {
+	if err := r.reclaimer.ReclaimChanges(ctx); err != nil {
 		return err
 	}
-	if len(used) > 0 && r.logger != nil {
-		fields := make([]zap.Field, 0, len(used))
-		for kbID, watermark := range used {
-			fields = append(fields, zap.Int64(kbID, watermark))
-		}
-		r.logger.Info("plane: reclaimed recorded changes", fields...)
+	if r.logger != nil {
+		r.logger.Debug("plane: compacted committed local WAL records")
 	}
 	return nil
 }

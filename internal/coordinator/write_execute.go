@@ -421,7 +421,7 @@ func (c *WriteCoordinatorImpl) writeVersionDocList(ctx context.Context, kbID str
 	}
 	sort.Strings(docIDs)
 	if err := c.retry(ctx, func() error {
-		return c.cfg.VersionDocList.WriteMany(ctx, kbID, newVersionID, docIDs)
+		return versiondoc.CommitVersion(ctx, c.cfg.VersionDocList, kbID, newVersionID, docIDs)
 	}); err != nil {
 		return nil, fmt.Errorf("coordinator: version doc list write: %w", err)
 	}

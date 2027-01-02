@@ -111,7 +111,7 @@ func TestMigrationInstallRequiresStagedArtifactFirst(t *testing.T) {
 func TestMigrationServeRequiresInstalledDataAndLocalEvidence(t *testing.T) {
 	d, req, manifest, stage := stagedMigrationTask(t)
 	install := installReceiptFor(stage)
-	serve := MigrationServeReceipt{TargetID: 4, ManifestHash: manifest.Hash(), ActiveVersion: manifest.ActiveVersion, CursorVersion: 1, BloomVersions: 1, IndexReady: true}
+	serve := MigrationServeReceipt{TargetID: 4, ManifestHash: manifest.Hash(), ActiveVersion: manifest.ActiveVersion, BloomVersions: 1, IndexReady: true}
 	if err := d.RecordMigrationServe(req.OperationID, serve, manifest); !errors.Is(err, serrors.ErrMigrationConflict) {
 		t.Fatal("serving evidence recorded before installation:", err)
 	}
@@ -123,7 +123,6 @@ func TestMigrationServeRequiresInstalledDataAndLocalEvidence(t *testing.T) {
 		"target":      func(r *MigrationServeReceipt) { r.TargetID = 9 },
 		"manifest":    func(r *MigrationServeReceipt) { r.ManifestHash = types.EmptyDocIDSetHash },
 		"active":      func(r *MigrationServeReceipt) { r.ActiveVersion = 7 },
-		"cursor":      func(r *MigrationServeReceipt) { r.CursorVersion = 0 },
 		"bloom-count": func(r *MigrationServeReceipt) { r.BloomVersions = 0 },
 		"index":       func(r *MigrationServeReceipt) { r.IndexReady = false },
 	} {
@@ -148,14 +147,9 @@ func TestMigrationServeRequiresInstalledDataAndLocalEvidence(t *testing.T) {
 	if err := d.RecordMigrationServe(req.OperationID, serve, manifest); err != nil || d.Revision != revision {
 		t.Fatal("lost serving retry was not idempotent", err)
 	}
-	other := serve
-	other.CursorVersion++
-	if err := d.RecordMigrationServe(req.OperationID, other, manifest); !errors.Is(err, serrors.ErrMigrationConflict) {
-		t.Fatal("a different serving receipt replaced the recorded one")
-	}
 	clone := d.Clone()
-	clone.Migrations[req.OperationID].Serve.CursorVersion = 99
-	if d.Migrations[req.OperationID].Serve.CursorVersion != serve.CursorVersion {
+	clone.Migrations[req.OperationID].Serve.BloomVersions = 99
+	if d.Migrations[req.OperationID].Serve.BloomVersions != serve.BloomVersions {
 		t.Fatal("serving receipt pointer aliases a snapshot")
 	}
 }

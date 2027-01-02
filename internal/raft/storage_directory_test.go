@@ -344,7 +344,7 @@ func TestStorageDirectoryRemoteProposalsReadsAndErrors(t *testing.T) {
 	if err := remote.ProposeRecordKBMigrationInstall(ctx, stageReq.OperationID, install); err != nil {
 		t.Fatal(err)
 	}
-	serve := storage.MigrationServeReceipt{TargetID: 2, ManifestHash: manifest.Hash(), ActiveVersion: manifest.ActiveVersion, CursorVersion: manifest.ActiveVersion, BloomVersions: install.Versions, IndexReady: true}
+	serve := storage.MigrationServeReceipt{TargetID: 2, ManifestHash: manifest.Hash(), ActiveVersion: manifest.ActiveVersion, BloomVersions: install.Versions, IndexReady: true}
 	if err := remote.ProposeRecordKBMigrationServe(ctx, stageReq.OperationID, serve); err != nil {
 		t.Fatal(err)
 	}

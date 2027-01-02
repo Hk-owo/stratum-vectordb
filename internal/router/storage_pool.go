@@ -207,7 +207,7 @@ func (p *storagePool) probe(ctx context.Context) {
 	p.mu.Unlock()
 	for _, peer := range peers {
 		c, cancel := context.WithTimeout(ctx, breakerProbeTimeout)
-		_, err := peer.syncClient.LocalVersion(c, &pb.LocalVersionRequest{})
+		_, err := peer.syncClient.Ping(c, &pb.PingRequest{})
 		cancel()
 		peer.breaker.probeResult(time.Now(), err == nil || !nodeLevelFailure(err))
 	}

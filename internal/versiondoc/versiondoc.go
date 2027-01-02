@@ -69,3 +69,74 @@ type VersionDocList interface {
 type DocIDScanner interface {
 	ScanDocIDs(ctx context.Context, kbID string, versionID int64, fn func(docID string) error) error
 }
+
+// CommitStore is the atomic version-manifest extension of VersionDocList.
+//
+// A version's commit marker is persisted in the same PebbleDB WriteBatch as its
+// document-ID list (after vecstore.Flush, DocStore, and ChunkDocMapper land).
+// Presence of the commit marker is the single local source of truth that this
+// node holds (kbID, versionID) completely — including empty-document-set
+// versions whose docID list is empty.
+type CommitStore interface {
+	// CommitVersion atomically writes docIDs (which may be empty) and the
+	// version's commit marker in a single durable batch.
+	CommitVersion(ctx context.Context, kbID string, versionID int64, docIDs []string) error
+
+	// HasCommittedVersion reports whether (kbID, versionID) has a durable
+	// commit marker on this node.
+	HasCommittedVersion(ctx context.Context, kbID string, versionID int64) (bool, error)
+
+	// ListCommittedVersions returns all version IDs with a commit marker for
+	// kbID, in ascending order.
+	ListCommittedVersions(ctx context.Context, kbID string) ([]int64, error)
+
+	// MaxCommittedVersion returns the highest committed version ID for kbID,
+	// or 0 if no version is committed locally.
+	MaxCommittedVersion(ctx context.Context, kbID string) (int64, error)
+}
+
+// CommitVersion atomically commits docIDs and the version's commit marker when
+// vdl implements CommitStore, falling back to WriteMany for lightweight test
+// stubs that do not implement CommitStore.
+func CommitVersion(ctx context.Context, vdl VersionDocList, kbID string, versionID int64, docIDs []string) error {
+	if cs, ok := vdl.(CommitStore); ok {
+		return cs.CommitVersion(ctx, kbID, versionID, docIDs)
+	}
+	return vdl.WriteMany(ctx, kbID, versionID, docIDs)
+}
+
+// HasCommittedVersion reports whether (kbID, versionID) is committed locally.
+// For implementations without CommitStore, it falls back to checking whether
+// ListDocIDs is non-empty.
+func HasCommittedVersion(ctx context.Context, vdl VersionDocList, kbID string, versionID int64) (bool, error) {
+	if cs, ok := vdl.(CommitStore); ok {
+		return cs.HasCommittedVersion(ctx, kbID, versionID)
+	}
+	docs, err := vdl.ListDocIDs(ctx, kbID, versionID)
+	if err != nil {
+		return false, err
+	}
+	return len(docs) > 0, nil
+}
+
+// ListCommittedVersions returns all committed version IDs for kbID in ascending
+// order, falling back to ListVersions for stubs without CommitStore.
+func ListCommittedVersions(ctx context.Context, vdl VersionDocList, kbID string) ([]int64, error) {
+	if cs, ok := vdl.(CommitStore); ok {
+		return cs.ListCommittedVersions(ctx, kbID)
+	}
+	return vdl.ListVersions(ctx, kbID)
+}
+
+// MaxCommittedVersion returns the highest committed version ID for kbID (0 if
+// none), falling back to the tail of ListVersions for stubs without CommitStore.
+func MaxCommittedVersion(ctx context.Context, vdl VersionDocList, kbID string) (int64, error) {
+	if cs, ok := vdl.(CommitStore); ok {
+		return cs.MaxCommittedVersion(ctx, kbID)
+	}
+	versions, err := vdl.ListVersions(ctx, kbID)
+	if err != nil || len(versions) == 0 {
+		return 0, err
+	}
+	return versions[len(versions)-1], nil
+}

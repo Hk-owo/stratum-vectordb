@@ -11,6 +11,7 @@ import (
 	stratumerrors "stratum/internal/errors"
 	"stratum/internal/storage"
 	"stratum/internal/types"
+	"stratum/internal/versiondoc"
 )
 
 // Heartbeat receives one node's periodic "I am alive" and, if this node is the control
@@ -152,27 +153,26 @@ func (h *PushHandler) VersionPresence(ctx context.Context, req *pb.VersionPresen
 			"sync: VersionPresence: this node holds no storage")
 	}
 	kbID, versionID := req.GetKnowledgeBaseId(), req.GetVersionId()
-	docIDs, err := h.follower.versionDoc.ListDocIDs(ctx, kbID, versionID)
+	committed, err := versiondoc.HasCommittedVersion(ctx, h.follower.versionDoc, kbID, versionID)
 	if err != nil {
 		return nil, fmt.Errorf("sync: presence check (%s v%d): %w", kbID, versionID, err)
 	}
+	present := committed
+	if !present {
+		docIDs, listErr := h.follower.versionDoc.ListDocIDs(ctx, kbID, versionID)
+		if listErr != nil {
+			return nil, fmt.Errorf("sync: presence check (%s v%d): %w", kbID, versionID, listErr)
+		}
+		present = len(docIDs) > 0
+	}
 	return &pb.VersionPresenceResponse{
-		Present: len(docIDs) > 0,
+		Present: present,
 		NodeId:  h.nodeID,
 	}, nil
 }
 
-// LocalVersion implements DataSyncService.LocalVersion: it reports how far
-// this node's contiguous history reaches for the knowledge base, which is what
-// lets a node that is behind pick a peer able to fill its gap
-// (docs/参考/历史/Stratum_设计文档v13.md §7.6).
-func (h *PushHandler) LocalVersion(ctx context.Context, req *pb.LocalVersionRequest) (*pb.LocalVersionResponse, error) {
-	if _, err := h.bindPlacement(ctx, req.GetKnowledgeBaseId()); err != nil {
-		return nil, stratumerrors.ToGRPCStatus(err)
-	}
-	var version int64
-	if h.localVersion != nil {
-		version = h.localVersion.LocalVersionOf(req.GetKnowledgeBaseId())
-	}
-	return &pb.LocalVersionResponse{Version: version, NodeId: h.nodeID}, nil
+// Ping implements DataSyncService.Ping: lightweight storage liveness probe
+// without touching the control plane.
+func (h *PushHandler) Ping(_ context.Context, _ *pb.PingRequest) (*pb.PingResponse, error) {
+	return &pb.PingResponse{NodeId: h.nodeID}, nil
 }

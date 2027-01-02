@@ -64,11 +64,6 @@ type AdminServiceImpl struct {
 	// vouching for a storage layer it cannot see.
 	storageGate StorageDegradationSource
 
-	// reclaimDiag answers "which required replicas keep a knowledge base's §7.5 reclaim
-	// watermark unavailable". Optional: nil means this node cannot tell, which is
-	// reported as "judgement unavailable" rather than as "nothing is blocked".
-	reclaimDiag ReclaimDiagnosticsSource
-
 	// deleteVersionCoord runs the asynchronous cleanup ForceAbandonVersion starts.
 	// Optional: without it that RPC refuses rather than marking a version Deleting
 	// and leaving the reclamation to whoever happens to call DeleteVersion next.
@@ -139,31 +134,6 @@ type GCTriggerRunner interface {
 // WithGCTriggerRunner wires the on-demand tri-color GC runner into AdminService.
 func WithGCTriggerRunner(r GCTriggerRunner) AdminOption {
 	return func(s *AdminServiceImpl) { s.gcRunner = r }
-}
-
-// ReclaimBlockedReplica names one replica that kept a knowledge base's §7.5 reclaim
-// watermark unavailable, and why. It mirrors plane.ReclaimBlocker rather than importing
-// it, for the reason StorageDegradationSource mirrors the redundancy verdict instead of
-// reusing plane's enum: the service layer carries the answer, and the plane's vocabulary
-// does not cross that boundary.
-type ReclaimBlockedReplica struct {
-	Address string
-	// Reason is one of two stable wire names (see the ReclaimBlocker message in
-	// admin.proto): "unreachable" or "no_cursor_for_kb".
-	Reason string
-}
-
-// ReclaimDiagnosticsSource answers "which replicas kept this knowledge base's reclaim
-// watermark unavailable on this node's last pass". ok=false means the node has not judged
-// yet.
-type ReclaimDiagnosticsSource interface {
-	ReclaimBlockedReplicas(kbID string) ([]ReclaimBlockedReplica, bool)
-}
-
-// WithReclaimDiagnosticsSource wires the §7.5 watermark diagnosis that GetSystemStatus
-// reports.
-func WithReclaimDiagnosticsSource(src ReclaimDiagnosticsSource) AdminOption {
-	return func(s *AdminServiceImpl) { s.reclaimDiag = src }
 }
 
 // WithAdminLogger wires the logger the operator-facing actions write to. Optional:
@@ -335,8 +305,6 @@ func (s *AdminServiceImpl) GetSystemStatus(ctx context.Context, req *pb.GetSyste
 	var pendingVersions []types.VersionMeta
 	var failedPermanent []*pb.FailedVersion
 	var deleteFailed []string
-	var reclaimBlocked []*pb.ReclaimBlockedKB
-	reclaimJudgeable := false
 	if kbs, err := s.raftNode.ListKnowledgeBases(ctx); err == nil {
 		for _, kb := range kbs {
 			if kb.Status == types.KBStatusDeleteFailed {
@@ -360,18 +328,6 @@ func (s *AdminServiceImpl) GetSystemStatus(ctx context.Context, req *pb.GetSyste
 				}
 			}
 			failedPermanent = append(failedPermanent, failedVersionsOf(versions)...)
-
-			// §7.5: which replicas kept THIS knowledge base's reclaim watermark unavailable
-			// on this node's last pass. Per knowledge base, because the inputs are: a
-			// replica can hold others and nothing of this one.
-			if s.reclaimDiag != nil {
-				if blockers, ok := s.reclaimDiag.ReclaimBlockedReplicas(kb.KBID); ok {
-					reclaimJudgeable = true
-					if entry := reclaimBlockedKB(kb.KBID, blockers); entry != nil {
-						reclaimBlocked = append(reclaimBlocked, entry)
-					}
-				}
-			}
 		}
 	}
 
@@ -415,12 +371,8 @@ func (s *AdminServiceImpl) GetSystemStatus(ctx context.Context, req *pb.GetSyste
 		DataMissingVersions:     dataMissing,
 		FailedPermanentVersions: failedPermanent,
 		GcBlockedVersions:       s.gcBlockedVersions(),
-		Reclaim: &pb.ReclaimDiagnostics{
-			JudgementAvailable: reclaimJudgeable,
-			Blocked:            reclaimBlocked,
-		},
-		NodeState:     s.nodeStatePayload(),
-		VersionStates: s.versionStatePayload(),
+		NodeState:               s.nodeStatePayload(),
+		VersionStates:           s.versionStatePayload(),
 	}, nil
 }
 
@@ -462,20 +414,6 @@ func (s *AdminServiceImpl) versionStatePayload() []*pb.VersionStateEntry {
 			Since:     e.Since.Format(time.RFC3339),
 			Detail:    e.Detail,
 		})
-	}
-	return out
-}
-
-// reclaimBlockedKB maps one knowledge base's watermark blockers onto the status payload.
-// Nil when nothing blocks it, so a healthy fleet does not carry an entry per knowledge
-// base — the list only ever names what is actually stuck.
-func reclaimBlockedKB(kbID string, blockers []ReclaimBlockedReplica) *pb.ReclaimBlockedKB {
-	if len(blockers) == 0 {
-		return nil
-	}
-	out := &pb.ReclaimBlockedKB{KbId: kbID, Blockers: make([]*pb.ReclaimBlocker, 0, len(blockers))}
-	for _, b := range blockers {
-		out.Blockers = append(out.Blockers, &pb.ReclaimBlocker{Address: b.Address, Reason: b.Reason})
 	}
 	return out
 }

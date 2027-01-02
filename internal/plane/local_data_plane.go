@@ -11,7 +11,6 @@ import (
 	"stratum/internal/nodestate"
 	"stratum/internal/storage"
 	"stratum/internal/types"
-	"stratum/internal/wal"
 )
 
 // VersionPuller is the storage layer's data-transfer primitive: it copies one
@@ -27,13 +26,6 @@ type VersionPuller interface {
 	// every replica built every version. That flavour existed as PullVersion and
 	// was removed (internal/sync/follower.go carries the longer note).
 	PullVersionData(ctx context.Context, sourceAddr string, kbID string, versionID int64) error
-}
-
-// VersionChangesFetcher fetches the changes a peer recorded over a version range —
-// the client side of §7.5's delta backfill. *sync.VersionChangesPuller implements
-// it; declared here so this package does not depend on the transport.
-type VersionChangesFetcher interface {
-	ChangesInRange(ctx context.Context, peerAddr, kbID string, fromExclusive, toInclusive int64) (map[int64]wal.VersionDelta, error)
 }
 
 // DataVerifier reports whether this node's local stores already hold the
@@ -189,13 +181,11 @@ type LocalDataPlane struct {
 	nodeID          int64
 	indexMgr        IndexStore
 	puller          VersionPuller
-	changesFetcher  VersionChangesFetcher
 	localVersions   LocalVersionLister
 	liveness        VersionLivenessLister
 	verify          DataVerifier
 	resolve         SourceResolver
 	wal             TransactionWAL
-	cursorWAL       CursorStore
 	executor        VersionWriteExecutor
 	control         ControlPlane
 	activeMeta      ActiveVersionMetaReader
@@ -208,10 +198,8 @@ type LocalDataPlane struct {
 	replicaCount  int
 	cursorQuerier CursorQuerier
 
-	// reclaimDiag is what the last WAL reclaim pass found blocking each knowledge base.
-	reclaimDiag reclaimDiagnosis
-	dropper     VersionDataDropper
-	cleaner     VersionDataCleaner
+	dropper VersionDataDropper
+	cleaner VersionDataCleaner
 	// tombstones is this node's record of deletions it was told about (see
 	// SetVersionTombstones). Read on every landing path, drained by
 	// StartDeletedVersionRetry, and the home of this node's watermark into the
@@ -253,8 +241,6 @@ type LocalDataPlane struct {
 	// default — a var where a test shortens it, a const otherwise. The defaults
 	// are read ONCE, in NewLocalDataPlane, so a test must shrink its var before
 	// building the plane (every existing test does).
-	cursorWriteTimeout    time.Duration
-	cursorRetryDelay      time.Duration
 	confirmAttemptTimeout time.Duration
 	confirmRetryBackoff   time.Duration
 	confirmBudget         time.Duration
@@ -296,22 +282,6 @@ type LocalDataPlane struct {
 	// to observe here than "something landed". Guarded by versionMu: every change
 	// comes through advanceLocalVersion, which already holds it.
 	deletedReconcileDirty bool
-
-	// cursorMu guards cursorPending and cursorFlushing: the queue of cursor
-	// values waiting to be persisted, and the flag saying a flusher goroutine
-	// is already draining it.
-	//
-	// The queue exists because versionMu must never be held across IO. Every
-	// read path (EnsureIndex, announce, prune, a peer's cursor query) takes that
-	// lock, so an fsync inside it would stall all of them behind the disk. The
-	// value handed over here is read UNDER versionMu and queued outside it,
-	// which is what keeps the lock's critical section free of IO.
-	//
-	// Only the HIGHEST pending value per knowledge base is kept: the cursor is a
-	// scalar, so an intermediate value carries nothing the newer one does not.
-	cursorMu       sync.Mutex
-	cursorPending  map[string]int64
-	cursorFlushing bool
 
 	// takeoverMu guards pendingTakeovers: the §7.3 timers this node started
 	// for versions it received via fan-out, keyed like the failure counters.
@@ -400,11 +370,6 @@ type LocalDataPlaneConfig struct {
 	PullMaxDuration time.Duration
 	// WAL frames the storage layer's write transaction (WriteVersionData).
 	WAL TransactionWAL
-	// CursorWAL persists this node's contiguous data cursor, so a restart reads
-	// it back instead of inferring it from disk facts (docs/已实施/cursor-persistence-plan.md
-	// §3). Optional: without it the cursor stays in memory and startup falls back
-	// to the inference below, exactly as before.
-	CursorWAL CursorStore
 	// Executor performs the per-version storage writes inside that
 	// transaction.
 	Executor VersionWriteExecutor
@@ -417,10 +382,6 @@ type LocalDataPlaneConfig struct {
 	ActiveMeta ActiveVersionMetaReader
 	// Pusher replicates a written version to a peer replica.
 	Pusher VersionPusher
-	// ChangesFetcher fetches the changes a peer recorded over a version range, so
-	// a backfill can replay the delta instead of pulling every version in full
-	// (v13 §7.5). Optional: without it backfill always transfers full records.
-	ChangesFetcher VersionChangesFetcher
 	// LocalVersions enumerates the versions this node holds documents for, and Liveness
 	// answers which of them are still alive (plus how far allocation got). Both are what
 	// the deleted-version reconciliation needs (§10.6/§B), and the liveness read is also
@@ -624,7 +585,6 @@ func NewLocalDataPlane(cfg LocalDataPlaneConfig) *LocalDataPlane {
 	return &LocalDataPlane{
 		indexMgr:               cfg.IndexManager,
 		puller:                 cfg.Puller,
-		changesFetcher:         cfg.ChangesFetcher,
 		localVersions:          cfg.LocalVersions,
 		liveness:               cfg.Liveness,
 		tombstones:             cfg.VersionTombstones,
@@ -638,7 +598,6 @@ func NewLocalDataPlane(cfg LocalDataPlaneConfig) *LocalDataPlane {
 		verify:                 cfg.Verify,
 		resolve:                cfg.Resolve,
 		wal:                    cfg.WAL,
-		cursorWAL:              cfg.CursorWAL,
 		executor:               cfg.Executor,
 		control:                cfg.Control,
 		activeMeta:             cfg.ActiveMeta,
@@ -661,8 +620,6 @@ func NewLocalDataPlane(cfg LocalDataPlaneConfig) *LocalDataPlane {
 		selfDataSyncAddr:       cfg.SelfDataSyncAddr,
 		pullIdleTimeout:        cfg.PullIdleTimeout,
 		pullMaxDuration:        cfg.PullMaxDuration,
-		cursorWriteTimeout:     durationOr(cfg.CursorWriteTimeout, cursorWriteTimeout),
-		cursorRetryDelay:       durationOr(cfg.CursorRetryDelay, cursorRetryDelay),
 		confirmAttemptTimeout:  durationOr(cfg.ConfirmAttemptTimeout, confirmAttemptTimeout),
 		confirmRetryBackoff:    durationOr(cfg.ConfirmRetryBackoff, confirmRetryBackoff),
 		confirmBudget:          durationOr(cfg.ConfirmBudget, confirmBroadcastBudget),
@@ -679,7 +636,6 @@ func NewLocalDataPlane(cfg LocalDataPlaneConfig) *LocalDataPlane {
 		state:                  state,
 		logger:                 logger,
 		pendingTakeovers:       make(map[string]*takeoverWatch),
-		cursorPending:          make(map[string]int64),
 		standbyFailoverGrace:   failoverGrace,
 		standbyRecoveryGCGrace: recoveryGCGrace,
 		now:                    nowFn,

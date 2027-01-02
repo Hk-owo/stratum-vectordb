@@ -51,7 +51,14 @@ import (
 // version. That is the intended shape: a gap reads as a MISSING key, which is what
 // tells a lagging peer to fall back to a full-state transfer instead of applying a
 // range it never received (§7.5).
-func (w *FileWAL) Compact(ctx context.Context, keepThrough map[string]int64) error {
+// Compact rewrites the WAL as a pure local crash-recovery log, dropping every
+// already-committed transaction (BEGIN + VERSION_ID + COMMIT) and every
+// completed delete flow while preserving all uncommitted/in-flight records.
+//
+// Because peer data replication uses content-addressed manifest/diff pull
+// rather than cross-node WAL delta replay, WAL compaction is strictly local
+// and never blocked by slow or unreachable peers.
+func (w *FileWAL) Compact(ctx context.Context) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -67,8 +74,6 @@ func (w *FileWAL) Compact(ctx context.Context, keepThrough map[string]int64) err
 	if err != nil {
 		return fmt.Errorf("wal: compact: create %s: %w", tmpPath, err)
 	}
-	// Any failure below must leave the original log in place; only the temporary
-	// file is discarded.
 	committed := false
 	defer func() {
 		if !committed {
@@ -77,21 +82,7 @@ func (w *FileWAL) Compact(ctx context.Context, keepThrough map[string]int64) err
 		}
 	}()
 
-	// reclaimed records the versions whose BEGIN/VERSION_ID were left out, so the
-	// in-memory index can be trimmed to match. It deliberately does NOT drive COMMIT
-	// records: a COMMIT carries only a versionID, so a versionID-keyed set could
-	// match a different knowledge base's version and drop a live record. A COMMIT is
-	// nine bytes and Recover wants it, so keeping all of them is both simpler and
-	// safer than encoding an assumption about versionID reuse.
 	reclaimed := make(map[int64]bool)
-	// The newest cursor per knowledge base, read in a pass of its own before the
-	// rewrite. Compaction is a streaming rewrite and cannot know whether a cursor
-	// it just read is the newest one until it has seen the whole log — so the
-	// question is answered first, rather than by buffering records it may drop.
-	maxCursor, err := w.maxCursorByKB()
-	if err != nil {
-		return fmt.Errorf("wal: compact: scan cursor records: %w", err)
-	}
 	buf := bufio.NewWriter(out)
 
 	in, err := os.Open(w.path)
@@ -101,17 +92,7 @@ func (w *FileWAL) Compact(ctx context.Context, keepThrough map[string]int64) err
 	defer in.Close()
 	reader := bufio.NewReader(in)
 
-	// pending holds the BEGIN records that have not yet met their VERSION_ID, one per
-	// knowledge base. A BEGIN carries no versionID — the pairing is what identifies
-	// it — so the decision to keep or drop it can only be made once its VERSION_ID
-	// arrives; and since writes to different KBs are concurrent (M7 of
-	// docs/参考/code-review-2026-09-24.md), their pairs sit interleaved in the log, so a
-	// single slot would pair the wrong two records and drop a live transaction's
-	// replay input.
 	pending := make(map[string]*rawRecord)
-	// readOffset tracks where the record being read starts, so a damaged one can be
-	// reported by offset and, more importantly, so the tail can be told from damage
-	// in the middle (damageIsInTheMiddle).
 	var readOffset int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -122,16 +103,12 @@ func (w *FileWAL) Compact(ctx context.Context, keepThrough map[string]int64) err
 			if derr := damageRefusesRewrite("wal: compact", w.path, in, readOffset, err); derr != nil {
 				return derr
 			}
-			// The log ends here as far as this rewrite is concerned: everything read
-			// so far is the valid log, and the replacement file simply holds less.
 			break
 		}
 		readOffset += int64(len(raw.raw))
 
 		switch rec.kind {
 		case recordTypeBegin:
-			// An unpaired BEGIN means the previous transaction OF THIS KB never
-			// reached its VERSION_ID: keep it, exactly as Recover would need it.
 			if prev, ok := pending[raw.kbID]; ok {
 				if _, err := buf.Write(prev.raw); err != nil {
 					return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
@@ -141,38 +118,40 @@ func (w *FileWAL) Compact(ctx context.Context, keepThrough map[string]int64) err
 
 		case recordTypeVersionID:
 			paired := takePendingBegin(pending, rec.kbID)
-			if paired == nil {
-				// A VERSION_ID with no BEGIN of its own (a follower replaying the
-				// leader's log never wrote one). Nothing to pair, keep as is.
-				if _, err := buf.Write(raw.raw); err != nil {
-					return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
-				}
+			if w.committedVersions[rec.versionID] {
+				reclaimed[rec.versionID] = true
 				break
 			}
-			if w.reclaimable(paired.kbID, rec.versionID, keepThrough) {
-				reclaimed[rec.versionID] = true
-			} else {
+			if paired != nil {
 				if _, err := buf.Write(paired.raw); err != nil {
 					return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
 				}
-				if _, err := buf.Write(raw.raw); err != nil {
-					return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
-				}
 			}
-
-		case recordTypeCursor:
-			// Cursors are not changes: the reclaim watermark does not apply to
-			// them at all (see the doc comment). Only the newest value per
-			// knowledge base survives; an older one is dropped because the
-			// scalar it carries is already implied by the newer one.
-			if rec.versionID == maxCursor[rec.kbID] {
-				if _, err := buf.Write(raw.raw); err != nil {
-					return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
-				}
+			if _, err := buf.Write(raw.raw); err != nil {
+				return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
 			}
 
 		case recordTypeCommit:
-			// Kept unconditionally: see the note on reclaimed.
+			if w.committedVersions[rec.versionID] {
+				reclaimed[rec.versionID] = true
+				break
+			}
+			if _, err := buf.Write(raw.raw); err != nil {
+				return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
+			}
+
+		case recordTypeDeleteMark, recordTypeDeleteComplete:
+			if w.deleteCompleted[rec.kbID] {
+				break
+			}
+			if _, err := buf.Write(raw.raw); err != nil {
+				return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
+			}
+
+		case recordTypeVersionDeleteMark, recordTypeVersionDeleteComplete:
+			if w.versionDeleteDone[rec.versionID] {
+				break
+			}
 			if _, err := buf.Write(raw.raw); err != nil {
 				return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
 			}
@@ -183,9 +162,6 @@ func (w *FileWAL) Compact(ctx context.Context, keepThrough map[string]int64) err
 			}
 		}
 	}
-	// A BEGIN still waiting at the end of the log is an in-flight transaction: keep
-	// it, or a crash would have nothing left to replay. Order does not matter here —
-	// each one is kept for its own knowledge base.
 	for _, p := range pending {
 		if _, err := buf.Write(p.raw); err != nil {
 			return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
@@ -446,7 +422,6 @@ func (w *FileWAL) DeleteByKB(ctx context.Context, kbID string) error {
 	}
 	delete(w.deleteMarked, kbID)
 	delete(w.deleteCompleted, kbID)
-	delete(w.cursors, kbID)
 	delete(w.pendingBeginByKB, kbID)
 	delete(w.pendingVersionIDByKB, kbID)
 	for key := range w.replayCounters {
@@ -458,22 +433,6 @@ func (w *FileWAL) DeleteByKB(ctx context.Context, kbID string) error {
 		return fmt.Errorf("wal: delete by knowledge base: sync directory of %s: %w", w.path, dirSyncErr)
 	}
 	return nil
-}
-
-// reclaimable reports whether versionID's BEGIN record may be dropped for kbID.
-// Every "no" answer is the safe direction, so the reasons are deliberately not
-// distinguished.
-func (w *FileWAL) reclaimable(kbID string, versionID int64, keepThrough map[string]int64) bool {
-	watermark, ok := keepThrough[kbID]
-	if !ok {
-		return false
-	}
-	if versionID > watermark {
-		return false
-	}
-	// Uncommitted means Recover still needs it: the log is the only place the
-	// replay input exists.
-	return w.committedVersions[versionID]
 }
 
 // rawRecord is a record plus the exact bytes it occupied, so compaction can copy it
@@ -548,7 +507,7 @@ func readRawRecord(r *bufio.Reader) (parsedRecord, *rawRecord, error) {
 	switch rec.kind {
 	case recordTypeBegin:
 		raw.kbID = rec.begin.kbID
-	case recordTypeVersionID, recordTypeCursor:
+	case recordTypeVersionID:
 		raw.kbID = rec.kbID
 	}
 	return rec, raw, nil
@@ -569,42 +528,4 @@ func damageRefusesRewrite(op, path string, f *os.File, recordStart int64, cause 
 		return fmt.Errorf("%s: %w", op, err)
 	}
 	return nil
-}
-
-// maxCursorByKB returns the highest CURSOR value recorded per knowledge base. It
-// is the pre-scan Compact needs: the rewrite keeps the newest cursor record of
-// each knowledge base and drops the rest (the value is a scalar, so an older
-// record says nothing the newer one does not).
-//
-// It obeys the same rule as the rewrite itself (damageRefusesRewrite): a tail a
-// crash left behind ends the scan, because everything before it is the valid log,
-// while damage in the middle refuses the compaction rather than letting the scan
-// answer a question about a log that is not fully readable.
-func (w *FileWAL) maxCursorByKB() (map[string]int64, error) {
-	in, err := os.Open(w.path)
-	if err != nil {
-		return nil, err
-	}
-	defer in.Close()
-
-	out := make(map[string]int64)
-	reader := bufio.NewReader(in)
-	var readOffset int64
-	for {
-		rec, raw, err := readRawRecord(reader)
-		if err != nil {
-			if derr := damageRefusesRewrite("wal: compact", w.path, in, readOffset, err); derr != nil {
-				return nil, derr
-			}
-			break
-		}
-		readOffset += int64(len(raw.raw))
-		if rec.kind != recordTypeCursor {
-			continue
-		}
-		if rec.versionID > out[rec.kbID] {
-			out[rec.kbID] = rec.versionID
-		}
-	}
-	return out, nil
 }

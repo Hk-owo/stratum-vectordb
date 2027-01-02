@@ -45,12 +45,13 @@ const (
 	DataSyncService_FenceKBReplica_FullMethodName            = "/stratum.DataSyncService/FenceKBReplica"
 	DataSyncService_ExecuteVersionWrite_FullMethodName       = "/stratum.DataSyncService/ExecuteVersionWrite"
 	DataSyncService_PullVersionData_FullMethodName           = "/stratum.DataSyncService/PullVersionData"
-	DataSyncService_PullVersionChanges_FullMethodName        = "/stratum.DataSyncService/PullVersionChanges"
+	DataSyncService_PullVersionManifest_FullMethodName       = "/stratum.DataSyncService/PullVersionManifest"
+	DataSyncService_PullVersionDiff_FullMethodName           = "/stratum.DataSyncService/PullVersionDiff"
+	DataSyncService_Ping_FullMethodName                      = "/stratum.DataSyncService/Ping"
 	DataSyncService_Heartbeat_FullMethodName                 = "/stratum.DataSyncService/Heartbeat"
 	DataSyncService_GetChainTails_FullMethodName             = "/stratum.DataSyncService/GetChainTails"
 	DataSyncService_PushVersionData_FullMethodName           = "/stratum.DataSyncService/PushVersionData"
 	DataSyncService_VersionPresence_FullMethodName           = "/stratum.DataSyncService/VersionPresence"
-	DataSyncService_LocalVersion_FullMethodName              = "/stratum.DataSyncService/LocalVersion"
 	DataSyncService_DeleteVersionData_FullMethodName         = "/stratum.DataSyncService/DeleteVersionData"
 	DataSyncService_ConfirmVersionWrite_FullMethodName       = "/stratum.DataSyncService/ConfirmVersionWrite"
 	DataSyncService_FetchIndexData_FullMethodName            = "/stratum.DataSyncService/FetchIndexData"
@@ -90,15 +91,16 @@ type DataSyncServiceClient interface {
 	// than on the control leader. Idempotent per (kb, version).
 	ExecuteVersionWrite(ctx context.Context, in *ExecuteVersionWriteRequest, opts ...grpc.CallOption) (*ExecuteVersionWriteResponse, error)
 	PullVersionData(ctx context.Context, in *PullVersionDataRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SyncEntry], error)
-	// PullVersionChanges streams the recorded CHANGES for a range of versions, so a
-	// node that is behind can replay the delta instead of pulling each version's
-	// full record set (§7.5). The writer's WAL already holds them — the same BEGIN
-	// record crash recovery replays — so this reads one store for a second purpose.
-	//
-	// Gaps are visible, not silent: a version with no record is simply not sent, and
-	// the caller must fall back to a full state transfer rather than apply the range
-	// as if those versions changed nothing.
-	PullVersionChanges(ctx context.Context, in *PullVersionChangesRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[VersionChanges], error)
+	// PullVersionManifest streams the doc_ids and chunk_ids belonging to
+	// (knowledge_base_id, version_id) in bounded batches so a follower can compute
+	// the content-addressed diff locally before fetching missing records.
+	PullVersionManifest(ctx context.Context, in *PullVersionManifestRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[VersionManifestChunk], error)
+	// PullVersionDiff streams only the requested doc_ids (DocStore + ChunkDocMapper)
+	// and chunk_ids (SF16 vectors) for (knowledge_base_id, version_id).
+	PullVersionDiff(ctx context.Context, in *PullVersionDiffRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SyncEntry], error)
+	// Ping is a lightweight control-plane-free liveness probe for storage nodes
+	// (used by router circuit-breaker recovery probes).
+	Ping(ctx context.Context, in *PingRequest, opts ...grpc.CallOption) (*PingResponse, error)
 	// Heartbeat is a storage node's periodic "I am alive" to the control leader. The leader
 	// keeps when each node last spoke, in memory, and judges storage redundancy from that.
 	// It stays the same size however many knowledge bases exist, which is why it carries no
@@ -123,11 +125,6 @@ type DataSyncServiceClient interface {
 	// that is merely unbuilt from one whose data never landed anywhere
 	// (docs/参考/历史/Stratum_设计文档v13.md §7.12 step ① — the block-report union).
 	VersionPresence(ctx context.Context, in *VersionPresenceRequest, opts ...grpc.CallOption) (*VersionPresenceResponse, error)
-	// LocalVersion reports this node's contiguous data cursor for a knowledge
-	// base: the highest version whose history it holds completely. A node that
-	// is behind uses it to find a peer able to fill its gap instead of always
-	// asking the leader (docs/参考/历史/Stratum_设计文档v13.md §7.6).
-	LocalVersion(ctx context.Context, in *LocalVersionRequest, opts ...grpc.CallOption) (*LocalVersionResponse, error)
 	// DeleteVersionData reclaims a version's physical data on the receiving
 	// node. The control layer broadcasts it to *every* candidate replica when it
 	// declares a version FAILED_PERMANENT, because it does not know which
@@ -270,13 +267,13 @@ func (c *dataSyncServiceClient) PullVersionData(ctx context.Context, in *PullVer
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type DataSyncService_PullVersionDataClient = grpc.ServerStreamingClient[SyncEntry]
 
-func (c *dataSyncServiceClient) PullVersionChanges(ctx context.Context, in *PullVersionChangesRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[VersionChanges], error) {
+func (c *dataSyncServiceClient) PullVersionManifest(ctx context.Context, in *PullVersionManifestRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[VersionManifestChunk], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &DataSyncService_ServiceDesc.Streams[2], DataSyncService_PullVersionChanges_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &DataSyncService_ServiceDesc.Streams[2], DataSyncService_PullVersionManifest_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
-	x := &grpc.GenericClientStream[PullVersionChangesRequest, VersionChanges]{ClientStream: stream}
+	x := &grpc.GenericClientStream[PullVersionManifestRequest, VersionManifestChunk]{ClientStream: stream}
 	if err := x.ClientStream.SendMsg(in); err != nil {
 		return nil, err
 	}
@@ -287,7 +284,36 @@ func (c *dataSyncServiceClient) PullVersionChanges(ctx context.Context, in *Pull
 }
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type DataSyncService_PullVersionChangesClient = grpc.ServerStreamingClient[VersionChanges]
+type DataSyncService_PullVersionManifestClient = grpc.ServerStreamingClient[VersionManifestChunk]
+
+func (c *dataSyncServiceClient) PullVersionDiff(ctx context.Context, in *PullVersionDiffRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SyncEntry], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &DataSyncService_ServiceDesc.Streams[3], DataSyncService_PullVersionDiff_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[PullVersionDiffRequest, SyncEntry]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type DataSyncService_PullVersionDiffClient = grpc.ServerStreamingClient[SyncEntry]
+
+func (c *dataSyncServiceClient) Ping(ctx context.Context, in *PingRequest, opts ...grpc.CallOption) (*PingResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PingResponse)
+	err := c.cc.Invoke(ctx, DataSyncService_Ping_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
 
 func (c *dataSyncServiceClient) Heartbeat(ctx context.Context, in *HeartbeatRequest, opts ...grpc.CallOption) (*HeartbeatResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
@@ -311,7 +337,7 @@ func (c *dataSyncServiceClient) GetChainTails(ctx context.Context, in *GetChainT
 
 func (c *dataSyncServiceClient) PushVersionData(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[SyncEntry, PushVersionDataResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &DataSyncService_ServiceDesc.Streams[3], DataSyncService_PushVersionData_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &DataSyncService_ServiceDesc.Streams[4], DataSyncService_PushVersionData_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -326,16 +352,6 @@ func (c *dataSyncServiceClient) VersionPresence(ctx context.Context, in *Version
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(VersionPresenceResponse)
 	err := c.cc.Invoke(ctx, DataSyncService_VersionPresence_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *dataSyncServiceClient) LocalVersion(ctx context.Context, in *LocalVersionRequest, opts ...grpc.CallOption) (*LocalVersionResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(LocalVersionResponse)
-	err := c.cc.Invoke(ctx, DataSyncService_LocalVersion_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -364,7 +380,7 @@ func (c *dataSyncServiceClient) ConfirmVersionWrite(ctx context.Context, in *Con
 
 func (c *dataSyncServiceClient) FetchIndexData(ctx context.Context, in *FetchIndexDataRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[IndexChunk], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &DataSyncService_ServiceDesc.Streams[4], DataSyncService_FetchIndexData_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &DataSyncService_ServiceDesc.Streams[5], DataSyncService_FetchIndexData_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -424,15 +440,16 @@ type DataSyncServiceServer interface {
 	// than on the control leader. Idempotent per (kb, version).
 	ExecuteVersionWrite(context.Context, *ExecuteVersionWriteRequest) (*ExecuteVersionWriteResponse, error)
 	PullVersionData(*PullVersionDataRequest, grpc.ServerStreamingServer[SyncEntry]) error
-	// PullVersionChanges streams the recorded CHANGES for a range of versions, so a
-	// node that is behind can replay the delta instead of pulling each version's
-	// full record set (§7.5). The writer's WAL already holds them — the same BEGIN
-	// record crash recovery replays — so this reads one store for a second purpose.
-	//
-	// Gaps are visible, not silent: a version with no record is simply not sent, and
-	// the caller must fall back to a full state transfer rather than apply the range
-	// as if those versions changed nothing.
-	PullVersionChanges(*PullVersionChangesRequest, grpc.ServerStreamingServer[VersionChanges]) error
+	// PullVersionManifest streams the doc_ids and chunk_ids belonging to
+	// (knowledge_base_id, version_id) in bounded batches so a follower can compute
+	// the content-addressed diff locally before fetching missing records.
+	PullVersionManifest(*PullVersionManifestRequest, grpc.ServerStreamingServer[VersionManifestChunk]) error
+	// PullVersionDiff streams only the requested doc_ids (DocStore + ChunkDocMapper)
+	// and chunk_ids (SF16 vectors) for (knowledge_base_id, version_id).
+	PullVersionDiff(*PullVersionDiffRequest, grpc.ServerStreamingServer[SyncEntry]) error
+	// Ping is a lightweight control-plane-free liveness probe for storage nodes
+	// (used by router circuit-breaker recovery probes).
+	Ping(context.Context, *PingRequest) (*PingResponse, error)
 	// Heartbeat is a storage node's periodic "I am alive" to the control leader. The leader
 	// keeps when each node last spoke, in memory, and judges storage redundancy from that.
 	// It stays the same size however many knowledge bases exist, which is why it carries no
@@ -457,11 +474,6 @@ type DataSyncServiceServer interface {
 	// that is merely unbuilt from one whose data never landed anywhere
 	// (docs/参考/历史/Stratum_设计文档v13.md §7.12 step ① — the block-report union).
 	VersionPresence(context.Context, *VersionPresenceRequest) (*VersionPresenceResponse, error)
-	// LocalVersion reports this node's contiguous data cursor for a knowledge
-	// base: the highest version whose history it holds completely. A node that
-	// is behind uses it to find a peer able to fill its gap instead of always
-	// asking the leader (docs/参考/历史/Stratum_设计文档v13.md §7.6).
-	LocalVersion(context.Context, *LocalVersionRequest) (*LocalVersionResponse, error)
 	// DeleteVersionData reclaims a version's physical data on the receiving
 	// node. The control layer broadcasts it to *every* candidate replica when it
 	// declares a version FAILED_PERMANENT, because it does not know which
@@ -523,8 +535,14 @@ func (UnimplementedDataSyncServiceServer) ExecuteVersionWrite(context.Context, *
 func (UnimplementedDataSyncServiceServer) PullVersionData(*PullVersionDataRequest, grpc.ServerStreamingServer[SyncEntry]) error {
 	return status.Errorf(codes.Unimplemented, "method PullVersionData not implemented")
 }
-func (UnimplementedDataSyncServiceServer) PullVersionChanges(*PullVersionChangesRequest, grpc.ServerStreamingServer[VersionChanges]) error {
-	return status.Errorf(codes.Unimplemented, "method PullVersionChanges not implemented")
+func (UnimplementedDataSyncServiceServer) PullVersionManifest(*PullVersionManifestRequest, grpc.ServerStreamingServer[VersionManifestChunk]) error {
+	return status.Errorf(codes.Unimplemented, "method PullVersionManifest not implemented")
+}
+func (UnimplementedDataSyncServiceServer) PullVersionDiff(*PullVersionDiffRequest, grpc.ServerStreamingServer[SyncEntry]) error {
+	return status.Errorf(codes.Unimplemented, "method PullVersionDiff not implemented")
+}
+func (UnimplementedDataSyncServiceServer) Ping(context.Context, *PingRequest) (*PingResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method Ping not implemented")
 }
 func (UnimplementedDataSyncServiceServer) Heartbeat(context.Context, *HeartbeatRequest) (*HeartbeatResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Heartbeat not implemented")
@@ -537,9 +555,6 @@ func (UnimplementedDataSyncServiceServer) PushVersionData(grpc.ClientStreamingSe
 }
 func (UnimplementedDataSyncServiceServer) VersionPresence(context.Context, *VersionPresenceRequest) (*VersionPresenceResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method VersionPresence not implemented")
-}
-func (UnimplementedDataSyncServiceServer) LocalVersion(context.Context, *LocalVersionRequest) (*LocalVersionResponse, error) {
-	return nil, status.Errorf(codes.Unimplemented, "method LocalVersion not implemented")
 }
 func (UnimplementedDataSyncServiceServer) DeleteVersionData(context.Context, *DeleteVersionDataRequest) (*DeleteVersionDataResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method DeleteVersionData not implemented")
@@ -722,16 +737,45 @@ func _DataSyncService_PullVersionData_Handler(srv interface{}, stream grpc.Serve
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type DataSyncService_PullVersionDataServer = grpc.ServerStreamingServer[SyncEntry]
 
-func _DataSyncService_PullVersionChanges_Handler(srv interface{}, stream grpc.ServerStream) error {
-	m := new(PullVersionChangesRequest)
+func _DataSyncService_PullVersionManifest_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(PullVersionManifestRequest)
 	if err := stream.RecvMsg(m); err != nil {
 		return err
 	}
-	return srv.(DataSyncServiceServer).PullVersionChanges(m, &grpc.GenericServerStream[PullVersionChangesRequest, VersionChanges]{ServerStream: stream})
+	return srv.(DataSyncServiceServer).PullVersionManifest(m, &grpc.GenericServerStream[PullVersionManifestRequest, VersionManifestChunk]{ServerStream: stream})
 }
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type DataSyncService_PullVersionChangesServer = grpc.ServerStreamingServer[VersionChanges]
+type DataSyncService_PullVersionManifestServer = grpc.ServerStreamingServer[VersionManifestChunk]
+
+func _DataSyncService_PullVersionDiff_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(PullVersionDiffRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(DataSyncServiceServer).PullVersionDiff(m, &grpc.GenericServerStream[PullVersionDiffRequest, SyncEntry]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type DataSyncService_PullVersionDiffServer = grpc.ServerStreamingServer[SyncEntry]
+
+func _DataSyncService_Ping_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PingRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DataSyncServiceServer).Ping(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DataSyncService_Ping_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DataSyncServiceServer).Ping(ctx, req.(*PingRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
 
 func _DataSyncService_Heartbeat_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(HeartbeatRequest)
@@ -790,24 +834,6 @@ func _DataSyncService_VersionPresence_Handler(srv interface{}, ctx context.Conte
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(DataSyncServiceServer).VersionPresence(ctx, req.(*VersionPresenceRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _DataSyncService_LocalVersion_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(LocalVersionRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(DataSyncServiceServer).LocalVersion(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: DataSyncService_LocalVersion_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(DataSyncServiceServer).LocalVersion(ctx, req.(*LocalVersionRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -913,6 +939,10 @@ var DataSyncService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _DataSyncService_ExecuteVersionWrite_Handler,
 		},
 		{
+			MethodName: "Ping",
+			Handler:    _DataSyncService_Ping_Handler,
+		},
+		{
 			MethodName: "Heartbeat",
 			Handler:    _DataSyncService_Heartbeat_Handler,
 		},
@@ -923,10 +953,6 @@ var DataSyncService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "VersionPresence",
 			Handler:    _DataSyncService_VersionPresence_Handler,
-		},
-		{
-			MethodName: "LocalVersion",
-			Handler:    _DataSyncService_LocalVersion_Handler,
 		},
 		{
 			MethodName: "DeleteVersionData",
@@ -953,8 +979,13 @@ var DataSyncService_ServiceDesc = grpc.ServiceDesc{
 			ServerStreams: true,
 		},
 		{
-			StreamName:    "PullVersionChanges",
-			Handler:       _DataSyncService_PullVersionChanges_Handler,
+			StreamName:    "PullVersionManifest",
+			Handler:       _DataSyncService_PullVersionManifest_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "PullVersionDiff",
+			Handler:       _DataSyncService_PullVersionDiff_Handler,
 			ServerStreams: true,
 		},
 		{

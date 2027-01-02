@@ -69,7 +69,7 @@ func (d *LocalDataPlane) ensureData(ctx context.Context, kbID string, versionID 
 	if d.skipIfDeleted(ctx, kbID, versionID, op) {
 		return nil
 	}
-	if d.localVersionOf(kbID) >= versionID {
+	if d.HasCommittedVersion(ctx, kbID, versionID) {
 		return nil
 	}
 	addr, ok, err := d.resolveSource(ctx, kbID, versionID)
@@ -99,7 +99,7 @@ func (d *LocalDataPlane) ensureData(ctx context.Context, kbID string, versionID 
 				op, kbID, versionID, time.Since(start).Round(time.Millisecond), attempts,
 				d.localVersionOf(kbID), err)
 		}
-		if d.localVersionOf(kbID) >= versionID {
+		if d.HasCommittedVersion(ctx, kbID, versionID) {
 			d.watchForDurability(ctx, kbID, versionID)
 			return nil
 		}
@@ -242,78 +242,6 @@ func (d *LocalDataPlane) ensureOwnIndex(ctx context.Context, kbID string, versio
 		return fmt.Errorf("plane: ensureOwnIndex(%s, %d): schedule the build: %w", kbID, versionID, err)
 	}
 	return nil
-}
-
-// holdsVersionLocally reports whether this node holds the version's data —
-// judged only by facts about this node and the version's own metadata — and
-// says why, so the startup log shows an operator which version broke the chain.
-//
-// Deprecated: this is the FALLBACK, reached only for a knowledge base that has
-// no persisted cursor record — an older WAL, or one this node has not advanced
-// since the record type existed (docs/已实施/cursor-persistence-plan.md §3.5). Every
-// knowledge base with a record is answered by that record instead, which is the
-// only evidence here that is not a cache: both branches below bottom out in an
-// index artifact, which the retention policy is free to delete.
-//
-// The order matters, and the artifact is consulted first: of the three facts it
-// is the only one backed by a completed build, so no inference is involved. The
-// two document-set facts follow, because a version with no document set has no
-// artifact either — the index manager answers "version has no chunks; nothing to
-// build" for it — and a disk-only order would report a gap where there is none
-// and stop the recovery at the very first version of the knowledge base.
-//
-// An absent artifact is NOT evidence of absence for a version that HAS a
-// document set: §8.6(b) builds lazily, so such a version may legitimately have
-// no local artifact while its records sit in the stores. That case is reported
-// as "not held" — conservative on purpose, since claiming a version whose
-// records did not land would make this node serve an incomplete result instead
-// of refusing. The cost is a cursor that stays low (and a replica the station
-// keeps off) rather than a wrong answer.
-func (d *LocalDataPlane) holdsVersionLocally(ctx context.Context, kbID string, v types.VersionMeta) (string, bool) {
-	if d.hasLocalArtifact(ctx, kbID, v.VersionID) {
-		return "local artifact", true
-	}
-	if v.DocIDSetHash == emptyDocIDSetHash {
-		// The empty set IS this version's content: there is nothing on disk to look for
-		// and nothing to fetch from anyone. This is what keeps an empty knowledge base
-		// servable, and it is the ONLY thing that may claim a version this node holds no
-		// artifact for.
-		//
-		// It used to be a second branch as well — "durable DATA with no committed
-		// digest" — and that branch is gone because it could not tell two states apart.
-		// A version carrying real documents whose digest was never committed has
-		// exactly that pair, since a cursor promotion (§7.9) settles the data side
-		// without a digest. Reading it as "I hold this" is what let a replica that had
-		// missed ONE version report the whole chain as its cursor and then skip the fetch
-		// it needed (measured: cursor recovery returned v6 for a node holding only v5, so
-		// EnsureIndex concluded there was nothing to do — and the node stayed without
-		// the data while claiming to have it).
-		//
-		// The control layer now records the empty set's digest when it creates a version
-		// with no document changes, so "no documents" travels as a value instead of
-		// being inferred — see types.EmptyDocIDSetHash and the doc_id_set_hash field.
-		return "empty document set", true
-	}
-	return "no local artifact", false
-}
-
-// hasLocalArtifact reports whether this node holds the version's artifact on
-// disk. A missing index store means "no".
-//
-// Deprecated: only the holdsVersionLocally fallback calls this. An artifact is a
-// cache, not a source of truth about what this node holds — the persisted cursor
-// record is (docs/已实施/cursor-persistence-plan.md §4.1).
-func (d *LocalDataPlane) hasLocalArtifact(ctx context.Context, kbID string, versionID int64) bool {
-	if d.indexMgr == nil {
-		return false
-	}
-	exists, err := d.indexMgr.IndexExists(ctx, kbID, versionID)
-	if err != nil {
-		d.logger.Warn("plane: cursor recovery: IndexExists failed",
-			zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(err))
-		return false
-	}
-	return exists
 }
 
 // ReconcileIndexes is the storage layer's half of the startup reconcile — the
@@ -566,7 +494,7 @@ func (d *LocalDataPlane) SyncActiveArtifactToDisk(ctx context.Context, kbID stri
 		return nil
 	}
 	activeID := kb.ActiveVersionID
-	if d.localVersionOf(kbID) < activeID {
+	if !d.HasCommittedVersion(boundCtx, kbID, activeID) {
 		return nil
 	}
 
@@ -606,20 +534,29 @@ func (d *LocalDataPlane) SyncActiveArtifactToDisk(ctx context.Context, kbID stri
 		return err
 	}
 
-	// Static rank-2+: requires peer liveness/cursor probing.
-	if d.cursorQuerier == nil {
+	// Static rank-2+: probe Top-2 peer liveness and active-version presence.
+	if d.presence == nil && d.cursorQuerier == nil {
 		return nil
 	}
 	top2 := ranked[:2]
 	peerOK := make(map[string]bool, 2)
-	peerCursor := make(map[string]int64, 2)
+	peerHasActive := make(map[string]bool, 2)
 	for _, p := range top2 {
 		peerCtx, cancel := context.WithTimeout(boundCtx, d.peerCursorTimeoutOrDefault())
+		if d.presence != nil {
+			has, probeErr := d.presence.HasVersion(peerCtx, p, kbID, activeID)
+			cancel()
+			if probeErr == nil {
+				peerOK[p] = true
+				peerHasActive[p] = has
+			}
+			continue
+		}
 		cursor, probeErr := d.cursorQuerier.LocalVersionOf(peerCtx, p, kbID)
 		cancel()
 		if probeErr == nil {
 			peerOK[p] = true
-			peerCursor[p] = cursor
+			peerHasActive[p] = cursor >= activeID
 		}
 	}
 
@@ -691,8 +628,8 @@ func (d *LocalDataPlane) SyncActiveArtifactToDisk(ctx context.Context, kbID stri
 		d.standbyMu.Unlock()
 		return err
 	}
-	bothRecovered := peerOK[top2[0]] && peerCursor[top2[0]] >= activeID &&
-		peerOK[top2[1]] && peerCursor[top2[1]] >= activeID
+	bothRecovered := peerOK[top2[0]] && peerHasActive[top2[0]] &&
+		peerOK[top2[1]] && peerHasActive[top2[1]]
 
 	var readyToGC bool
 	d.standbyMu.Lock()

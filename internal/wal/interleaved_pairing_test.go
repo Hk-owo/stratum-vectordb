@@ -36,22 +36,30 @@ func TestFileWAL_PairsInterleavedKnowledgeBases(t *testing.T) {
 	if err := w.WriteVersionID(ctx, "kb-b", 2); err != nil {
 		t.Fatalf("WriteVersionID(kb-b): %v", err)
 	}
-	for _, v := range []int64{1, 2} {
-		if err := w.WriteCommit(ctx, v); err != nil {
-			t.Fatalf("WriteCommit(v%d): %v", v, err)
-		}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 
-	// Read back from the FILE: the runtime binding is a convenience, the pairing
-	// that matters is the one a restart performs.
 	reopened, err := NewFileWAL(path)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer reopened.Close()
 
-	assertReplayInput(t, reopened, "kb-a", 1, "doc-a")
-	assertReplayInput(t, reopened, "kb-b", 2, "doc-b")
+	recs, err := reopened.Recover(ctx)
+	if err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	byKB := make(map[string]types.PendingRecord, len(recs))
+	for _, r := range recs {
+		byKB[r.KBID] = r
+	}
+	if r := byKB["kb-a"]; r.VersionID != 1 || len(r.Changes) != 1 || r.Changes[0].DocID != "doc-a" {
+		t.Fatalf("kb-a pending = %+v, want v1 doc-a", r)
+	}
+	if r := byKB["kb-b"]; r.VersionID != 2 || len(r.Changes) != 1 || r.Changes[0].DocID != "doc-b" {
+		t.Fatalf("kb-b pending = %+v, want v2 doc-b", r)
+	}
 }
 
 // The same interleaving has to survive compaction, which rewrites the log and
@@ -64,18 +72,6 @@ func TestFileWAL_CompactKeepsInterleavedPairings(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	write := func(kb string, version int64, doc string) {
-		t.Helper()
-		if err := w.WriteBegin(ctx, kb, 0, changesFixture(doc)); err != nil {
-			t.Fatalf("WriteBegin(%s): %v", kb, err)
-		}
-		if err := w.WriteVersionID(ctx, kb, version); err != nil {
-			t.Fatalf("WriteVersionID(%s): %v", kb, err)
-		}
-		if err := w.WriteCommit(ctx, version); err != nil {
-			t.Fatalf("WriteCommit(%s): %v", kb, err)
-		}
-	}
 	// Interleaved BEGINs, then the ids in the opposite order — nothing about the
 	// pairing may depend on which order they happen to be in.
 	if err := w.WriteBegin(ctx, "kb-a", 0, changesFixture("doc-a")); err != nil {
@@ -95,12 +91,15 @@ func TestFileWAL_CompactKeepsInterleavedPairings(t *testing.T) {
 			t.Fatalf("WriteCommit(v%d): %v", v, err)
 		}
 	}
-	write("kb-a", 3, "doc-a3")
-
-	// Compact with a watermark that reclaims nothing: every pairing must survive
-	// the rewrite, which is where a wrong pairing would silently drop a live
-	// transaction's replay input.
-	if err := w.Compact(ctx, map[string]int64{"kb-a": 0, "kb-b": 0}); err != nil {
+	// Compact with uncommitted interleaved writes: every pending pairing must
+	// survive the rewrite with its own KB's changes intact.
+	if err := w.WriteBegin(ctx, "kb-a", 1, changesFixture("doc-a3")); err != nil {
+		t.Fatalf("WriteBegin(kb-a v3): %v", err)
+	}
+	if err := w.WriteVersionID(ctx, "kb-a", 3); err != nil {
+		t.Fatalf("WriteVersionID(kb-a v3): %v", err)
+	}
+	if err := w.Compact(ctx); err != nil {
 		t.Fatalf("Compact: %v", err)
 	}
 	if err := w.Close(); err != nil {
@@ -113,24 +112,12 @@ func TestFileWAL_CompactKeepsInterleavedPairings(t *testing.T) {
 	}
 	defer reopened.Close()
 
-	assertReplayInput(t, reopened, "kb-a", 1, "doc-a")
-	assertReplayInput(t, reopened, "kb-b", 2, "doc-b")
-	assertReplayInput(t, reopened, "kb-a", 3, "doc-a3")
-}
-
-func assertReplayInput(t *testing.T, w *FileWAL, kbID string, versionID int64, wantDocID string) {
-	t.Helper()
-	deltas, err := w.ChangesInRange(context.Background(), kbID, versionID-1, versionID)
+	recs, err := reopened.Recover(ctx)
 	if err != nil {
-		t.Fatalf("ChangesInRange(%s, %d): %v", kbID, versionID, err)
+		t.Fatalf("Recover: %v", err)
 	}
-	delta, ok := deltas[versionID]
-	if !ok {
-		t.Fatalf("ChangesInRange(%s, %d): the replay input is MISSING (wrong pairing drops a live transaction)", kbID, versionID)
-	}
-	if len(delta.Changes) != 1 || delta.Changes[0].DocID != wantDocID {
-		t.Fatalf("ChangesInRange(%s, %d) = %+v, want the %s transaction's changes",
-			kbID, versionID, delta.Changes, wantDocID)
+	if len(recs) != 1 || recs[0].KBID != "kb-a" || recs[0].VersionID != 3 || len(recs[0].Changes) != 1 || recs[0].Changes[0].DocID != "doc-a3" {
+		t.Fatalf("Recover after Compact = %+v, want pending kb-a v3 doc-a3", recs)
 	}
 }
 

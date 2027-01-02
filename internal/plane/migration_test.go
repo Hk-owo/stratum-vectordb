@@ -111,24 +111,6 @@ func TestMigrationExecutionFenceWaitsForWholeLocalTransaction(t *testing.T) {
 	}
 }
 
-func TestMigrationPreparationProtectsWALRecoverySource(t *testing.T) {
-	dir := overlapDirectory(t)
-	if err := dir.BeginMigration(storage.MigrationRequest{OperationID: "move", KBID: "A", ExpectedEpoch: 1, FromID: 3, ToID: 4}); err != nil {
-		t.Fatal(err)
-	}
-	w := &recordingCompactorWAL{}
-	q := &peerCursors{cursors: map[string]map[string]int64{"s1": {"A": 20}, "s3": {"A": 20}}}
-	d := reclaimPlane(t, w, q, nil, "A")
-	d.nodeID = 2
-	d.placements = resolverOf(dir)
-	if used, err := d.ReclaimChanges(context.Background()); err != nil || len(used) != 0 || len(w.compactions) != 0 {
-		t.Fatal("active migration lost WAL recovery source:", used, err)
-	}
-	if len(q.asked) != 0 {
-		t.Fatal("protected KB was scanned for reclamation")
-	}
-}
-
 type migrationDirectoryView struct{ d storage.Directory }
 
 func (v migrationDirectoryView) StorageDirectory(context.Context) (storage.Directory, error) {

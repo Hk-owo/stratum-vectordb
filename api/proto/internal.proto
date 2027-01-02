@@ -211,7 +211,7 @@ message MigrationStageEntry { int64 source_node_id = 1; int64 target_node_id = 2
 // The target's proof that it wrote the staged artifact into its own stores.
 message MigrationInstallEntry { int64 source_node_id = 1; int64 target_node_id = 2; string manifest_sha256 = 3; string stage_sha256 = 4; uint64 version_count = 5; uint64 document_count = 6; uint64 chunk_count = 7; }
 // Local serving evidence. Deliberately separate from the DATA install receipt.
-message MigrationServeEntry { int64 target_node_id = 1; string manifest_sha256 = 2; int64 active_version = 3; int64 cursor_version = 4; uint64 bloom_version_count = 5; bool index_ready = 6; }
+message MigrationServeEntry { int64 target_node_id = 1; string manifest_sha256 = 2; int64 active_version = 3; reserved 4; uint64 bloom_version_count = 5; bool index_ready = 6; }
 
 message GetKBMigrationTransferRequest { string operation_id = 1; }
 message GetKBMigrationTransferResponse { GetStorageDirectoryResponse directory = 1; bytes manifest = 2; }

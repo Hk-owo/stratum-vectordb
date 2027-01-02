@@ -102,7 +102,7 @@ func TestFileWAL_Corruption(t *testing.T) {
 						t.Errorf("missing path: %v", err)
 					}
 				case "compact":
-					err = w.Compact(t.Context(), map[string]int64{"kb1": 1})
+					err = w.Compact(t.Context())
 				case "delete":
 					err = w.DeleteByKB(t.Context(), "kb2")
 				}
@@ -168,16 +168,13 @@ func TestFileWAL_TruncatedLog(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := recovered.WriteCursor(ctx, "after", 6); err != nil {
+			if err := recovered.WriteDeleteMark(ctx, "after"); err != nil {
 				t.Fatal(err)
 			}
 			mustCloseFileWAL(t, recovered)
 			reopened := mustOpenFileWAL(t, file)
 			defer mustCloseFileWAL(t, reopened)
-			requirePending(t, reopened)
-			if cursors, err := reopened.RecoverCursors(ctx); err != nil || cursors["after"] != 6 {
-				t.Fatalf("append lost: %v, %v", cursors, err)
-			}
+			requirePending(t, reopened, types.PendingRecord{Type: types.PendingRecordTypeDeleteMark, KBID: "after"})
 		})
 	}
 }

@@ -73,6 +73,154 @@ func (h *LeaderHandler) PullVersionData(
 	return h.ExportVersion(stream.Context(), req.GetKnowledgeBaseId(), req.GetVersionId(), stream.Send)
 }
 
+const manifestBatchSize = 1024
+
+// PullVersionManifest streams the document IDs and referenced chunk IDs for
+// (kbID, versionID) in bounded batches so a follower can filter out chunks it
+// already holds before fetching missing data via PullVersionDiff.
+func (h *LeaderHandler) PullVersionManifest(
+	req *pb.PullVersionManifestRequest,
+	stream pb.DataSyncService_PullVersionManifestServer,
+) error {
+	kbID := req.GetKnowledgeBaseId()
+	versionID := req.GetVersionId()
+
+	docIDs, err := h.collectVersionDocIDs(kbID, versionID)
+	if err != nil {
+		return fmt.Errorf("sync: collect VersionDocList: %w", err)
+	}
+	if len(docIDs) == 0 {
+		return nil
+	}
+
+	chunkIDs, err := h.collectChunkIDsForDocs(kbID, docIDs)
+	if err != nil {
+		return fmt.Errorf("sync: collect chunk IDs: %w", err)
+	}
+
+	for i := 0; i < len(docIDs); i += manifestBatchSize {
+		end := min(i+manifestBatchSize, len(docIDs))
+		if err := stream.Send(&pb.VersionManifestChunk{DocIds: docIDs[i:end]}); err != nil {
+			return err
+		}
+	}
+	for i := 0; i < len(chunkIDs); i += manifestBatchSize {
+		end := min(i+manifestBatchSize, len(chunkIDs))
+		if err := stream.Send(&pb.VersionManifestChunk{ChunkIds: chunkIDs[i:end]}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// PullVersionDiff streams only the requested doc_ids (DocStore + ChunkDocMapper)
+// and chunk_ids (SF16 vectors) for (kbID, versionID).
+func (h *LeaderHandler) PullVersionDiff(
+	req *pb.PullVersionDiffRequest,
+	stream pb.DataSyncService_PullVersionDiffServer,
+) error {
+	kbID := req.GetKnowledgeBaseId()
+	versionID := req.GetVersionId()
+	sink := contextualEntrySink{ctx: stream.Context(), send: stream.Send}
+
+	if docIDs := req.GetDocIds(); len(docIDs) > 0 {
+		if err := h.streamDocStore(kbID, versionID, docIDs, sink); err != nil {
+			return fmt.Errorf("sync: diff stream DocStore: %w", err)
+		}
+		chunkSet, err := h.streamChunkDocReverse(kbID, docIDs, sink)
+		if err != nil {
+			return fmt.Errorf("sync: diff stream ChunkDocMapper reverse: %w", err)
+		}
+		if len(chunkSet) > 0 {
+			fwdChunks := make([]string, 0, len(chunkSet))
+			for cid := range chunkSet {
+				fwdChunks = append(fwdChunks, cid)
+			}
+			sort.Strings(fwdChunks)
+			if err := h.streamChunkDocForward(kbID, fwdChunks, sink); err != nil {
+				return fmt.Errorf("sync: diff stream ChunkDocMapper forward: %w", err)
+			}
+		}
+	}
+
+	if chunkIDs := req.GetChunkIds(); len(chunkIDs) > 0 {
+		if err := h.streamChunkVectors(kbID, chunkIDs, sink); err != nil {
+			return fmt.Errorf("sync: diff stream ChunkStore vectors: %w", err)
+		}
+	}
+	return nil
+}
+
+func (h *LeaderHandler) collectVersionDocIDs(kbID string, versionID int64) ([]string, error) {
+	prefix := append(
+		pebbleutil.EncodeString(kbID),
+		pebbleutil.EncodeVersionID(versionID)...,
+	)
+	upper := pebbleutil.PrefixSuccessor(prefix)
+
+	iter, err := h.versiondocDB.NewIter(&pebble.IterOptions{
+		LowerBound: prefix,
+		UpperBound: upper,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+
+	kbLen := 4 + len(kbID)
+	prefixLen := kbLen + 8
+	var docIDs []string
+	for iter.First(); iter.Valid(); iter.Next() {
+		key := iter.Key()
+		if len(key) <= prefixLen {
+			continue
+		}
+		docIDs = append(docIDs, pebbleutil.DecodeString(key[prefixLen:]))
+	}
+	if err := iter.Error(); err != nil {
+		return nil, err
+	}
+	return docIDs, nil
+}
+
+func (h *LeaderHandler) collectChunkIDsForDocs(kbID string, docIDs []string) ([]string, error) {
+	kbPrefix := pebbleutil.EncodeString(kbID)
+	kbLen := 4 + len(kbID)
+	chunkSet := make(map[string]struct{})
+
+	for _, docID := range docIDs {
+		prefix := append(append([]byte{'R'}, kbPrefix...), pebbleutil.EncodeString(docID)...)
+		upper := pebbleutil.PrefixSuccessor(prefix)
+		iter, err := h.chunkdocDB.NewIter(&pebble.IterOptions{
+			LowerBound: prefix,
+			UpperBound: upper,
+		})
+		if err != nil {
+			return nil, err
+		}
+		chunkStart := 1 + kbLen + 4 + len(docID)
+		for iter.First(); iter.Valid(); iter.Next() {
+			key := iter.Key()
+			if len(key) <= chunkStart {
+				continue
+			}
+			chunkSet[pebbleutil.DecodeString(key[chunkStart:])] = struct{}{}
+		}
+		if err := iter.Error(); err != nil {
+			_ = iter.Close()
+			return nil, err
+		}
+		_ = iter.Close()
+	}
+
+	out := make([]string, 0, len(chunkSet))
+	for cid := range chunkSet {
+		out = append(out, cid)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 // ExportVersion hands one version's records to send, in exactly the order and
 // shape PullVersionData produces. The push path drives it with a sink that
 // forwards to the target replica's PushVersionData stream, so both directions

@@ -66,7 +66,7 @@ func TestNodeHandler_ForwardsEveryDataSyncMethod(t *testing.T) {
 					return err
 				}
 			}
-		case pb.DataSyncService_PullVersionChangesClient:
+		case pb.DataSyncService_PullVersionManifestClient:
 			for {
 				if _, err := s.Recv(); err != nil {
 					return err
@@ -112,8 +112,8 @@ func TestNodeHandler_ForwardsEveryDataSyncMethod(t *testing.T) {
 			_, err := client.VersionPresence(ctx, &pb.VersionPresenceRequest{})
 			return err
 		}},
-		{"LocalVersion", func() error {
-			_, err := client.LocalVersion(ctx, &pb.LocalVersionRequest{})
+		{"Ping", func() error {
+			_, err := client.Ping(ctx, &pb.PingRequest{})
 			return err
 		}},
 		{"DeleteVersionData", func() error {
@@ -123,8 +123,11 @@ func TestNodeHandler_ForwardsEveryDataSyncMethod(t *testing.T) {
 		{"PullVersionData", func() error {
 			return recvAll(client.PullVersionData(ctx, &pb.PullVersionDataRequest{}))
 		}},
-		{"PullVersionChanges", func() error {
-			return recvAll(client.PullVersionChanges(ctx, &pb.PullVersionChangesRequest{}))
+		{"PullVersionManifest", func() error {
+			return recvAll(client.PullVersionManifest(ctx, &pb.PullVersionManifestRequest{}))
+		}},
+		{"PullVersionDiff", func() error {
+			return recvAll(client.PullVersionDiff(ctx, &pb.PullVersionDiffRequest{}))
 		}},
 		{"PushVersionData", func() error {
 			return sendStream(client.PushVersionData(ctx))

@@ -572,9 +572,6 @@ func TestDeleteCoordinator_ClearsTheDeletedKnowledgeBasesWAL(t *testing.T) {
 	if err := f.log.WriteCommit(ctx, 1); err != nil {
 		t.Fatalf("WriteCommit: %v", err)
 	}
-	if err := f.log.WriteCursor(ctx, "kb-1", 1); err != nil {
-		t.Fatalf("WriteCursor: %v", err)
-	}
 
 	coord := NewDeleteCoordinatorImpl(f.config())
 
@@ -582,16 +579,6 @@ func TestDeleteCoordinator_ClearsTheDeletedKnowledgeBasesWAL(t *testing.T) {
 		t.Fatalf("Execute: %v", err)
 	}
 
-	if deltas, err := f.log.ChangesInRange(ctx, "kb-1", 0, 100); err != nil {
-		t.Fatalf("ChangesInRange: %v", err)
-	} else if len(deltas) != 0 {
-		t.Errorf("the deleted knowledge base's replay input survived: %v", deltas)
-	}
-	if cursors, err := f.log.RecoverCursors(ctx); err != nil {
-		t.Fatalf("RecoverCursors: %v", err)
-	} else if _, ok := cursors["kb-1"]; ok {
-		t.Errorf("the deleted knowledge base's cursor survived: %v", cursors)
-	}
 	recs, err := f.log.Recover(ctx)
 	if err != nil {
 		t.Fatalf("Recover: %v", err)

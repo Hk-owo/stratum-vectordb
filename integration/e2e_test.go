@@ -443,12 +443,7 @@ func newRealNodeWithAddrsAndDirOpts(t *testing.T, nodeID int64, peers []raft.Pee
 		IndexManager:   im,
 		IndexFetcher:   sync.NewIndexFetcher(),
 		IndexInstaller: im,
-		// §7.8/docs/已实施/cursor-persistence-plan.md §3: the cursor is persisted in the
-		// node's own WAL — the same file this stack already keeps — so a restart
-		// reads it back instead of inferring it from the index artifacts, which
-		// retention is free to delete. Production wires the same object
-		// (cmd/stratum's plane config).
-		CursorWAL: w,
+		LocalVersions:  vd,
 		// §7.3/§8.5: the confirmation this path sends carries the writer's own
 		// address, so replicas can record where a version's data lives.
 		SelfDataSyncAddr: grpcAddr,

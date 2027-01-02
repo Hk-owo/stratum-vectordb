@@ -214,8 +214,13 @@ func projectNodeState(
 
 	var held int
 	for _, kb := range kbs {
-		cursor := dp.LocalVersionOf(kb.KBID)
-		for v := int64(1); v <= cursor; v++ {
+		committed, listErr := dp.ListCommittedVersions(ctx, kb.KBID)
+		if listErr != nil {
+			logger.Warn("nodestate: listing committed versions failed",
+				zap.String("kb_id", kb.KBID), zap.Error(listErr))
+			continue
+		}
+		for _, v := range committed {
 			if _, isReady := ready[kb.KBID][v]; isReady {
 				continue
 			}
@@ -233,16 +238,6 @@ func projectNodeState(
 }
 
 func reconcileIndexStatus(ctx context.Context, logger *zap.Logger, dp *plane.LocalDataPlane, cp plane.ControlPlane, meta plane.MetadataLister, retentionCount int) []plane.VersionRef {
-	// §7.8: the contiguous cursor lives in memory, so a restarted node would
-	// answer "0" for every knowledge base — data complete, index on disk, and
-	// every query refused by the station's freshness check (§9.3(2)) until a
-	// later write happens to advance the cursor. Rebuild it from this node's own
-	// facts before anything reads it. (Measured: TestT4_QueryLatency failed with
-	// exactly that after restarting one storage replica.)
-	if err := dp.RecoverLocalCursors(ctx, meta); err != nil {
-		logger.Warn("index reconcile: cursor recovery failed", zap.Error(err))
-	}
-
 	durable, err := dp.ReconcileIndexes(ctx, meta, retentionCount)
 	if err != nil {
 		logger.Warn("index reconcile: storage-layer reconcile failed", zap.Error(err))

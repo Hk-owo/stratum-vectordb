@@ -3,6 +3,7 @@ package plane
 import (
 	"context"
 	"hash/fnv"
+	"sort"
 	"sync"
 	"time"
 
@@ -56,6 +57,9 @@ type LagCatchup struct {
 
 	// syncingActive tracks in-flight background active-artifact pre-staging per KB.
 	syncingActive map[string]bool
+
+	// sched provides starvation-free P0/P1 scheduling (WRR + Aging + round-robin KBs).
+	sched *catchupScheduler
 }
 
 // storeTails keeps the latest mirror. A copy, not the caller's map: the caller is
@@ -148,6 +152,14 @@ type LagCatchupConfig struct {
 	// onto disk on rank-1 backup replicas once data catch-up is complete.
 	SyncActive func(ctx context.Context, kbID string) error
 
+	// MissingHistory optionally returns live historical version IDs (< tail)
+	// missing locally for kbID so the P1 lane can backfill them without starving.
+	MissingHistory func(ctx context.Context, kbID string, tail int64) []int64
+
+	// WRRRatio and AgingThreshold configure starvation-free P0/P1 scheduling.
+	WRRRatio       int
+	AgingThreshold time.Duration
+
 	// Logger is optional.
 	Logger *zap.Logger
 
@@ -193,7 +205,10 @@ func NewLagCatchup(cfg LagCatchupConfig) *LagCatchup {
 	if cfg.HoldersRefreshInterval <= 0 {
 		cfg.HoldersRefreshInterval = holdersRefreshInterval
 	}
-	return &LagCatchup{cfg: cfg}
+	return &LagCatchup{
+		cfg:   cfg,
+		sched: newCatchupScheduler(cfg.WRRRatio, cfg.AgingThreshold),
+	}
 }
 
 // SetChainTails implements sync.ChainTailSink: it is handed the latest tails on every
@@ -236,39 +251,48 @@ func (l *LagCatchup) SetChainTails(tails map[string]int64) {
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	started := 0
-	for kbID, tail := range tails {
-		if l.cfg.NodeState.CatchingUpCount() >= maxKBs {
-			// Out of room: the rest wait for the next heartbeat, which is a few
-			// seconds away by construction.
-			return
-		}
-		// The catch-up set IS the state machine's, so "already catching up" and
-		// "start one" cannot disagree: there is no second copy that can fall
-		// behind the one an operator reads.
-		if l.cfg.NodeState.IsCatchingUp(kbID) || tail <= 0 {
+	now := l.cfg.now()
+	kbIDs := make([]string, 0, len(tails))
+	for kbID := range tails {
+		kbIDs = append(kbIDs, kbID)
+	}
+	sort.Strings(kbIDs)
+
+	for _, kbID := range kbIDs {
+		tail := tails[kbID]
+		if tail <= 0 {
 			continue
 		}
-		if cursor[kbID]+l.lagThreshold() > tail {
-			if l.cfg.SyncActive != nil && !l.syncingActive[kbID] && len(l.syncingActive) < maxKBs {
-				if l.syncingActive == nil {
-					l.syncingActive = make(map[string]bool)
-				}
-				l.syncingActive[kbID] = true
-				go l.runSyncActive(kbID)
+		var p0Target int64
+		if cursor[kbID]+l.lagThreshold() <= tail {
+			p0Target = tail
+		} else if l.cfg.SyncActive != nil && !l.syncingActive[kbID] && len(l.syncingActive) < maxKBs {
+			if l.syncingActive == nil {
+				l.syncingActive = make(map[string]bool)
 			}
-			continue // not behind enough to act on
+			l.syncingActive[kbID] = true
+			go l.runSyncActive(kbID)
 		}
-		// Declared while l.mu is held, so one heartbeat's decision to run a
-		// catch-up and the declaration of it are a single step. The state machine
-		// never calls back into this component, so this cannot deadlock.
-		l.cfg.NodeState.MarkCatchingUp(kbID, true)
+		var missingHist []int64
+		if l.cfg.MissingHistory != nil && !l.cfg.NodeState.IsCatchingUp(kbID) {
+			histCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			missingHist = l.cfg.MissingHistory(histCtx, kbID, tail)
+			cancel()
+		}
+		l.sched.UpdateKB(kbID, p0Target, missingHist, now)
+	}
+
+	started := 0
+	for l.cfg.NodeState.CatchingUpCount() < maxKBs {
+		task, ok := l.sched.Next(now, l.cfg.NodeState.IsCatchingUp)
+		if !ok {
+			break
+		}
+		l.cfg.NodeState.MarkCatchingUp(task.KBID, true)
 		started++
-		go l.catchUp(kbID, tail)
+		go l.catchUp(task.KBID, task.VersionID)
 	}
 	if started == 0 {
-		// Same reason as the empty-signal line above: "nothing was behind" and
-		// "nothing ran" must be distinguishable.
 		l.cfg.Logger.Debug("plane: lag catch-up: nothing behind the chain tail",
 			zap.Int("tails_received", len(tails)))
 	}
@@ -289,7 +313,12 @@ func (l *LagCatchup) catchUp(kbID string, target int64) {
 	// Cleared on every exit, a panic inside Ensure included: a knowledge base left
 	// declared as catching up is one nothing will ever pick up again, because
 	// SetChainTails skips what is already declared.
-	defer l.cfg.NodeState.MarkCatchingUp(kbID, false)
+	defer func() {
+		l.mu.Lock()
+		l.sched.Complete(kbID, target)
+		l.mu.Unlock()
+		l.cfg.NodeState.MarkCatchingUp(kbID, false)
+	}()
 
 	if delay := l.jitterFor(kbID); delay > 0 {
 		l.cfg.sleep(delay)
