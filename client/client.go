@@ -407,8 +407,10 @@ func (c *Client) Discard(ctx context.Context, id string) error {
 	}); err != nil {
 		return fmt.Errorf("client: DiscardVersion(%s/%d): %w", w.KnowledgeBaseID, w.VersionID, err)
 	}
-	w.Settled = true
-	return c.store.Upsert(w)
+	return c.store.Update(id, func(rec *PendingWrite) error {
+		rec.Settled = true
+		return nil
+	})
 }
 
 // ForgetChanges drops the local copy of a batch's changes while keeping the key
@@ -419,29 +421,19 @@ func (c *Client) Discard(ctx context.Context, id string) error {
 // after this call the record still identifies the version, but no re-send is
 // possible, which is exactly the state Decide's haveChanges argument describes.
 func (c *Client) ForgetChanges(id string) error {
-	w, ok, err := c.store.Get(id)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("client: no pending write %s", id)
-	}
-	w.Changes = nil
-	return c.store.Upsert(w)
+	return c.store.Update(id, func(w *PendingWrite) error {
+		w.Changes = nil
+		return nil
+	})
 }
 
 // MarkSettled records that a batch is finished with, so it stops showing up as
 // work in progress.
 func (c *Client) MarkSettled(id string) error {
-	w, ok, err := c.store.Get(id)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("client: no pending write %s", id)
-	}
-	w.Settled = true
-	return c.store.Upsert(w)
+	return c.store.Update(id, func(w *PendingWrite) error {
+		w.Settled = true
+		return nil
+	})
 }
 
 // QueryOptions configures a vector query executed through QueryWithOptions.

@@ -485,3 +485,53 @@ func TestClient_SubmitWithParentAndResendPreservesParent(t *testing.T) {
 		t.Fatalf("Resend on settled record must not send RPC, got %d calls", len(cluster.versionCalls))
 	}
 }
+
+func TestStore_ConcurrentUpsertPreservesAllRecords(t *testing.T) {
+	dir := t.TempDir()
+	const workers = 6
+	const perWorker = 8
+
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*perWorker)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			store, err := NewStore(dir)
+			if err != nil {
+				errs <- err
+				return
+			}
+			for i := 0; i < perWorker; i++ {
+				id := fmt.Sprintf("req-%d-%d", worker, i)
+				if err := store.Upsert(PendingWrite{
+					ID:              id,
+					KnowledgeBaseID: "kb-1",
+					ClientRequestID: id,
+					VersionID:       int64(worker*100 + i + 1),
+					SubmittedAt:     time.Now(),
+				}); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Upsert error: %v", err)
+	}
+
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	records, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(records) != workers*perWorker {
+		t.Fatalf("expected %d records without lost updates, got %d", workers*perWorker, len(records))
+	}
+}
