@@ -6,8 +6,17 @@ import (
 	"google.golang.org/grpc/status"
 	stratumerrors "stratum/internal/errors"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+const breakerBucketCount = 100
+
+// breakerBucket aggregates outcomes within one fixed-width slice of the sliding window.
+type breakerBucket struct {
+	total    int
+	failures int
+}
 
 // breaker is the §9.5 three-state circuit breaker for one upstream node.
 //
@@ -28,16 +37,25 @@ import (
 // Timeout-shaped failures still count as failures here, so a hung node does
 // trip the breaker — it just trips on the timeout, not on a latency histogram.
 type breaker struct {
-	cfg breakerConfig
+	cfg        breakerConfig
+	bucketSpan time.Duration
+
+	// stateAtomic mirrors state so allow() in the common breakerClosed case
+	// returns without taking mu. Always updated under mu via setStateLocked.
+	stateAtomic atomic.Int32
 
 	mu     sync.Mutex
 	state  breakerState
 	opened time.Time
 
-	// window holds the recent outcomes the ratio is computed over, timestamped
-	// so the window is a real duration rather than a sample count: a node that
-	// failed five times an hour ago is not failing now.
-	window  []outcome
+	// Fixed-width time-bucket ring covering cfg.window so record/counts stay O(1)
+	// with zero per-call heap allocations regardless of QPS.
+	buckets      [breakerBucketCount]breakerBucket
+	headEpoch    int64
+	hasHead      bool
+	totalCount   int
+	failureCount int
+
 	probes  int // half-open admissions consumed
 	probing bool
 
@@ -45,12 +63,6 @@ type breaker struct {
 	// open until probeResult closes it, so no client request is spent finding out
 	// whether the node is back.
 	externalProbe bool
-}
-
-// outcome is one call's result as the breaker sees it.
-type outcome struct {
-	at      time.Time
-	success bool
 }
 
 // breakerConfig tunes one breaker. The defaults are starting points: §9.5 says
@@ -102,7 +114,26 @@ func (s breakerState) String() string {
 }
 
 func newBreaker(cfg breakerConfig) *breaker {
-	return &breaker{cfg: cfg, state: breakerClosed}
+	window := cfg.window
+	if window <= 0 {
+		window = defaultBreakerConfig.window
+	}
+	span := window / breakerBucketCount
+	if span <= 0 {
+		span = time.Nanosecond
+	}
+	b := &breaker{
+		cfg:        cfg,
+		bucketSpan: span,
+		state:      breakerClosed,
+	}
+	b.stateAtomic.Store(int32(breakerClosed))
+	return b
+}
+
+func (b *breaker) setStateLocked(s breakerState) {
+	b.state = s
+	b.stateAtomic.Store(int32(s))
 }
 
 // allow reports whether a call may be sent to this node right now.
@@ -112,6 +143,10 @@ func newBreaker(cfg breakerConfig) *breaker {
 // half-open breaker stops admitting once its probe budget is spent, so a node
 // that is still sick is not re-tested by every in-flight request at once.
 func (b *breaker) allow(now time.Time) bool {
+	if breakerState(b.stateAtomic.Load()) == breakerClosed {
+		return true
+	}
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -122,7 +157,7 @@ func (b *breaker) allow(now time.Time) bool {
 		if b.externalProbe || now.Sub(b.opened) < b.cfg.cooldown {
 			return false
 		}
-		b.state = breakerHalfOpen
+		b.setStateLocked(breakerHalfOpen)
 		b.probes = 0
 		b.probing = true
 	case breakerHalfOpen:
@@ -149,10 +184,7 @@ func (b *breaker) observe(err error) {
 		// An answer proves the node serves, which is what a half-open probe asks. Dropping
 		// it would spend the probe with no outcome, and a half-open breaker whose probes
 		// are all spent never admits anything again.
-		b.mu.Lock()
-		halfOpen := b.state == breakerHalfOpen
-		b.mu.Unlock()
-		if halfOpen {
+		if breakerState(b.stateAtomic.Load()) == breakerHalfOpen {
 			b.record(time.Now(), true)
 		}
 		return
@@ -215,16 +247,15 @@ func (b *breaker) record(now time.Time, success bool) {
 		return
 	}
 
-	b.window = append(b.window, outcome{at: now, success: success})
-	b.pruneLocked(now)
+	b.addSampleLocked(now, success)
 
 	if b.state == breakerHalfOpen {
 		// The probe budget doubling as the success count is the point: N
 		// consecutive admissions that all succeeded close the breaker.
 		if b.probes >= b.cfg.halfOpenProbes {
-			b.state = breakerClosed
+			b.setStateLocked(breakerClosed)
 			b.probing = false
-			b.window = nil
+			b.resetWindowLocked()
 		}
 		return
 	}
@@ -243,7 +274,7 @@ func (b *breaker) stateNow(now time.Time) breakerState {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !b.externalProbe && b.state == breakerOpen && now.Sub(b.opened) >= b.cfg.cooldown {
-		b.state = breakerHalfOpen
+		b.setStateLocked(breakerHalfOpen)
 		b.probes = 0
 	}
 	return b.state
@@ -280,37 +311,69 @@ func (b *breaker) probeResult(now time.Time, healthy bool) {
 		b.opened = now
 		return
 	}
-	b.state = breakerClosed
-	b.window = nil
+	b.setStateLocked(breakerClosed)
+	b.resetWindowLocked()
 	b.probes = 0
 	b.probing = false
 }
 
 func (b *breaker) tripLocked(now time.Time) {
-	b.state = breakerOpen
+	b.setStateLocked(breakerOpen)
 	b.opened = now
-	b.window = nil
+	b.resetWindowLocked()
 	b.probes = 0
 	b.probing = false
 }
 
-// pruneLocked drops outcomes that fell out of the window.
-func (b *breaker) pruneLocked(now time.Time) {
-	cutoff := now.Add(-b.cfg.window)
-	drop := 0
-	for drop < len(b.window) && b.window[drop].at.Before(cutoff) {
-		drop++
+func bucketSlot(epoch int64) int {
+	m := epoch % breakerBucketCount
+	if m < 0 {
+		m += breakerBucketCount
 	}
-	if drop > 0 {
-		b.window = b.window[drop:]
+	return int(m)
+}
+
+func (b *breaker) addSampleLocked(now time.Time, success bool) {
+	epoch := now.UnixNano() / b.bucketSpan.Nanoseconds()
+	if !b.hasHead {
+		b.headEpoch = epoch
+		b.hasHead = true
+	} else if epoch > b.headEpoch {
+		delta := epoch - b.headEpoch
+		if delta >= breakerBucketCount {
+			b.resetWindowLocked()
+			b.headEpoch = epoch
+			b.hasHead = true
+		} else {
+			for step := int64(1); step <= delta; step++ {
+				slot := bucketSlot(b.headEpoch + step)
+				b.totalCount -= b.buckets[slot].total
+				b.failureCount -= b.buckets[slot].failures
+				b.buckets[slot] = breakerBucket{}
+			}
+			b.headEpoch = epoch
+		}
+	} else if b.headEpoch-epoch >= breakerBucketCount {
+		return
+	}
+
+	slot := bucketSlot(epoch)
+	b.buckets[slot].total++
+	b.totalCount++
+	if !success {
+		b.buckets[slot].failures++
+		b.failureCount++
 	}
 }
 
+func (b *breaker) resetWindowLocked() {
+	b.buckets = [breakerBucketCount]breakerBucket{}
+	b.hasHead = false
+	b.headEpoch = 0
+	b.totalCount = 0
+	b.failureCount = 0
+}
+
 func (b *breaker) countsLocked() (failures, total int) {
-	for _, o := range b.window {
-		if !o.success {
-			failures++
-		}
-	}
-	return failures, len(b.window)
+	return b.failureCount, b.totalCount
 }

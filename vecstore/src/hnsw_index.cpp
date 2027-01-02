@@ -475,14 +475,49 @@ absl::StatusOr<std::vector<SearchResult>> HNSWVectorIndex::SearchTopN(
     top_n = kMaxSearchTopN;
   }
 
-  std::vector<float> query = vector;
+  constexpr int kStackDim = 2048;
+  constexpr int kStackTopN = 128;
+
+  const float* query_ptr = vector.data();
+  float stack_query[kStackDim];
+  std::vector<float> heap_query;
   if (metric_ == MetricType::COSINE) {
-    NormalizeInPlace(&query);
+    float* dst = nullptr;
+    if (dim_ <= kStackDim) {
+      dst = stack_query;
+    } else {
+      heap_query.resize(static_cast<size_t>(dim_));
+      dst = heap_query.data();
+    }
+    double sum_sq = 0.0;
+    for (int i = 0; i < dim_; ++i) {
+      const float x = vector[static_cast<size_t>(i)];
+      sum_sq += static_cast<double>(x) * x;
+    }
+    if (sum_sq > 0.0) {
+      const float inv_norm = static_cast<float>(1.0 / std::sqrt(sum_sq));
+      for (int i = 0; i < dim_; ++i) {
+        dst[i] = vector[static_cast<size_t>(i)] * inv_norm;
+      }
+    } else {
+      std::copy(vector.begin(), vector.end(), dst);
+    }
+    query_ptr = dst;
   }
 
-  std::vector<float> distances(top_n);
-  std::vector<faiss::idx_t> labels(top_n);
-  index_->search(1, query.data(), top_n, distances.data(), labels.data());
+  float stack_distances[kStackTopN];
+  faiss::idx_t stack_labels[kStackTopN];
+  std::vector<float> heap_distances;
+  std::vector<faiss::idx_t> heap_labels;
+  float* distances = stack_distances;
+  faiss::idx_t* labels = stack_labels;
+  if (top_n > kStackTopN) {
+    heap_distances.resize(static_cast<size_t>(top_n));
+    heap_labels.resize(static_cast<size_t>(top_n));
+    distances = heap_distances.data();
+    labels = heap_labels.data();
+  }
+  index_->search(1, query_ptr, top_n, distances, labels);
 
   std::vector<SearchResult> results;
   results.reserve(top_n);

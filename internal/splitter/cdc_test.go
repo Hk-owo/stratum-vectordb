@@ -361,22 +361,12 @@ func TestDefaultSplitter_DispatchByMode(t *testing.T) {
 // multi-byte character moves forward to the next character, never backward
 // (a backward step would drop the byte into no chunk at all).
 func TestSnapToRuneStart(t *testing.T) {
-	data := []byte("a中b") // rune starts: 0, 1, 4; then len(data) = 5
-	offsets := runeStartOffsets(data)
-	want := []int{0, 1, 4, 5}
-	if len(offsets) != len(want) {
-		t.Fatalf("runeStartOffsets = %v, want %v", offsets, want)
-	}
-	for i := range want {
-		if offsets[i] != want[i] {
-			t.Fatalf("runeStartOffsets = %v, want %v", offsets, want)
-		}
-	}
+	data := "a中b" // rune starts: 0, 1, 4; then len(data) = 5
 
 	for _, tc := range []struct{ in, out int }{
 		{0, 0}, {1, 1}, {2, 4}, {3, 4}, {4, 4}, {5, 5},
 	} {
-		if got := snapToRuneStart(offsets, tc.in); got != tc.out {
+		if got := snapToRuneStart(data, tc.in); got != tc.out {
 			t.Errorf("snapToRuneStart(%d) = %d, want %d", tc.in, got, tc.out)
 		}
 	}
@@ -386,7 +376,7 @@ func TestSnapToRuneStart(t *testing.T) {
 // a punctuation mark straddling the limit is not a candidate — without that
 // bound a snapped boundary could overtake the next one.
 func TestSnapToSentenceEnd(t *testing.T) {
-	data := []byte("第一句。第二句。") // "第一句。" is 12 bytes
+	data := "第一句。第二句。" // "第一句。" is 12 bytes
 	const firstEnd = 12
 
 	if got := snapToSentenceEnd(data, 0, len(data)); got != firstEnd {
@@ -400,7 +390,7 @@ func TestSnapToSentenceEnd(t *testing.T) {
 		t.Errorf("snapToSentenceEnd with a tight limit = %d, want 0 (no candidate)", got)
 	}
 	// Text with nothing to snap to stays where it was.
-	plain := []byte(strings.Repeat("abcdef", 8))
+	plain := strings.Repeat("abcdef", 8)
 	if got := snapToSentenceEnd(plain, 5, len(plain)); got != 5 {
 		t.Errorf("snapToSentenceEnd on punctuation-free text = %d, want 5", got)
 	}

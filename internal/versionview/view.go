@@ -6,8 +6,10 @@ package versionview
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
+	"slices"
 	"sort"
 )
 
@@ -188,20 +190,46 @@ func hexVal(c byte) int {
 // sorted, '\n'-joined, hex-encoded. Matches internal/sync.ComputeDocIDSetHash.
 func ComputeDocIDSetHash(docIDs []string) string {
 	sorted := docIDs
-	if !sort.StringsAreSorted(docIDs) {
+	if !slices.IsSorted(docIDs) {
 		sorted = make([]string, len(docIDs))
 		copy(sorted, docIDs)
-		sort.Strings(sorted)
+		slices.Sort(sorted)
 	}
 
 	h := sha256.New()
+	var buf [1024]byte
+	n := 0
 	for i, id := range sorted {
+		need := len(id)
 		if i > 0 {
-			h.Write([]byte{'\n'})
+			need++
 		}
-		h.Write([]byte(id))
+		if n > 0 && n+need > len(buf) {
+			_, _ = h.Write(buf[:n])
+			n = 0
+		}
+		if i > 0 {
+			buf[n] = '\n'
+			n++
+		}
+		if len(id) <= len(buf)-n {
+			n += copy(buf[n:], id)
+		} else {
+			if n > 0 {
+				_, _ = h.Write(buf[:n])
+				n = 0
+			}
+			_, _ = h.Write([]byte(id))
+		}
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	if n > 0 {
+		_, _ = h.Write(buf[:n])
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	var out [sha256.Size * 2]byte
+	hex.Encode(out[:], sum[:])
+	return string(out[:])
 }
 
 func newView(digest string, sortedDocIDs []string, chunkToDocs map[string][]uint32) *View {
@@ -251,8 +279,8 @@ func newView(digest string, sortedDocIDs []string, chunkToDocs map[string][]uint
 			tryDecodeHex32(cid, &k)
 			entries = append(entries, hexEntry{key: k, docs: list})
 		}
-		sort.Slice(entries, func(i, j int) bool {
-			return bytes.Compare(entries[i].key[:], entries[j].key[:]) < 0
+		slices.SortFunc(entries, func(a, b hexEntry) int {
+			return bytes.Compare(a.key[:], b.key[:])
 		})
 		hexKeys = make([][32]byte, len(entries))
 		for i, e := range entries {
@@ -270,8 +298,8 @@ func newView(digest string, sortedDocIDs []string, chunkToDocs map[string][]uint
 		for cid, list := range chunkToDocs {
 			entries = append(entries, rawEntry{key: cid, docs: list})
 		}
-		sort.Slice(entries, func(i, j int) bool {
-			return entries[i].key < entries[j].key
+		slices.SortFunc(entries, func(a, b rawEntry) int {
+			return cmp.Compare(a.key, b.key)
 		})
 		rawKeyData = make([]byte, 0, totalRawKeyBytes)
 		rawKeyOffsets = make([]uint32, 0, len(entries)+1)

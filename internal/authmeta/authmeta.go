@@ -13,10 +13,11 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
+	"hash"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc/metadata"
@@ -69,9 +70,10 @@ type Verifier interface {
 // outside; this is defence in depth, and the previous constant mark was the
 // reason it was needed: a gate plus a forgeable mark is a gate in name only.
 type Signer struct {
-	key []byte
-	ttl time.Duration
-	now func() time.Time // injectable for tests
+	key     []byte
+	ttl     time.Duration
+	now     func() time.Time // injectable for tests
+	macPool sync.Pool
 }
 
 // NewSigner returns a Signer over key. An empty key yields a DISABLED signer: it
@@ -81,7 +83,13 @@ func NewSigner(key []byte, ttl time.Duration) *Signer {
 	if ttl <= 0 {
 		ttl = DefaultMarkTTL
 	}
-	return &Signer{key: key, ttl: ttl, now: time.Now}
+	s := &Signer{key: key, ttl: ttl, now: time.Now}
+	if len(key) > 0 {
+		s.macPool.New = func() any {
+			return hmac.New(sha256.New, s.key)
+		}
+	}
+	return s
 }
 
 // Enabled reports whether this signer can produce and check marks at all.
@@ -93,9 +101,19 @@ func (s *Signer) Stamp(ctx context.Context) context.Context {
 	if !s.Enabled() {
 		return ctx
 	}
-	seconds := strconv.FormatInt(s.now().Unix(), 10)
-	return metadata.AppendToOutgoingContext(ctx, VerifiedMetadataKey,
-		markVersion+":"+seconds+":"+s.mac(seconds))
+	var secBuf [24]byte
+	secBytes := strconv.AppendInt(secBuf[:0], s.now().Unix(), 10)
+	sum := s.computeMACBytes(secBytes)
+
+	var markBuf [len(markVersion) + 1 + 24 + 1 + sha256.Size*2]byte
+	n := copy(markBuf[:], markVersion)
+	markBuf[n] = ':'
+	n++
+	n += copy(markBuf[n:], secBytes)
+	markBuf[n] = ':'
+	n++
+	n += hex.Encode(markBuf[n:], sum[:])
+	return metadata.AppendToOutgoingContext(ctx, VerifiedMetadataKey, string(markBuf[:n]))
 }
 
 // Verify reports whether ctx carries a mark this signer could have produced, and
@@ -112,29 +130,66 @@ func (s *Signer) Verify(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
-	values := md.Get(VerifiedMetadataKey)
+	values := md[VerifiedMetadataKey]
 	if len(values) == 0 {
 		return false
 	}
-	parts := strings.Split(values[0], ":")
-	if len(parts) != 3 || parts[0] != markVersion {
+	ver, rest, ok := strings.Cut(values[0], ":")
+	if !ok || ver != markVersion {
 		return false
 	}
-	seconds, err := strconv.ParseInt(parts[1], 10, 64)
+	secStr, macHex, ok := strings.Cut(rest, ":")
+	if !ok || strings.IndexByte(macHex, ':') >= 0 {
+		return false
+	}
+	seconds, err := strconv.ParseInt(secStr, 10, 64)
 	if err != nil {
 		return false
 	}
 	if skew := s.now().Sub(time.Unix(seconds, 0)); skew > s.ttl || skew < -s.ttl {
 		return false // stale, or stamped by a clock far ahead of ours
 	}
+	if len(macHex) != sha256.Size*2 {
+		return false
+	}
+	var gotMAC [sha256.Size]byte
+	var hexBuf [sha256.Size * 2]byte
+	copy(hexBuf[:], macHex)
+	if _, err := hex.Decode(gotMAC[:], hexBuf[:]); err != nil {
+		return false
+	}
+	var secBuf [32]byte
+	secBytes := append(secBuf[:0], secStr...)
+	expected := s.computeMACBytes(secBytes)
 	// Constant-time compare (L1 of docs/参考/code-review-2026-09-24.md): the wrong MAC
 	// and the right one must not be distinguishable by timing.
-	return subtle.ConstantTimeCompare([]byte(parts[2]), []byte(s.mac(parts[1]))) == 1
+	return hmac.Equal(gotMAC[:], expected[:])
+}
+
+func (s *Signer) computeMACBytes(seconds []byte) [sha256.Size]byte {
+	h, _ := s.macPool.Get().(hash.Hash)
+	if h == nil {
+		h = hmac.New(sha256.New, s.key)
+	} else {
+		h.Reset()
+	}
+	var msgBuf [64]byte
+	msg := msgBuf[:0]
+	msg = append(msg, markVersion...)
+	msg = append(msg, ':')
+	msg = append(msg, seconds...)
+	_, _ = h.Write(msg)
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	s.macPool.Put(h)
+	return sum
 }
 
 // mac returns the hex HMAC-SHA256 over "<version>:<unix seconds>".
 func (s *Signer) mac(seconds string) string {
-	m := hmac.New(sha256.New, s.key)
-	m.Write([]byte(markVersion + ":" + seconds))
-	return hex.EncodeToString(m.Sum(nil))
+	var secBuf [32]byte
+	sum := s.computeMACBytes(append(secBuf[:0], seconds...))
+	var out [sha256.Size * 2]byte
+	hex.Encode(out[:], sum[:])
+	return string(out[:])
 }

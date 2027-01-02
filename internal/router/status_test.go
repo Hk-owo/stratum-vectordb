@@ -55,11 +55,9 @@ func TestBreakerSnapshotIsReadOnlyAndFiltersWindow(t *testing.T) {
 		halfOpenProbes: 1,
 	})
 	t0 := time.Now()
-	b.window = []outcome{
-		{at: t0.Add(-20 * time.Second), success: false}, // expired
-		{at: t0.Add(-2 * time.Second), success: true},
-		{at: t0.Add(-1 * time.Second), success: false},
-	}
+	b.addSampleLocked(t0.Add(-20*time.Second), false) // expired
+	b.addSampleLocked(t0.Add(-2*time.Second), true)
+	b.addSampleLocked(t0.Add(-1*time.Second), false)
 	st, f, tot := b.snapshot(t0)
 	if st != "closed" || f != 1 || tot != 2 {
 		t.Fatalf("window snapshot = (%q, %d, %d), want (closed, 1, 2)", st, f, tot)

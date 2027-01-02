@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -210,7 +211,7 @@ class VectorIndexServiceImpl final : public ::vecstore::VectorIndexService::Serv
   // instance. Per-key ordering does not need this lock: the instance's own
   // state_mu_ serializes everything that touches one index, which is where that
   // concern belongs.
-  std::mutex mu_;
+  mutable std::shared_mutex mu_;
   // A cancelled Save may outlive Drop and its replacement index instance.
   std::array<std::mutex, 128> save_locks_;
   // shared_ptr, not unique_ptr, and the reason is that every holder of a
