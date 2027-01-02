@@ -22,6 +22,7 @@ import (
 	"stratum/internal/storage"
 	stratinternalsync "stratum/internal/sync"
 	"stratum/internal/types"
+	"stratum/internal/versiondoc"
 )
 
 // EnsureData brings (kbID, versionID)'s replicated data onto this node without
@@ -90,8 +91,14 @@ func (d *LocalDataPlane) ensureData(ctx context.Context, kbID string, versionID 
 			stratumerrors.ErrIndexNotReady, op, kbID, versionID)
 	}
 
-	if err := d.backfillTo(ctx, addr, kbID, versionID); err != nil {
-		return err
+	// Only legacy cursor-only planes (without CommitStore) backfill contiguous
+	// gaps before pulling the target version; CommitStore planes pull target
+	// versions independently via content-addressed diff pull and backfill
+	// missing history asynchronously on the P1 lane.
+	if _, hasCommitStore := d.localVersions.(versiondoc.CommitStore); !hasCommitStore {
+		if err := d.backfillTo(ctx, addr, kbID, versionID); err != nil {
+			return err
+		}
 	}
 
 	pullIdleTimeout := d.effectivePullIdleTimeout()

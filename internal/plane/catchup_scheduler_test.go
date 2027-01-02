@@ -147,3 +147,32 @@ func TestCatchupScheduler_UpdateP0PreservesP1AndAgingTimestamps(t *testing.T) {
 		t.Fatalf("expected preserved aged P1 after UpdateP0, got %+v (ok=%v)", task, ok)
 	}
 }
+
+func TestCatchupScheduler_SameKBAgedP1AlternatesWithNormalP0(t *testing.T) {
+	s := newCatchupScheduler(100, 5*time.Minute)
+	t0 := time.Unix(1000, 0)
+
+	var hist []int64
+	for v := int64(1); v <= 20; v++ {
+		hist = append(hist, v)
+	}
+	s.UpdateKB("kb-a", 100, hist, t0)
+
+	t1 := t0.Add(6 * time.Minute)
+	first, ok := s.Next(t1, nil)
+	if !ok {
+		t.Fatal("expected first task")
+	}
+	s.Complete(first.KBID, first.VersionID)
+
+	second, ok := s.Next(t1, nil)
+	if !ok {
+		t.Fatal("expected second task")
+	}
+	// Within the same KB, normal P0=100 must not wait behind all 20 aged P1s.
+	gotP0 := (first.VersionID == 100 && !first.Aged) || (second.VersionID == 100 && !second.Aged)
+	gotAged := first.Aged || second.Aged
+	if !gotP0 || !gotAged {
+		t.Fatalf("expected 1:1 alternation between aged P1 and normal P0=100, got first=%+v second=%+v", first, second)
+	}
+}

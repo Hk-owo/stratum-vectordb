@@ -92,13 +92,17 @@ func (w *FileWAL) Compact(ctx context.Context) error {
 	defer in.Close()
 	reader := bufio.NewReader(in)
 
-	type compactEntry struct {
-		rec  parsedRecord
-		raw  *rawRecord
-		drop bool
+	type compactSlot struct {
+		length    int64
+		versionID int64
+		drop      bool
 	}
 
-	var entries []compactEntry
+	// Pass 1: stream through the log recording only lightweight metadata
+	// (length, versionID, drop) and performing exact bidirectional
+	// VERSION_ID<->BEGIN pairing matching rebuildIndex, without retaining
+	// record payloads in memory while holding w.mu.
+	var slots []compactSlot
 	pendingBegin := make(map[string]int)
 	pendingVersionID := make(map[string]int)
 	var readOffset int64
@@ -113,10 +117,11 @@ func (w *FileWAL) Compact(ctx context.Context) error {
 			}
 			break
 		}
-		readOffset += int64(len(raw.raw))
+		recLen := int64(len(raw.raw))
+		readOffset += recLen
 
-		idx := len(entries)
-		entries = append(entries, compactEntry{rec: rec, raw: raw})
+		idx := len(slots)
+		slots = append(slots, compactSlot{length: recLen, versionID: rec.versionID})
 
 		switch rec.kind {
 		case recordTypeBegin:
@@ -124,10 +129,10 @@ func (w *FileWAL) Compact(ctx context.Context) error {
 			// VERSION_ID precedes BEGIN, so pair with a waiting VERSION_ID first.
 			if vidIdx, ok := pendingVersionID[raw.kbID]; ok {
 				delete(pendingVersionID, raw.kbID)
-				vid := entries[vidIdx].rec.versionID
+				vid := slots[vidIdx].versionID
 				if w.committedVersions[vid] {
-					entries[vidIdx].drop = true
-					entries[idx].drop = true
+					slots[vidIdx].drop = true
+					slots[idx].drop = true
 					reclaimed[vid] = true
 				}
 			} else {
@@ -137,59 +142,70 @@ func (w *FileWAL) Compact(ctx context.Context) error {
 		case recordTypeVersionID:
 			if beginIdx, ok := takePendingBeginIdx(pendingBegin, rec.kbID); ok {
 				if w.committedVersions[rec.versionID] {
-					entries[beginIdx].drop = true
-					entries[idx].drop = true
+					slots[beginIdx].drop = true
+					slots[idx].drop = true
 					reclaimed[rec.versionID] = true
 				}
 			} else if rec.kbID != "" {
 				// Wait for a following BEGIN (dispatch order) before deciding
 				// whether this VERSION_ID is unpaired.
 				if prevIdx, exists := pendingVersionID[rec.kbID]; exists {
-					if w.committedVersions[entries[prevIdx].rec.versionID] {
-						entries[prevIdx].drop = true
-						reclaimed[entries[prevIdx].rec.versionID] = true
+					if w.committedVersions[slots[prevIdx].versionID] {
+						slots[prevIdx].drop = true
+						reclaimed[slots[prevIdx].versionID] = true
 					}
 				}
 				pendingVersionID[rec.kbID] = idx
 			} else if w.committedVersions[rec.versionID] {
-				entries[idx].drop = true
+				slots[idx].drop = true
 				reclaimed[rec.versionID] = true
 			}
 
 		case recordTypeCommit:
 			if w.committedVersions[rec.versionID] {
-				entries[idx].drop = true
+				slots[idx].drop = true
 				reclaimed[rec.versionID] = true
 			}
 
 		case recordTypeDeleteMark, recordTypeDeleteComplete:
 			if w.deleteCompleted[rec.kbID] {
-				entries[idx].drop = true
+				slots[idx].drop = true
 			}
 
 		case recordTypeVersionDeleteMark, recordTypeVersionDeleteComplete:
 			if w.versionDeleteDone[rec.versionID] {
-				entries[idx].drop = true
+				slots[idx].drop = true
 			}
 		}
 	}
 
 	// Any remaining unpaired VERSION_ID that is already committed can be dropped.
 	for _, vidIdx := range pendingVersionID {
-		vid := entries[vidIdx].rec.versionID
+		vid := slots[vidIdx].versionID
 		if w.committedVersions[vid] {
-			entries[vidIdx].drop = true
+			slots[vidIdx].drop = true
 			reclaimed[vid] = true
 		}
 	}
 
-	// Pass 2: write all surviving records verbatim in original log order.
-	for _, e := range entries {
-		if e.drop {
+	// Pass 2: rewind and stream-copy surviving records verbatim in original log
+	// order without buffering WAL payloads in RAM.
+	if _, err := in.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("wal: compact: rewind %s: %w", w.path, err)
+	}
+	reader.Reset(in)
+	for _, s := range slots {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if s.drop {
+			if _, err := io.CopyN(io.Discard, reader, s.length); err != nil {
+				return fmt.Errorf("wal: compact: skip %s: %w", w.path, err)
+			}
 			continue
 		}
-		if _, err := buf.Write(e.raw.raw); err != nil {
-			return fmt.Errorf("wal: compact: write %s: %w", tmpPath, err)
+		if _, err := io.CopyN(buf, reader, s.length); err != nil {
+			return fmt.Errorf("wal: compact: copy %s: %w", tmpPath, err)
 		}
 	}
 

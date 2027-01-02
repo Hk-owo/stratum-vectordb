@@ -455,11 +455,14 @@ func (d *LocalDataPlane) ConfirmVersionQuorum(ctx context.Context, kbID string, 
 			}
 		}
 	}
-	if answered < quorum {
-		return false, fmt.Errorf("plane: ConfirmVersionQuorum(%s, v%d): only %d of %d replicas answered",
-			kbID, versionID, answered, quorum)
+	// Only return a definite negative (false, nil) when even if every
+	// unanswered peer held the version, quorum would still be impossible.
+	unanswered := (len(peers) + 1) - answered
+	if holders+unanswered < quorum {
+		return false, nil
 	}
-	return false, nil
+	return false, fmt.Errorf("plane: ConfirmVersionQuorum(%s, v%d): %d/%d holders confirmed with %d unanswered replicas",
+		kbID, versionID, holders, quorum, unanswered)
 }
 
 // VersionDigestOf returns this node's computed DocIDSetHash for (kbID, versionID)

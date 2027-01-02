@@ -3,6 +3,7 @@ package versiondoc
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"sort"
 	"sync"
@@ -31,6 +32,18 @@ type PebbleVersionDocList struct {
 	commitLoaded map[string]bool
 	commitCache  map[string]map[int64]struct{}
 	commitMax    map[string]int64
+
+	// kbWriteLocks serializes disk commit + cache update per KB across
+	// CommitVersion/DeleteByVersion/DeleteByKB so concurrent mutations on the
+	// same KB apply to PebbleDB and commitCache in the exact same order without
+	// blocking read-path commitMu.RLock() callers on disk fsyncs.
+	kbWriteLocks [64]sync.Mutex
+}
+
+func (v *PebbleVersionDocList) kbWriteLock(kbID string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(kbID))
+	return &v.kbWriteLocks[h.Sum32()%uint32(len(v.kbWriteLocks))]
 }
 
 // NewPebbleVersionDocList opens (creating if necessary) a PebbleDB
@@ -245,6 +258,9 @@ func (v *PebbleVersionDocList) CommitVersion(_ context.Context, kbID string, ver
 	if kbID == "" || versionID <= 0 {
 		return fmt.Errorf("versiondoc: CommitVersion(%q,%d): invalid kbID or versionID", kbID, versionID)
 	}
+	wmu := v.kbWriteLock(kbID)
+	wmu.Lock()
+	defer wmu.Unlock()
 	batch := v.db.NewBatch()
 	defer batch.Close()
 	for _, docID := range docIDs {
@@ -399,6 +415,9 @@ func (v *PebbleVersionDocList) MaxCommittedVersion(ctx context.Context, kbID str
 // DeleteByVersion implements VersionDocList: atomically range-deletes every
 // doc entry and the commit marker for a single (kbID, versionID).
 func (v *PebbleVersionDocList) DeleteByVersion(_ context.Context, kbID string, versionID int64) error {
+	wmu := v.kbWriteLock(kbID)
+	wmu.Lock()
+	defer wmu.Unlock()
 	prefix := encodeVersionPrefix(kbID, versionID)
 	upperBound := pebbleutil.PrefixSuccessor(prefix)
 	if upperBound == nil {
@@ -439,6 +458,9 @@ func (v *PebbleVersionDocList) DeleteByVersion(_ context.Context, kbID string, v
 // DeleteByKB implements VersionDocList: atomically range-deletes every doc
 // entry and every commit marker for kbID across all versions.
 func (v *PebbleVersionDocList) DeleteByKB(_ context.Context, kbID string) error {
+	wmu := v.kbWriteLock(kbID)
+	wmu.Lock()
+	defer wmu.Unlock()
 	prefix := encodeVDLKBPrefix(kbID)
 	upperBound := pebbleutil.PrefixSuccessor(prefix)
 	if upperBound == nil {

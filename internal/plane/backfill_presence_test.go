@@ -130,4 +130,55 @@ func TestConfirmVersionQuorum_HandlesReachableAndBootingPeers(t *testing.T) {
 	if ok, err := dpMinority.ConfirmVersionQuorum(ctx, "kb-1", 4); err != nil || ok {
 		t.Fatalf("minority: ConfirmVersionQuorum = (%v, %v), want (false, nil)", ok, err)
 	}
+
+	// 4. 3 replicas: local holds (1), p1 says false, p2 times out -> holders(1)+unanswered(1)=2 >= quorum(2),
+	//    must return retryable error rather than definite negative.
+	dpUncertain := NewLocalDataPlane(LocalDataPlaneConfig{
+		LocalVersions:   vdl,
+		ResolveReplicas: func(context.Context) ([]string, error) { return []string{"p1", "p2"}, nil },
+		ReplicaCount:    3,
+		Presence: &peerPresenceMap{
+			has: map[string]map[int64]bool{"p1": {}},
+			err: map[string]error{"p2": context.DeadlineExceeded},
+		},
+	})
+	if ok, err := dpUncertain.ConfirmVersionQuorum(ctx, "kb-1", 4); err == nil || ok {
+		t.Fatalf("uncertain quorum (1 holder + 1 false + 1 unanswered): ConfirmVersionQuorum = (%v, %v), want (false, retryable err)", ok, err)
+	}
+}
+
+// TestEnsureData_IndependentTargetPullNotBlockedByMissingHistory verifies that
+// pulling target v5 succeeds directly from peer-A even when local cursor is 1
+// and peer-B (holding v4) is missing historical v2.
+func TestEnsureData_IndependentTargetPullNotBlockedByMissingHistory(t *testing.T) {
+	ctx := context.Background()
+	vdl := versiondoc.NewMockVersionDocList()
+	if err := vdl.CommitVersion(ctx, "kb-1", 1, []string{"doc-1"}); err != nil {
+		t.Fatal(err)
+	}
+	puller := &presencePullerStub{vdl: vdl}
+	presence := &peerPresenceMap{
+		has: map[string]map[int64]bool{
+			"peer-a:9000": {5: true},
+			"peer-b:9000": {4: true},
+		},
+	}
+
+	dp := NewLocalDataPlane(LocalDataPlaneConfig{
+		Puller:          puller,
+		LocalVersions:   vdl,
+		Presence:        presence,
+		ResolveReplicas: func(context.Context) ([]string, error) { return []string{"peer-a:9000", "peer-b:9000"}, nil },
+		ReplicaCount:    3,
+		Resolve:         func(context.Context, string, int64) (string, bool, error) { return "", false, nil },
+		Verify:          func(context.Context, string, int64) bool { return true },
+	})
+	dp.MarkVersionContiguous("kb-1", 1)
+
+	if err := dp.EnsureData(ctx, "kb-1", 5); err != nil {
+		t.Fatalf("EnsureData(kb-1, 5) blocked by missing history: %v", err)
+	}
+	if len(puller.pulledTarget) != 1 || puller.pulledTarget[0] != 5 || puller.pulledFrom[0] != "peer-a:9000" {
+		t.Fatalf("pulled = (%v from %v), want ([5] from [peer-a:9000])", puller.pulledTarget, puller.pulledFrom)
+	}
 }

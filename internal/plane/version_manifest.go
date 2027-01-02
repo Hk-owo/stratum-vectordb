@@ -49,19 +49,23 @@ func (d *LocalDataPlane) MaxCommittedVersion(ctx context.Context, kbID string) i
 
 // MissingHistoryVersions returns live historical versions (< tail) that are not
 // committed locally for kbID. Used by LagCatchup's P1 lane for starvation-free
-// historical redundancy backfill.
-func (d *LocalDataPlane) MissingHistoryVersions(ctx context.Context, kbID string, tail int64) []int64 {
+// historical redundancy backfill. Returns a non-nil error when liveness or local
+// commit inspection fails so callers preserve existing P1 state and aging timers.
+func (d *LocalDataPlane) MissingHistoryVersions(ctx context.Context, kbID string, tail int64) ([]int64, error) {
 	if d.liveness == nil || tail <= 1 {
-		return nil
+		return nil, nil
 	}
 	to := tail - 1
 	alive, _, err := d.liveness.VersionLiveness(ctx, kbID, nil, &to)
-	if err != nil || len(alive) == 0 {
-		return nil
+	if err != nil {
+		return nil, err
+	}
+	if len(alive) == 0 {
+		return nil, nil
 	}
 	localList, err := d.ListCommittedVersions(ctx, kbID)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	localSet := make(map[int64]struct{}, len(localList))
 	for _, v := range localList {
@@ -76,5 +80,5 @@ func (d *LocalDataPlane) MissingHistoryVersions(ctx context.Context, kbID string
 			missing = append(missing, v)
 		}
 	}
-	return missing
+	return missing, nil
 }

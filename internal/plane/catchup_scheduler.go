@@ -48,12 +48,13 @@ type catchupScheduler struct {
 	wrrRatio       int
 	agingThreshold time.Duration
 
-	kbOrder     []string
-	kbPresent   map[string]bool
-	p0Pending   map[string]int64
-	p1Pending   map[string][]int64
-	p1FirstSeen map[kbVersionKey]time.Time
-	p0Streak    int
+	kbOrder        []string
+	kbPresent      map[string]bool
+	p0Pending      map[string]int64
+	p1Pending      map[string][]int64
+	p1FirstSeen    map[kbVersionKey]time.Time
+	lastPickedAged map[string]bool
+	p0Streak       int
 }
 
 func newCatchupScheduler(wrrRatio int, agingThreshold time.Duration) *catchupScheduler {
@@ -70,6 +71,7 @@ func newCatchupScheduler(wrrRatio int, agingThreshold time.Duration) *catchupSch
 		p0Pending:      make(map[string]int64),
 		p1Pending:      make(map[string][]int64),
 		p1FirstSeen:    make(map[kbVersionKey]time.Time),
+		lastPickedAged: make(map[string]bool),
 	}
 }
 
@@ -230,17 +232,24 @@ func (s *catchupScheduler) pickHighPriority(now time.Time, inFlight func(string)
 		if inFlight != nil && inFlight(kbID) {
 			continue
 		}
-		if v, ok := s.oldestAgedP1ForKB(kbID, now); ok {
+		agedV, hasAged := s.oldestAgedP1ForKB(kbID, now)
+		p0V := s.p0Pending[kbID]
+		if !hasAged && p0V <= 0 {
+			continue
+		}
+		// Within the same KB, alternate 1:1 between aged P1 and normal P0 so a
+		// backlog of aged historical versions cannot starve the KB's latest tail.
+		if hasAged && (p0V <= 0 || !s.lastPickedAged[kbID]) {
+			s.lastPickedAged[kbID] = true
 			return catchupTask{
 				KBID:      kbID,
-				VersionID: v,
+				VersionID: agedV,
 				Priority:  catchupPriorityP0,
 				Aged:      true,
 			}, idx, true
 		}
-		if v := s.p0Pending[kbID]; v > 0 {
-			return catchupTask{KBID: kbID, VersionID: v, Priority: catchupPriorityP0}, idx, true
-		}
+		s.lastPickedAged[kbID] = false
+		return catchupTask{KBID: kbID, VersionID: p0V, Priority: catchupPriorityP0}, idx, true
 	}
 	return catchupTask{}, -1, false
 }

@@ -58,10 +58,12 @@ type LagCatchup struct {
 	// syncingActive tracks in-flight background active-artifact pre-staging per KB.
 	syncingActive map[string]bool
 
-	// histRefreshing / histInFlight bound and deduplicate asynchronous
-	// MissingHistory RPCs so SetChainTails never performs network IO under mu.
+	// histRefreshing / histInFlight / histScanOffset bound, deduplicate, and
+	// round-robin asynchronous MissingHistory RPCs so SetChainTails never
+	// performs network IO under mu and later-sorted KBs cannot starve.
 	histRefreshing map[string]bool
 	histInFlight   int
+	histScanOffset int
 
 	// sched provides starvation-free P0/P1 scheduling (WRR + Aging + round-robin KBs).
 	sched *catchupScheduler
@@ -169,7 +171,8 @@ type LagCatchupConfig struct {
 
 	// MissingHistory optionally returns live historical version IDs (< tail)
 	// missing locally for kbID so the P1 lane can backfill them without starving.
-	MissingHistory func(ctx context.Context, kbID string, tail int64) []int64
+	// A non-nil error leaves existing P1 queues and aging timestamps intact.
+	MissingHistory func(ctx context.Context, kbID string, tail int64) ([]int64, error)
 
 	// WRRRatio and AgingThreshold configure starvation-free P0/P1 scheduling.
 	WRRRatio       int
@@ -293,8 +296,21 @@ func (l *LagCatchup) SetChainTails(tails map[string]int64) {
 		// Update P0 only so P1 queues and aging timestamps are preserved across
 		// heartbeats until an asynchronous MissingHistory refresh completes.
 		l.sched.UpdateP0(kbID, p0Target)
+	}
 
-		if l.cfg.MissingHistory != nil && !l.cfg.NodeState.IsCatchingUp(kbID) && !l.histRefreshing[kbID] && l.histInFlight < maxHist {
+	// Rotate the MissingHistory admission cursor across heartbeats so later-sorted
+	// KBs are guaranteed fair access to bounded history-discovery slots.
+	if l.cfg.MissingHistory != nil && len(kbIDs) > 0 {
+		n := len(kbIDs)
+		start := l.histScanOffset % n
+		scanned := 0
+		for scanned < n && l.histInFlight < maxHist {
+			kbID := kbIDs[(start+scanned)%n]
+			scanned++
+			tail := tails[kbID]
+			if tail <= 0 || l.cfg.NodeState.IsCatchingUp(kbID) || l.histRefreshing[kbID] {
+				continue
+			}
 			if l.histRefreshing == nil {
 				l.histRefreshing = make(map[string]bool)
 			}
@@ -302,6 +318,7 @@ func (l *LagCatchup) SetChainTails(tails map[string]int64) {
 			l.histInFlight++
 			go l.refreshMissingHistory(kbID, tail, maxKBs)
 		}
+		l.histScanOffset = (start + scanned) % n
 	}
 
 	started := l.dispatchLocked(now, maxKBs)
@@ -327,7 +344,7 @@ func (l *LagCatchup) dispatchLocked(now time.Time, maxKBs int) int {
 
 func (l *LagCatchup) refreshMissingHistory(kbID string, tail int64, maxKBs int) {
 	histCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	missingHist := l.cfg.MissingHistory(histCtx, kbID, tail)
+	missingHist, err := l.cfg.MissingHistory(histCtx, kbID, tail)
 	cancel()
 
 	l.mu.Lock()
@@ -335,7 +352,12 @@ func (l *LagCatchup) refreshMissingHistory(kbID string, tail int64, maxKBs int) 
 	delete(l.histRefreshing, kbID)
 	l.histInFlight--
 	now := l.cfg.now()
-	l.sched.UpdateP1(kbID, missingHist, now)
+	if err == nil {
+		l.sched.UpdateP1(kbID, missingHist, now)
+	} else {
+		l.cfg.Logger.Debug("plane: lag catch-up: MissingHistory failed; preserving existing P1 state",
+			zap.String("kb_id", kbID), zap.Int64("tail", tail), zap.Error(err))
+	}
 	l.dispatchLocked(now, maxKBs)
 }
 

@@ -183,7 +183,13 @@ func (d *LocalDataPlane) backfillTo(ctx context.Context, sourceAddr, kbID string
 			// the deletion from the control layer's side.
 			continue
 		}
-		if err := d.puller.PullVersionData(ctx, source, kbID, v); err != nil {
+		// Pull version v from a peer confirmed to hold v when VersionPresence is
+		// wired (never assuming HasVersion(versionID-1) covers earlier versions).
+		pullSource := source
+		if d.presence != nil {
+			pullSource = d.pickBackfillSource(ctx, kbID, v, sourceAddr)
+		}
+		if err := d.puller.PullVersionData(ctx, pullSource, kbID, v); err != nil {
 			return fmt.Errorf("plane: backfill %s v%d from %s (local cursor %d): %w", kbID, v, source, local, err)
 		}
 		d.dataLanded(kbID, v)

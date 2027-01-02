@@ -2,6 +2,8 @@ package sync
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"path/filepath"
 	"sync"
@@ -342,13 +344,29 @@ func TestDiffPull_DoesNotEmitRedundantForwardChunkDocEntries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PullVersionDiff: %v", err)
 	}
+	var gotDocStore, gotReverse bool
 	for {
 		entry, err := stream.Recv()
-		if err != nil {
+		if errors.Is(err, io.EOF) {
 			break
 		}
-		if entry.GetEntryType() == pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_DOC_FORWARD {
-			t.Fatalf("unexpected SYNC_ENTRY_TYPE_CHUNK_DOC_FORWARD entry for (%s, %s)", entry.GetChunkId(), entry.GetDocId())
+		if err != nil {
+			t.Fatalf("PullVersionDiff Recv: %v", err)
 		}
+		switch entry.GetEntryType() {
+		case pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_DOC_FORWARD:
+			t.Fatalf("unexpected SYNC_ENTRY_TYPE_CHUNK_DOC_FORWARD entry for (%s, %s)", entry.GetChunkId(), entry.GetDocId())
+		case pb.SyncEntryType_SYNC_ENTRY_TYPE_DOC_STORE:
+			if entry.GetDocId() == "doc-1" {
+				gotDocStore = true
+			}
+		case pb.SyncEntryType_SYNC_ENTRY_TYPE_CHUNK_DOC_REVERSE:
+			if entry.GetDocId() == "doc-1" && entry.GetChunkId() == "c-shared" {
+				gotReverse = true
+			}
+		}
+	}
+	if !gotDocStore || !gotReverse {
+		t.Fatalf("expected DOC_STORE (got=%v) and CHUNK_DOC_REVERSE (got=%v) for doc-1/c-shared", gotDocStore, gotReverse)
 	}
 }
