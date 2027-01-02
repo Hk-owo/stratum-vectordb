@@ -147,3 +147,41 @@ func TestOwners_Boundaries(t *testing.T) {
 		t.Errorf("empty member set = %v, want nil", got)
 	}
 }
+
+func TestBucketedOwners_GroupsConsecutiveVersionsAndSpreadsAcrossBuckets(t *testing.T) {
+	m := members(1, 2, 3, 4, 5)
+	if got := BucketedVersion(1, 32); got != 1 {
+		t.Fatalf("BucketedVersion(1, 32) = %d, want 1", got)
+	}
+	if got := BucketedVersion(32, 32); got != 1 {
+		t.Fatalf("BucketedVersion(32, 32) = %d, want 1", got)
+	}
+	if got := BucketedVersion(33, 32); got != 2 {
+		t.Fatalf("BucketedVersion(33, 32) = %d, want 2", got)
+	}
+	if got := BucketedVersion(7, 1); got != 7 {
+		t.Fatalf("BucketedVersion(7, 1) = %d, want 7", got)
+	}
+
+	first := BucketedOwners("kb-hot", 1, m, len(m), DefaultVersionBucketSize)
+	for v := int64(2); v <= DefaultVersionBucketSize; v++ {
+		got := BucketedOwners("kb-hot", v, m, len(m), DefaultVersionBucketSize)
+		for i := range first {
+			if got[i] != first[i] {
+				t.Fatalf("v%d owners = %v, want same bucket owners %v as v1", v, got, first)
+			}
+		}
+	}
+
+	// Across many KBs, bucket-1 heads still spread across all members.
+	wins := make(map[string]int, len(m))
+	for i := 0; i < 1000; i++ {
+		kb := fmt.Sprintf("kb-%d", i)
+		wins[BucketedOwners(kb, 1, m, 1, DefaultVersionBucketSize)[0]]++
+	}
+	for _, addr := range m {
+		if wins[addr] < 100 {
+			t.Errorf("member %s won only %d/1000 KBs; expected roughly uniform spread", addr, wins[addr])
+		}
+	}
+}

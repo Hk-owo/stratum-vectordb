@@ -101,22 +101,10 @@ func (im *IndexManagerImpl) codebookRefreshNeeded(
 	ctx context.Context, kbID string, versionID int64,
 	quantizerType vecstorepb.QuantizerTypeProto, totalChunks int,
 ) (needed bool, reason string, cumulativeRatio float64) {
-	if im.versionParent == nil {
-		return false, "", 0
-	}
-	parent, err := im.versionParent(ctx, kbID, versionID)
-	if err != nil || parent <= 0 || parent == versionID {
-		// No parent (or none can be looked up): this build trains a fresh
-		// codebook anyway, so there is nothing stale to refresh.
-		return false, "", 0
-	}
-	// The parent's artifact must be on THIS node. When it is not — ordinary in a
-	// multi-node deployment, where a node may never have built the parent — that
-	// is not a lost baseline but the case appendBase already handles by giving up
-	// the reuse. Reporting "baseline unknown" here would send an operator looking
-	// for a damaged artifact when the real reason is just "the artifact is not
-	// here", so let appendBase do the attributing.
-	if !fileExists(im.indexPath(kbID, parent)) || !fileExists(im.sidecarPath(kbID, parent)) {
+	parent, _, found := im.findNearestLocalAncestor(ctx, kbID, versionID, defaultMaxAppendAncestorHops)
+	if !found {
+		// No local ancestor artifact (or none can be looked up): this build trains
+		// a fresh codebook anyway, so there is nothing stale to refresh.
 		return false, "", 0
 	}
 	ivf := im.artifactShape(kbID, parent) == shapeIVF

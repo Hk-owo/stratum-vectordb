@@ -88,6 +88,28 @@ func Owners(kbID string, versionID int64, members []string, k int) []string {
 	return out
 }
 
+// DefaultVersionBucketSize groups consecutive versions of the same knowledge
+// base onto the same deterministic owner ordering so rapid writes keep landing
+// on the replica that already holds the recent base index in memory/disk.
+// Across different KBs (and across buckets of the same KB), owners still spread
+// uniformly via Rendezvous hashing.
+const DefaultVersionBucketSize int64 = 32
+
+// BucketedVersion maps a 1-based version ID to its deterministic version bucket.
+// bucketSize <= 1 or versionID <= 0 preserves the raw version ID.
+func BucketedVersion(versionID, bucketSize int64) int64 {
+	if bucketSize <= 1 || versionID <= 0 {
+		return versionID
+	}
+	return (versionID-1)/bucketSize + 1
+}
+
+// BucketedOwners returns the deterministic Rendezvous owner ordering for
+// (kbID, versionID) using BucketedVersion(versionID, bucketSize).
+func BucketedOwners(kbID string, versionID int64, members []string, k int, bucketSize int64) []string {
+	return Owners(kbID, BucketedVersion(versionID, bucketSize), members, k)
+}
+
 // IsHead reports whether nodeID builds for (kbID, versionID) — the first member
 // in the owner order.
 //

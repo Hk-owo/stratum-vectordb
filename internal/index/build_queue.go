@@ -31,6 +31,10 @@ type buildRequest struct {
 	graphFree bool
 	priority  BuildPriority
 	handle    *activeBuild
+	// prevDone, when non-nil, is the completion channel of a superseded build
+	// for the exact same (kbID, versionID). doBuild waits for it before touching
+	// vecstore so an outgoing abortRewrite/Drop cannot race the new build.
+	prevDone <-chan struct{}
 
 	// enqueuedAt is when this request was handed to the pool. The pool carries it
 	// rather than letting the worker read the clock on pickup, because the

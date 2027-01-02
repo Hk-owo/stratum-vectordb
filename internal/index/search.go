@@ -258,15 +258,25 @@ func (im *IndexManagerImpl) searchLoaded(ctx context.Context, key indexKey, vect
 // version outright before this existed, so the scan was unreachable from the
 // query path no matter how small the version was.
 func (im *IndexManagerImpl) TrySearch(ctx context.Context, kbID string, versionID int64, vector []float32, topK int) ([]types.SearchResult, bool, error) {
+	results, answered, _, err := im.TrySearchWithWarmHint(ctx, kbID, versionID, vector, topK)
+	return results, answered, err
+}
+
+// TrySearchWithWarmHint extends TrySearch with a shouldWarm hint telling the
+// query layer whether a background index build should be scheduled for
+// versionID. When versionID is answered via Base+Delta within the checkpoint
+// thresholds, shouldWarm is false so rapid incremental writes do not trigger
+// redundant index builds.
+func (im *IndexManagerImpl) TrySearchWithWarmHint(ctx context.Context, kbID string, versionID int64, vector []float32, topK int) ([]types.SearchResult, bool, bool, error) {
 	select {
 	case <-ctx.Done():
-		return nil, false, ctx.Err()
+		return nil, false, false, ctx.Err()
 	default:
 	}
 
 	key := indexKey{kbID, versionID}
 	if im.inMaintenance(key) {
-		return nil, true, stratumerrors.ErrIndexMaintenance
+		return nil, true, false, stratumerrors.ErrIndexMaintenance
 	}
 	// §8.6a reshape (cold/reheat): must run BEFORE recordSearch so it sees how
 	// long it has been since the previous query.
@@ -294,15 +304,14 @@ func (im *IndexManagerImpl) TrySearch(ctx context.Context, kbID string, versionI
 		// the build finished yet.
 
 	case loading:
-		// Somebody else's build is in flight. §8.6b decides by SIZE, not by
-		// whether a build happens to be running (see Search's note on the same
-		// branch). Too large to scan: the build in flight is the answer, and
-		// waiting for it is the caller's decision rather than ours.
-		//
-		// No build is scheduled from here: a build is ALREADY in flight, and the caller
-		// owns the "then build" step anyway (see the TrySearch doc comment).
+		// Somebody else's build is in flight. Try Base+Delta first so large
+		// versions stay immediately searchable while their checkpoint builds,
+		// then fall back to brute-force scan for small versions.
+		if results, answered, _, err := im.tryBaseDeltaSearch(ctx, kbID, versionID, vector, topK); answered || err != nil {
+			return results, answered, false, err
+		}
 		answered, results, err := im.tryBruteForceWith(ctx, kbID, versionID, vector, topK, false)
-		return results, answered, err
+		return results, answered, false, err
 
 	default:
 		// Nothing in memory, nothing in flight: the artifact may still be on
@@ -310,16 +319,19 @@ func (im *IndexManagerImpl) TrySearch(ctx context.Context, kbID string, versionI
 		// .tmp+rename discipline, and a missing one is the normal state for a
 		// lazily-built version rather than an error.
 		if loadErr := im.loadFromDisk(ctx, kbID, versionID); loadErr != nil {
+			if results, answered, shouldWarm, err := im.tryBaseDeltaSearch(ctx, kbID, versionID, vector, topK); answered || err != nil {
+				return results, answered, shouldWarm, err
+			}
 			answered, results, err := im.tryBruteForceWith(ctx, kbID, versionID, vector, topK, false)
-			return results, answered, err
+			return results, answered, true, err
 		}
 	}
 
 	indexed, err := im.searchLoaded(ctx, key, vector, topK)
 	if err != nil {
-		return nil, true, err
+		return nil, true, false, err
 	}
-	return indexed.results, true, nil
+	return indexed.results, true, false, nil
 }
 
 // emptySearchMeansTheDataIsStillLanding reports an error when a search that found

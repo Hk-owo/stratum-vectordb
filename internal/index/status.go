@@ -45,6 +45,76 @@ func (im *IndexManagerImpl) reportBuildFailed(kbID string, versionID int64, deta
 	}
 }
 
+type buildCancelRecorder interface {
+	BuildCancelled(kbID string, versionID int64) error
+}
+
+func (im *IndexManagerImpl) reportBuildScheduledForHandle(kbID string, versionID int64, handle *activeBuild) {
+	im.buildStateMu.Lock()
+	defer im.buildStateMu.Unlock()
+
+	key := indexKey{kbID, versionID}
+	im.mu.Lock()
+	shouldReport := handle != nil && !handle.superseded && im.activeBuilds[key] == handle
+	im.mu.Unlock()
+
+	if shouldReport {
+		if im.buildStateOwner == nil {
+			im.buildStateOwner = make(map[indexKey]*activeBuild)
+		}
+		im.buildStateOwner[key] = handle
+		im.reportBuildScheduled(kbID, versionID)
+	}
+}
+
+func (im *IndexManagerImpl) reportBuildCancelledForHandle(kbID string, versionID int64, handle *activeBuild) {
+	im.buildStateMu.Lock()
+	defer im.buildStateMu.Unlock()
+
+	key := indexKey{kbID, versionID}
+	if handle == nil || im.buildStateOwner[key] != handle {
+		return
+	}
+	delete(im.buildStateOwner, key)
+	im.reportBuildCancelled(kbID, versionID)
+}
+
+func (im *IndexManagerImpl) reportBuildSucceededForHandle(kbID string, versionID int64, handle *activeBuild) {
+	im.buildStateMu.Lock()
+	defer im.buildStateMu.Unlock()
+
+	key := indexKey{kbID, versionID}
+	if handle != nil && im.buildStateOwner[key] == handle {
+		delete(im.buildStateOwner, key)
+	}
+	im.reportBuildSucceeded(kbID, versionID)
+}
+
+func (im *IndexManagerImpl) reportBuildFailedForHandle(kbID string, versionID int64, handle *activeBuild, detail string) {
+	im.buildStateMu.Lock()
+	defer im.buildStateMu.Unlock()
+
+	key := indexKey{kbID, versionID}
+	if handle != nil && im.buildStateOwner[key] == handle {
+		delete(im.buildStateOwner, key)
+	}
+	im.reportBuildFailed(kbID, versionID, detail)
+}
+
+func (im *IndexManagerImpl) reportBuildCancelled(kbID string, versionID int64) {
+	if im.cfg.BuildState == nil {
+		return
+	}
+	rec, ok := im.cfg.BuildState.(buildCancelRecorder)
+	if !ok {
+		return
+	}
+	if err := rec.BuildCancelled(kbID, versionID); err != nil {
+		im.loggerOrNop().Debug("index: state machine declined BuildCancelled",
+			zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(err))
+	}
+}
+
 func (im *IndexManagerImpl) reportIndexDropped(kbID string, versionID int64) {
 	if im.cfg.BuildState == nil {
 		return

@@ -301,6 +301,25 @@ func (m *Machine) BuildFailed(kbID string, versionID int64, detail string) error
 	return m.transitionVersion(kbID, versionID, VersionBuildFailed, detail)
 }
 
+// BuildCancelled records that a queued or in-flight replaceable build was
+// superseded by a newer version before completion. It transitions BUILDING back
+// to DATA_PRESENT without recording a failure; if the version is not BUILDING,
+// it is a no-op.
+func (m *Machine) BuildCancelled(kbID string, versionID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.versions[versionKey{kbID, versionID}]
+	if !ok || entry.state != VersionBuilding {
+		return nil
+	}
+	entry.state = VersionDataPresent
+	entry.since = m.now()
+	entry.detail = ""
+	m.logger.Debug("nodestate: index build superseded and cancelled",
+		zap.String("kb_id", kbID), zap.Int64("version_id", versionID))
+	return nil
+}
+
 // VersionDropped removes versionID's entry: the version is gone from this
 // node — deleted, reclaimed after a permanent verdict, or its knowledge base
 // dropped.

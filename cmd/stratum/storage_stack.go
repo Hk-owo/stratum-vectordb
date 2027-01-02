@@ -185,6 +185,10 @@ func buildStorageStack(
 	// (docs/已实施/content-defined-chunking-plan.md §3.8).
 	stack.ChunkSplitter = splitter.NewDefault()
 
+	var localDataCursor func(kbID string) int64
+	if cr, ok := buildState.(interface{ Cursor(string) int64 }); ok {
+		localDataCursor = cr.Cursor
+	}
 	indexMgr := index.NewIndexManager(index.IndexManagerConfig{
 		LRUCapacity:                cfg.IndexLRUCapacity,
 		LoadWaitTimeout:            cfg.IndexLoadWaitTimeout,
@@ -213,6 +217,12 @@ func buildStorageStack(
 		CompactSweepInterval:       cfg.IndexCompactSweepInterval,
 		BuildConcurrency:           cfg.IndexBuildConcurrency,
 		BruteForceMaxChunks:        cfg.IndexBruteForceMaxChunks,
+		DeltaSearchMaxChunks:       cfg.IndexDeltaSearchMaxChunks,
+		DeltaSearchMaxDeadRatio:    cfg.IndexDeltaSearchMaxDeadRatio,
+		DeltaSearchMaxVersionSpan:  cfg.IndexDeltaSearchMaxVersionSpan,
+		MaterializeMinDeltaChunks:  cfg.IndexMaterializeMinDeltaChunks,
+		MaterializeMaxDeadRatio:    cfg.IndexMaterializeMaxDeadRatio,
+		MaterializeMaxVersionSpan:  cfg.IndexMaterializeMaxVersionSpan,
 		BuildAbandonSweepInterval:  cfg.IndexBuildAbandonSweepInterval,
 		BuildRetryTimeout:          cfg.IndexBuildRetryTimeout,
 		BuildRetryInterval:         cfg.IndexBuildRetryInterval,
@@ -222,6 +232,26 @@ func buildStorageStack(
 		BuildState:                 buildState,
 		VersionView:                stack.VersionViews,
 		MapChunksByDocs:            cdm.MapChunksByDocs,
+		TargetChunkAlive: func(ctx context.Context, kbID string, versionID int64, candidates []string) (map[string]struct{}, error) {
+			digest := index.TargetDocDigestFromContext(ctx)
+			if digest == "" && rn != nil {
+				if v, err := rn.GetVersion(ctx, kbID, versionID); err == nil {
+					digest = v.DocIDSetHash
+				}
+			}
+			view, err := stack.VersionViews.Get(ctx, kbID, versionID, digest)
+			if err != nil {
+				return nil, err
+			}
+			alive := make(map[string]struct{}, len(candidates))
+			for _, id := range candidates {
+				if len(view.LookupChunk(id)) > 0 {
+					alive[id] = struct{}{}
+				}
+			}
+			return alive, nil
+		},
+		LocalDataCursor: localDataCursor,
 	},
 		index.WithVecstoreConn(vecstoreConn),
 		index.WithLogger(logger.Named("index")),

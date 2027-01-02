@@ -12,9 +12,12 @@ import (
 // context so Discard, InstallIndex, and DeleteFilesByKB can supersede and
 // cancel a queued or in-flight build in one place.
 type activeBuild struct {
-	gen    uint64
-	ctx    context.Context
-	cancel context.CancelFunc
+	gen         uint64
+	ctx         context.Context
+	cancel      context.CancelFunc
+	replaceable bool
+	superseded  bool
+	done        chan struct{}
 }
 
 // BuildFailureSnapshot is a read-only copy of a version's local in-memory
@@ -106,12 +109,14 @@ func (im *IndexManagerImpl) advanceBuildGenLocked(key indexKey) uint64 {
 }
 
 // supersedeBuildLocked advances key's build generation and cancels any queued
-// or in-flight build handle for key. Caller holds im.mu.
+// or in-flight build handle for key. The handle stays in activeBuilds marked
+// superseded until its goroutine finishes cleanup so a subsequent build for
+// the same key can serialize behind its vecstore Drop. Caller holds im.mu.
 func (im *IndexManagerImpl) supersedeBuildLocked(key indexKey) {
 	im.advanceBuildGenLocked(key)
 	if ab, ok := im.activeBuilds[key]; ok {
+		ab.superseded = true
 		ab.cancel()
-		delete(im.activeBuilds, key)
 	}
 }
 
@@ -121,10 +126,36 @@ func (im *IndexManagerImpl) supersedeBuildsByKBLocked(kbID string) {
 	for key, ab := range im.activeBuilds {
 		if key.kbID == kbID {
 			im.advanceBuildGenLocked(key)
+			ab.superseded = true
 			ab.cancel()
-			delete(im.activeBuilds, key)
 		}
 	}
+}
+
+type supersededBuild struct {
+	versionID int64
+	handle    *activeBuild
+}
+
+// supersedeStaleReplaceableBuildsLocked cancels and supersedes any queued or
+// in-flight replaceable builds for older versions of the same KB. Non-replaceable
+// builds (e.g. pinned historical queries or explicit RebuildIndex) are untouched.
+// Returns the superseded build handles so the caller can report BuildCancelled
+// bound to each specific handle after releasing im.mu. Caller holds im.mu.
+func (im *IndexManagerImpl) supersedeStaleReplaceableBuildsLocked(kbID string, newerVersionID int64) []supersededBuild {
+	var superseded []supersededBuild
+	for key, ab := range im.activeBuilds {
+		if key.kbID == kbID && key.versionID < newerVersionID && ab.replaceable && !ab.superseded {
+			im.advanceBuildGenLocked(key)
+			ab.superseded = true
+			ab.cancel()
+			superseded = append(superseded, supersededBuild{versionID: key.versionID, handle: ab})
+		}
+	}
+	if len(superseded) > 0 && im.cond != nil {
+		im.cond.Broadcast()
+	}
+	return superseded
 }
 
 // clearBuildFailuresByKBLocked drops all circuit breaker entries for kbID.

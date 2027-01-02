@@ -164,8 +164,16 @@ func TestDirectoryHealthGatesOnlyItsOwnKnowledgeBase(t *testing.T) {
 
 func TestDirectoryPinnedVersionUsesItsOwnOwnerWithinKB(t *testing.T) {
 	d := testRouteDirectory(t)
+	// Use an active version in a different owner bucket so active and pinned
+	// versions have distinct primary owners; otherwise ignoring WithPinnedVersion
+	// would still route to the same node and pass silently.
+	d.ActiveVersions["A"] = 33
 	r := directoryRouter(t, func(context.Context) (routeSnapshot, error) { return routeSnapshot{directory: &d}, nil })
-	want := owner.Owners("A", 3, []string{"s1", "s2", "s3"}, 1)[0]
+	want := owner.BucketedOwners("A", 3, []string{"s1", "s2", "s3"}, 1, owner.DefaultVersionBucketSize)[0]
+	activeOwner := owner.BucketedOwners("A", d.ActiveVersions["A"], []string{"s1", "s2", "s3"}, 1, owner.DefaultVersionBucketSize)[0]
+	if want == activeOwner {
+		t.Fatalf("precondition failed: pinned v3 and active v%d share primary owner %s", d.ActiveVersions["A"], want)
+	}
 	got, err := Forward(r, context.Background(), pb.QueryService_Query_FullMethodName, "A", func(i int, _ context.Context) (string, error) { return r.storageAddrs[i], nil }, WithPinnedVersion(3))
 	if err != nil || got != want {
 		t.Fatalf("pinned version owner=%s want=%s err=%v", got, want, err)
@@ -194,7 +202,7 @@ func TestDirectoryActiveK1DeterministicOtherAndABOverflow(t *testing.T) {
 	}, time.Minute, nil)
 	r.routes.Refresh(context.Background())
 
-	ranked := owner.Owners("A", snap.ActiveVersion, []string{"s1", "s2", "s3"}, 3)
+	ranked := owner.BucketedOwners("A", snap.ActiveVersion, []string{"s1", "s2", "s3"}, 3, owner.DefaultVersionBucketSize)
 	idxFor := map[string]int{"s1": 0, "s2": 1, "s3": 2}
 	r0, r1, r2 := idxFor[ranked[0]], idxFor[ranked[1]], idxFor[ranked[2]]
 
@@ -269,7 +277,7 @@ func TestDirectoryActiveK1DeterministicOtherAndABOverflow(t *testing.T) {
 
 func TestForwardTiers_RetriesAttemptTimeoutToRank1(t *testing.T) {
 	addrs := []string{"s1", "s2", "s3"}
-	ranked := owner.Owners("kb-failover", 2, addrs, len(addrs))
+	ranked := owner.BucketedOwners("kb-failover", 2, addrs, len(addrs), owner.DefaultVersionBucketSize)
 	idxOf := map[string]int{"s1": 0, "s2": 1, "s3": 2}
 	r0, r1 := idxOf[ranked[0]], idxOf[ranked[1]]
 

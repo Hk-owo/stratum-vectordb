@@ -39,7 +39,32 @@ func (im *IndexManagerImpl) TriggerBuild(ctx context.Context, kbID string, versi
 	if err := im.serviceLease.Load().CheckContext(ctx); err != nil {
 		return err
 	}
-	return im.triggerBuild(kbID, versionID, im.coldShapeFor(ctx, kbID, versionID), BuildPriorityInteractive)
+	return im.triggerBuild(kbID, versionID, im.coldShapeFor(ctx, kbID, versionID), BuildPriorityInteractive, false)
+}
+
+// TriggerBuildReplaceable schedules an interactive build for an active-version
+// background warm-up that may be superseded/cancelled if a newer version of the
+// same KB is scheduled before it finishes.
+func (im *IndexManagerImpl) TriggerBuildReplaceable(ctx context.Context, kbID string, versionID int64) error {
+	if err := im.serviceLease.Load().CheckContext(ctx); err != nil {
+		return err
+	}
+	return im.triggerBuild(kbID, versionID, im.coldShapeFor(ctx, kbID, versionID), BuildPriorityInteractive, true)
+}
+
+// PromoteBuild upgrades an in-flight or queued replaceable build for
+// (kbID, versionID) to non-replaceable so a pinned historical query or explicit
+// warmup protects it from being superseded by newer versions. Returns true if
+// an active non-superseded build existed and is now pinned.
+func (im *IndexManagerImpl) PromoteBuild(kbID string, versionID int64) bool {
+	key := indexKey{kbID, versionID}
+	im.mu.Lock()
+	defer im.mu.Unlock()
+	if ab, ok := im.activeBuilds[key]; ok && !ab.superseded {
+		ab.replaceable = false
+		return true
+	}
+	return false
 }
 
 // TriggerBuildBackfill schedules a build nobody is waiting for yet — a head start,
@@ -51,10 +76,10 @@ func (im *IndexManagerImpl) TriggerBuildBackfill(ctx context.Context, kbID strin
 	if err := im.serviceLease.Load().CheckContext(ctx); err != nil {
 		return err
 	}
-	return im.triggerBuild(kbID, versionID, im.coldShapeFor(ctx, kbID, versionID), BuildPriorityBackfill)
+	return im.triggerBuild(kbID, versionID, im.coldShapeFor(ctx, kbID, versionID), BuildPriorityBackfill, false)
 }
 
-func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree bool, priority BuildPriority) error {
+func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree bool, priority BuildPriority, replaceable bool) error {
 	key := indexKey{kbID, versionID}
 
 	im.mu.Lock()
@@ -70,20 +95,35 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 		im.mu.Unlock()
 		return fmt.Errorf("index: trigger build %s/%d: %w", kbID, versionID, stratumerrors.ErrVersionNotFound)
 	}
-	if im.loading[key] {
+	if existing, ok := im.activeBuilds[key]; ok {
+		if !existing.superseded {
+			if !replaceable {
+				existing.replaceable = false
+			}
+			im.mu.Unlock()
+			return nil // build already in progress
+		}
+	} else if im.loading[key] {
+		// A loadFromDisk is in progress for this key.
 		im.mu.Unlock()
-		return nil // build already in progress
+		return nil
 	}
+	// Independently of activeBuilds, check if an earlier started build for the
+	// exact same key is still executing or running vecstore Drop cleanup.
+	prevDone := im.cleaning[key]
 	if snap, open := im.buildCircuitOpenLocked(key, time.Now()); open {
 		im.mu.Unlock()
 		return fmt.Errorf("%w: %s: version %d index build circuit open until %s: %s",
 			stratumerrors.ErrVersionFailed, kbID, versionID, snap.RetryAfter.Format(time.RFC3339), snap.LastError)
 	}
+	supersededBuilds := im.supersedeStaleReplaceableBuildsLocked(kbID, versionID)
 	reqCtx, cancel := context.WithCancel(context.Background())
 	handle := &activeBuild{
-		gen:    im.buildGen[key],
-		ctx:    reqCtx,
-		cancel: cancel,
+		gen:         im.buildGen[key],
+		ctx:         reqCtx,
+		cancel:      cancel,
+		replaceable: replaceable,
+		done:        make(chan struct{}),
 	}
 	if im.activeBuilds == nil {
 		im.activeBuilds = make(map[indexKey]*activeBuild)
@@ -92,11 +132,14 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 	im.loading[key] = true
 	im.mu.Unlock()
 
-	// Reported with the lock released, and BEFORE the build is queued: the fact
-	// is "a build is on its way", and the queueing below is what could refuse
-	// it. A version already building is not an error — the early return above
-	// makes this a no-op on the state machine, which treats a repeat as idempotent.
-	im.reportBuildScheduled(kbID, versionID)
+	for _, sb := range supersededBuilds {
+		im.reportBuildCancelledForHandle(kbID, sb.versionID, sb.handle)
+	}
+
+	// Reported with im.mu released, serialized under buildStateMu and bound to
+	// handle so a concurrent supersede cannot interleave BuildCancelled ahead of
+	// BuildScheduled and leave BUILDING stranded.
+	im.reportBuildScheduledForHandle(kbID, versionID, handle)
 
 	// Queued, not spawned. The pool bounds how many builds run at once, and lets a
 	// build somebody is waiting for jump ahead of a reconcile sweep's backfill.
@@ -106,6 +149,7 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 		graphFree:  graphFree,
 		priority:   priority,
 		handle:     handle,
+		prevDone:   prevDone,
 		enqueuedAt: time.Now(),
 	}) {
 		// The pool is shut down and will never run this. Clear the in-progress marker
@@ -115,14 +159,15 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 		im.mu.Lock()
 		if im.activeBuilds[key] == handle {
 			delete(im.activeBuilds, key)
+			delete(im.loading, key)
 		}
-		delete(im.loading, key)
 		im.mu.Unlock()
 		cancel()
+		close(handle.done)
 		// The state machine needs the same correction, and it is exactly the case a
 		// callback-based report would miss: no build ever ran, so no completion
 		// callback will fire, and the version would read BUILDING forever.
-		im.reportBuildFailed(kbID, versionID, "the build pool is closed")
+		im.reportBuildFailedForHandle(kbID, versionID, handle, "the build pool is closed")
 		return errors.New("index: the build pool is closed")
 	}
 	return nil
@@ -149,12 +194,24 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 	kbID, versionID, graphFree := req.kbID, req.versionID, req.graphFree
 	key := indexKey{kbID, versionID}
 	clearActiveLocked := func() {
-		if req.handle != nil && im.activeBuilds[key] == req.handle {
-			delete(im.activeBuilds, key)
+		if req.handle == nil {
+			delete(im.loading, key)
+			return
 		}
-		delete(im.loading, key)
+		if im.activeBuilds[key] == req.handle {
+			delete(im.activeBuilds, key)
+			delete(im.loading, key)
+		}
 	}
 	if req.handle != nil {
+		defer func() {
+			im.mu.Lock()
+			if im.cleaning[key] == req.handle.done {
+				delete(im.cleaning, key)
+			}
+			im.mu.Unlock()
+			close(req.handle.done)
+		}()
 		defer req.handle.cancel()
 	}
 
@@ -176,12 +233,19 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 		defer stop()
 	}
 
+	if req.prevDone != nil {
+		select {
+		case <-req.prevDone:
+		case <-buildCtx.Done():
+		}
+	}
+
 	im.mu.Lock()
 	startGen := im.buildGen[key]
 	if req.handle != nil {
 		startGen = req.handle.gen
 	}
-	if im.deletedVersions[key] || im.deletedKBs[kbID] || im.buildGen[key] != startGen || buildCtx.Err() != nil {
+	if im.deletedVersions[key] || im.deletedKBs[kbID] || im.buildGen[key] != startGen || buildCtx.Err() != nil || (req.handle != nil && req.handle.superseded) {
 		clearActiveLocked()
 		im.cond.Broadcast()
 		im.mu.Unlock()
@@ -189,6 +253,12 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 			hook(kbID, versionID)
 		}
 		return
+	}
+	if req.handle != nil {
+		if im.cleaning == nil {
+			im.cleaning = make(map[indexKey]chan struct{})
+		}
+		im.cleaning[key] = req.handle.done
 	}
 	im.mu.Unlock()
 
@@ -300,12 +370,12 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 		if buildOK {
 			im.persistSizeSidecar(kbID, versionID, sizeBytes)
 			im.recordInterestNow(kbID, versionID)
-			im.reportBuildSucceeded(kbID, versionID)
+			im.reportBuildSucceededForHandle(kbID, versionID, req.handle)
 			for _, cb := range callbacks {
 				im.invokeCallback(cb, kbID, versionID, leaseCtx)
 			}
 		} else {
-			im.reportBuildFailed(kbID, versionID, buildErrMsg)
+			im.reportBuildFailedForHandle(kbID, versionID, req.handle, buildErrMsg)
 		}
 	}()
 
@@ -714,20 +784,49 @@ type chunkVec struct {
 // they cost memory and candidate slots rather than correctness. How much of
 // the base is dead is only known after the base is loaded (its `ntotal`),
 // which is why buildFromBase checks the ratio and may still fall back.
+// defaultMaxAppendAncestorHops bounds how many generations back appendBase and
+// codebookRefreshNeeded walk along the linear version chain to locate a local
+// on-disk ancestor artifact when intermediate versions were never materialized.
+const defaultMaxAppendAncestorHops = 64
+
+// findNearestLocalAncestor walks up versionID's linear ancestor chain (up to
+// maxHops) and returns the closest ancestor whose sealed index and sidecar
+// files exist on this node's disk and are neither deleted nor in maintenance.
+func (im *IndexManagerImpl) findNearestLocalAncestor(
+	ctx context.Context, kbID string, versionID int64, maxHops int,
+) (ancestorID int64, hops int, ok bool) {
+	if im.versionParent == nil || im.cfg.IndexDataDir == "" || maxHops <= 0 {
+		return 0, 0, false
+	}
+	cur := versionID
+	for hops = 1; hops <= maxHops; hops++ {
+		if ctx.Err() != nil {
+			return 0, 0, false
+		}
+		parent, err := im.versionParent(ctx, kbID, cur)
+		if err != nil || parent <= 0 || parent == cur {
+			return 0, 0, false
+		}
+		key := indexKey{kbID, parent}
+		im.mu.Lock()
+		unavailable := im.deletedKBs[kbID] || im.deletedVersions[key] || im.maintenance[key]
+		im.mu.Unlock()
+		if !unavailable && fileExists(im.indexPath(kbID, parent)) && fileExists(im.sidecarPath(kbID, parent)) {
+			return parent, hops, true
+		}
+		cur = parent
+	}
+	return 0, 0, false
+}
+
 func (im *IndexManagerImpl) appendBase(
 	ctx context.Context, kbID string, versionID int64, shape indexShape, chunkIDs []string,
 ) (parentID int64, delta []string, dead []string, ok bool) {
 	if im.versionParent == nil || im.cfg.IndexDataDir == "" || len(chunkIDs) == 0 {
 		return 0, nil, nil, false
 	}
-	parent, err := im.versionParent(ctx, kbID, versionID)
-	if err != nil || parent <= 0 || parent == versionID {
-		return 0, nil, nil, false
-	}
-	// The artifact must be on this node. The files are the fact; the
-	// ExistsIndex RPC is not used as the criterion (some vecstore builds
-	// answer Unimplemented for it).
-	if !fileExists(im.indexPath(kbID, parent)) || !fileExists(im.sidecarPath(kbID, parent)) {
+	parent, _, found := im.findNearestLocalAncestor(ctx, kbID, versionID, defaultMaxAppendAncestorHops)
+	if !found {
 		return 0, nil, nil, false
 	}
 	// The base's shape must be known here and match what this build wants.

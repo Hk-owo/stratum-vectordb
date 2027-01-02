@@ -570,7 +570,7 @@ func (d *LocalDataPlane) SyncActiveArtifactToDisk(ctx context.Context, kbID stri
 		return nil
 	}
 
-	ranked := owner.Owners(kbID, activeID, addrs, len(addrs))
+	ranked := owner.BucketedOwners(kbID, activeID, addrs, len(addrs), owner.DefaultVersionBucketSize)
 	selfRank := -1
 	for i, a := range ranked {
 		if a == selfAddr {
@@ -647,7 +647,7 @@ func (d *LocalDataPlane) SyncActiveArtifactToDisk(ctx context.Context, kbID stri
 	}
 	d.standbyMu.Unlock()
 
-	effectiveTop2 := owner.Owners(kbID, activeID, effectiveAddrs, 2)
+	effectiveTop2 := owner.BucketedOwners(kbID, activeID, effectiveAddrs, 2, owner.DefaultVersionBucketSize)
 	promoted := false
 	for _, a := range effectiveTop2 {
 		if a == selfAddr {

@@ -31,6 +31,16 @@ type IndexManagerConfig struct {
 	// Zero means DefaultBruteForceMaxChunks.
 	BruteForceMaxChunks int
 
+	// Base+Delta serving and lazy checkpoint materialization thresholds.
+	// Zero takes the Default* constants; DeltaSearchMaxChunks < 0 disables
+	// Base+Delta serving and restores immediate build scheduling on every version.
+	DeltaSearchMaxChunks      int
+	DeltaSearchMaxDeadRatio   float64
+	DeltaSearchMaxVersionSpan int
+	MaterializeMinDeltaChunks int
+	MaterializeMaxDeadRatio   float64
+	MaterializeMaxVersionSpan int
+
 	// LoadWaitTimeout bounds how long a Search call blocks waiting for a
 	// concurrent load of the same version to finish.
 	LoadWaitTimeout time.Duration
@@ -272,6 +282,17 @@ type IndexManagerConfig struct {
 	// both the deduplicated chunk list and the chunk -> []docIdx inverted map
 	// are produced in one reverse pass and forwarded to VersionView.Warm.
 	MapChunksByDocs func(ctx context.Context, kbID string, docIDs []string) ([]string, map[string][]uint32, error)
+
+	// TargetChunkAlive optionally checks which candidate chunk IDs belong to
+	// versionID (typically backed by VersionView.LookupChunk). When nil,
+	// Base+Delta falls back to listing versionID's chunk set.
+	TargetChunkAlive func(ctx context.Context, kbID string, versionID int64, candidates []string) (map[string]struct{}, error)
+
+	// LocalDataCursor optionally reports this replica's contiguous durable data
+	// version for kbID (e.g. nodestate.Machine.Cursor). When set, Base+Delta
+	// refuses to serve or cache diffs for versions above the cursor so partial
+	// catch-up state can never poison deltaCache.
+	LocalDataCursor func(kbID string) int64
 }
 
 // DefaultIndexServingReplicaMin is the default for IndexServingReplicaMin (§8.6(d)):
@@ -385,6 +406,19 @@ type IndexManagerImpl struct {
 	cond    *sync.Cond
 	loaded  map[indexKey]*loadedIndex
 	loading map[indexKey]bool // builds or loads currently in progress
+	// cleaning tracks the completion channel of any started build for key until
+	// ALL of its vecstore work and cleanup (including abortRewrite/dropEvicted
+	// Drop RPCs) have finished. Stored independently of activeBuilds so an
+	// intermediate cancelled build exiting cannot erase an earlier in-flight
+	// cleanup barrier. Guarded by mu.
+	cleaning map[indexKey]chan struct{}
+
+	// buildStateMu serializes BuildScheduled/BuildCancelled/BuildSucceeded/
+	// BuildFailed notifications bound to specific activeBuild handles, and
+	// guards buildStateOwner so stale cancellations can never overwrite a newer
+	// build's nodestate entry.
+	buildStateMu    sync.Mutex
+	buildStateOwner map[indexKey]*activeBuild
 
 	// installShards serialise InstallIndex per version (see install.go). They
 	// exist because one version can be shipped more than once, and two installs
@@ -438,6 +472,10 @@ type IndexManagerImpl struct {
 	// traffic alone. Dropped with the version
 	// or KB, like the access record. Guarded by mu.
 	builtGraphFree map[indexKey]bool
+
+	// deltaCache caches immutable (baseVersion -> targetVersion) chunk diffs for
+	// Base+Delta serving. Guarded by mu.
+	deltaCache map[deltaCacheKey]deltaCacheEntry
 
 	// startedAt is when this process constructed the manager. A version this
 	// process has neither queried nor built has no access record at all, so it

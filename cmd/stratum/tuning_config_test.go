@@ -45,7 +45,10 @@ var tuningFields = []string{
 	"HealthDemoteAfter", "HealthDemoteFor",
 	"ReconcileChainMinAge", "ReconcileDeletionPages",
 	"DeletedVersionRetryInterval", "TombstoneGrace",
-	"IndexBruteForceMaxChunks", "IndexBuildAbandonSweepInterval",
+	"IndexBruteForceMaxChunks",
+	"IndexDeltaSearchMaxChunks", "IndexDeltaSearchMaxDeadRatio", "IndexDeltaSearchMaxVersionSpan",
+	"IndexMaterializeMinDeltaChunks", "IndexMaterializeMaxDeadRatio", "IndexMaterializeMaxVersionSpan",
+	"IndexBuildAbandonSweepInterval",
 	"IndexBuildRetryTimeout", "IndexBuildRetryInterval",
 	"IndexAccessPersistInterval",
 	"WriteDispatchTimeout", "WriteDispatchClaimWindow",
@@ -107,6 +110,12 @@ reconcile:
   tombstone_grace_ms: 36000
 index_manager:
   brute_force_max_chunks: 37
+  delta_search_max_chunks: 1500
+  delta_search_max_dead_ratio: 0.22
+  delta_search_max_version_span: 24
+  materialize_min_delta_chunks: 400
+  materialize_max_dead_ratio: 0.12
+  materialize_max_version_span: 12
   build_abandon_sweep_interval_ms: 38000
   build_retry_timeout_ms: 39000
   build_retry_interval_ms: 40000
@@ -178,6 +187,12 @@ recovery:
 		{"DeletedVersionRetryInterval", cfg.DeletedVersionRetryInterval, ms(35000)},
 		{"TombstoneGrace", cfg.TombstoneGrace, ms(36000)},
 		{"IndexBruteForceMaxChunks", cfg.IndexBruteForceMaxChunks, 37},
+		{"IndexDeltaSearchMaxChunks", cfg.IndexDeltaSearchMaxChunks, 1500},
+		{"IndexDeltaSearchMaxDeadRatio", cfg.IndexDeltaSearchMaxDeadRatio, 0.22},
+		{"IndexDeltaSearchMaxVersionSpan", cfg.IndexDeltaSearchMaxVersionSpan, 24},
+		{"IndexMaterializeMinDeltaChunks", cfg.IndexMaterializeMinDeltaChunks, 400},
+		{"IndexMaterializeMaxDeadRatio", cfg.IndexMaterializeMaxDeadRatio, 0.12},
+		{"IndexMaterializeMaxVersionSpan", cfg.IndexMaterializeMaxVersionSpan, 12},
 		{"IndexBuildAbandonSweepInterval", cfg.IndexBuildAbandonSweepInterval, ms(38000)},
 		{"IndexBuildRetryTimeout", cfg.IndexBuildRetryTimeout, ms(39000)},
 		{"IndexBuildRetryInterval", cfg.IndexBuildRetryInterval, ms(40000)},

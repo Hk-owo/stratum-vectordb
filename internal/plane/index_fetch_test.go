@@ -522,7 +522,7 @@ func TestSyncActiveArtifactToDisk_Rank1PullsRank2SkipsPendingSkips(t *testing.T)
 		versionID = int64(5)
 	)
 	addrs := []string{"s1:7000", "s2:7000", "s3:7000"}
-	ranked := owner.Owners(kbID, versionID, addrs, len(addrs))
+	ranked := owner.BucketedOwners(kbID, versionID, addrs, len(addrs), owner.DefaultVersionBucketSize)
 	rank0Addr, rank1Addr, rank2Addr := ranked[0], ranked[1], ranked[2]
 	nodeIDFor := map[string]int64{"s1:7000": 11, "s2:7000": 12, "s3:7000": 13}
 
@@ -666,7 +666,7 @@ func TestSyncActiveArtifactToDisk_Rank2BackfillAndRecoveryGC(t *testing.T) {
 		versionID = int64(5)
 	)
 	addrs := []string{"s1:7000", "s2:7000", "s3:7000"}
-	ranked := owner.Owners(kbID, versionID, addrs, len(addrs))
+	ranked := owner.BucketedOwners(kbID, versionID, addrs, len(addrs), owner.DefaultVersionBucketSize)
 	rank0Addr, rank1Addr, rank2Addr := ranked[0], ranked[1], ranked[2]
 	nodeIDFor := map[string]int64{"s1:7000": 11, "s2:7000": 12, "s3:7000": 13}
 	snap := storage.Snapshot{

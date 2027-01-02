@@ -139,7 +139,7 @@ func (r *Router) buildRankedTiers(
 	behindFn func(idx int) bool,
 	loads []*inflight,
 ) [][]int {
-	ranked := owner.Owners(kbID, versionID, addrs, len(addrs))
+	ranked := owner.BucketedOwners(kbID, versionID, addrs, len(addrs), owner.DefaultVersionBucketSize)
 	k := r.effectiveOwnerK(kbID, versionID, isActive, len(addrs))
 	effectiveK := len(ranked)
 	if k > 0 && k < effectiveK {
@@ -200,7 +200,7 @@ func (r *Router) ownerKFor(kbID string, versionID int64) int {
 // ownersOf computes the index owner set for one version, as the set of addresses
 // that should hold it.
 func (r *Router) ownersOf(kbID string, versionID int64) map[string]bool {
-	owners := owner.Owners(kbID, versionID, r.storageAddrs, r.ownerKFor(kbID, versionID))
+	owners := owner.BucketedOwners(kbID, versionID, r.storageAddrs, r.ownerKFor(kbID, versionID), owner.DefaultVersionBucketSize)
 	if len(owners) == 0 {
 		return nil
 	}
