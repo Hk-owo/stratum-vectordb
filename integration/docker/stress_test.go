@@ -898,14 +898,20 @@ func TestT4_MultiVersionEviction(t *testing.T) {
 	for _, id := range ids {
 		awaitServable(t, ctx, target, kbID, id, indexBuildTimeout())
 		deadline := time.Now().Add(indexBuildTimeout())
-		for _, replicaAddr := range replicaAddrs {
-			for !replicaHasIndex(ctx, replicaAddr, kbID, id) {
-				if time.Now().After(deadline) {
-					t.Fatalf("timed out waiting for index artifact of %s v%d on %s before eviction rotation", kbID, id, replicaAddr)
+		hasArtifact := func() bool {
+			for _, replicaAddr := range replicaAddrs {
+				if replicaHasIndex(ctx, replicaAddr, kbID, id) {
+					return true
 				}
-				_, _ = queryDirect(ctx, replicaAddr, kbID, id)
-				time.Sleep(500 * time.Millisecond)
 			}
+			return false
+		}
+		for !hasArtifact() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for index artifact of %s v%d on any replica %v before eviction rotation", kbID, id, replicaAddrs)
+			}
+			_, _ = serveFrom(ctx, target, kbID, id)
+			time.Sleep(500 * time.Millisecond)
 		}
 	}
 

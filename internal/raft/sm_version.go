@@ -170,11 +170,8 @@ func (sm *stateMachine) pruneExcessVersionsLocked(kbID string) []int64 {
 		if deleteBlockedByPending(v) {
 			break
 		}
-		if i+1 < len(live) {
-			next := sm.versions[live[i+1]]
-			if next.ParentVersionID == id && deleteBlockedByPending(next) {
-				break
-			}
+		if sm.hasPendingChildLocked(kbID, id) {
+			break
 		}
 		pruned = append(pruned, id)
 	}
@@ -196,6 +193,22 @@ func (sm *stateMachine) pruneExcessVersionsLocked(kbID string) []int64 {
 		}
 	}
 	return pruned
+}
+
+// hasPendingChildLocked reports whether kbID has any non-Deleting DATA_PENDING
+// version whose ParentVersionID is parentID (mirroring validateSurvivorsNotPending).
+// Caller holds sm.mu.
+func (sm *stateMachine) hasPendingChildLocked(kbID string, parentID int64) bool {
+	for _, id := range sm.versionsByKB[kbID] {
+		v, ok := sm.versions[id]
+		if !ok || v.Deleting {
+			continue
+		}
+		if v.ParentVersionID == parentID && deleteBlockedByPending(v) {
+			return true
+		}
+	}
+	return false
 }
 
 // applyMarkVersionFailedPermanent records the terminal DATA_FAILED_PERMANENT

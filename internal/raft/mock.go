@@ -163,14 +163,8 @@ func (r *MockRaftNode) pruneExcessVersionsLocked(kbID string) []int64 {
 	for i := 0; i < excess; i++ {
 		id := live[i]
 		v := r.versions[id]
-		if kb.ActiveVersionID == id || deleteBlockedByPending(v) {
+		if kb.ActiveVersionID == id || deleteBlockedByPending(v) || r.hasPendingChildLocked(kbID, id) {
 			break
-		}
-		if i+1 < len(live) {
-			next := r.versions[live[i+1]]
-			if next.ParentVersionID == id && deleteBlockedByPending(next) {
-				break
-			}
 		}
 		pruned = append(pruned, id)
 	}
@@ -191,6 +185,19 @@ func (r *MockRaftNode) pruneExcessVersionsLocked(kbID string) []int64 {
 		}
 	}
 	return pruned
+}
+
+func (r *MockRaftNode) hasPendingChildLocked(kbID string, parentID int64) bool {
+	for _, id := range r.versionsByKB[kbID] {
+		v, ok := r.versions[id]
+		if !ok || v.Deleting {
+			continue
+		}
+		if v.ParentVersionID == parentID && deleteBlockedByPending(v) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *MockRaftNode) ProposeMarkKBDeleting(_ context.Context, kbID string) error {

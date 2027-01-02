@@ -56,7 +56,7 @@ func TestApplyMigration_RefusesIncompleteCommands(t *testing.T) {
 	}
 	// A command this state machine does not know is refused by the migration
 	// handler itself rather than being applied as a no-op.
-	if err := sm.applyMigration(command{Type: commandType("NotACommand")}); !errors.Is(err, serrors.ErrInvalidArgument) {
+	if err := sm.applyMigration(command{Type: commandType("NotACommand")}).Err; !errors.Is(err, serrors.ErrInvalidArgument) {
 		t.Errorf("unknown command = %v, want ErrInvalidArgument", err)
 	}
 }

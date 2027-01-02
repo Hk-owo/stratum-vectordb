@@ -10,9 +10,14 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/test/bufconn"
 
+	pb "stratum/api/proto/stratum"
 	stratumerrors "stratum/internal/errors"
 	"stratum/internal/storage"
+	"stratum/internal/types"
 	"stratum/internal/wal"
 )
 
@@ -23,7 +28,7 @@ func createAndSettleVersion(t *testing.T, sm *stateMachine, w wal.WAL, kbID stri
 	if created.Err != nil {
 		t.Fatalf("create version (parent=%d): %v", parentID, created.Err)
 	}
-	res := sm.apply(ctx, newUpdateVersionSummaryCommand(created.VersionID, "hash-"+kbID), w, zap.NewNop())
+	res := sm.apply(ctx, newUpdateVersionSummaryCommand(created.VersionID, types.EmptyDocIDSetHash), w, zap.NewNop())
 	if res.Err != nil {
 		t.Fatalf("update summary v%d: %v", created.VersionID, res.Err)
 	}
@@ -309,5 +314,196 @@ func TestRaftNodeImpl_AutoPruneTriggersDirtyAndLeaderCallback(t *testing.T) {
 	dirty := node.TakeDirtyDeletingKBs()
 	if !reflect.DeepEqual(dirty, []string{"kb-hook"}) {
 		t.Fatalf("dirty KBs = %v, want [kb-hook]", dirty)
+	}
+
+	// Verify RemoteRaftNode + InternalServiceServer.Propose round-trip for
+	// ProposeUpdateKBMaxVersions (including LiveVersionCount & DeletedVersionIDs).
+	bufLis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer()
+	pb.RegisterInternalServiceServer(srv, NewInternalServiceServer(node))
+	go func() { _ = srv.Serve(bufLis) }()
+	t.Cleanup(srv.Stop)
+
+	remote := &RemoteRaftNode{
+		ControlAddrs: map[int64]string{1: "passthrough:///bufnet"},
+		Dial: func(ctx context.Context, _ string) (*grpc.ClientConn, error) {
+			return grpc.NewClient("passthrough:///bufnet",
+				grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return bufLis.Dial() }),
+				grpc.WithTransportCredentials(insecure.NewCredentials()))
+		},
+	}
+
+	pruned, liveCount, err := remote.ProposeUpdateKBMaxVersions(ctx, "kb-hook", 0)
+	if err != nil {
+		t.Fatalf("RemoteRaftNode.ProposeUpdateKBMaxVersions: %v", err)
+	}
+	if len(pruned) != 0 || liveCount != 1 {
+		t.Fatalf("RemoteRaftNode update = (pruned=%v, live=%d), want ([], 1)", pruned, liveCount)
+	}
+}
+
+func TestStateMachine_MaxVersions_MigrationCancelAndActivateResumePruning(t *testing.T) {
+	ctx := context.Background()
+
+	// Case 1: Cancel migration resumes deferred pruning and unblocks writes.
+	sm, w := migrationSM(t)
+	kb := sm.kbs["kb"]
+	kb.ActiveVersionID = 0
+	kb.MaxVersions = 5
+	sm.kbs["kb"] = kb
+	sm.nextVersionID = 2
+	v2, _ := createAndSettleVersion(t, sm, w, "kb", 1, "")
+	v3, _ := createAndSettleVersion(t, sm, w, "kb", v2, "")
+
+	migReq := storage.MigrationRequest{
+		OperationID:   "op-cancel",
+		KBID:          "kb",
+		ExpectedEpoch: 1,
+		FromID:        2,
+		ToID:          3,
+	}
+	if res := sm.apply(ctx, command{Type: cmdBeginKBMigration, Migration: &migReq}, w, zap.NewNop()); res.Err != nil {
+		t.Fatalf("begin migration: %v", res.Err)
+	}
+	// Lower cap during migration: saved, but pruning deferred.
+	upd := sm.apply(ctx, newUpdateKBMaxVersionsCommand("kb", 1), w, zap.NewNop())
+	if upd.Err != nil || len(upd.DeletedVersionIDs) != 0 || upd.LiveVersionCount != 3 {
+		t.Fatalf("update during migration = %+v, want deferred pruning with live=3", upd)
+	}
+	// Cancel migration: immediately prunes [1, v2] and sets PrunedKBID.
+	cancelRes := sm.apply(ctx, command{Type: cmdCancelKBMigration, OperationID: "op-cancel"}, w, zap.NewNop())
+	if cancelRes.Err != nil {
+		t.Fatalf("cancel migration: %v", cancelRes.Err)
+	}
+	if !reflect.DeepEqual(cancelRes.DeletedVersionIDs, []int64{1, v2}) || cancelRes.PrunedKBID != "kb" {
+		t.Fatalf("cancel migration pruned = (%v, %q), want ([1 %d], kb)", cancelRes.DeletedVersionIDs, cancelRes.PrunedKBID, v2)
+	}
+	// Writes are unblocked immediately after migration ends.
+	if _, err := createAndSettleVersion(t, sm, w, "kb", v3, ""); err.Err != nil {
+		t.Fatalf("write after cancel: %v", err.Err)
+	}
+
+	// Case 2: Activate migration resumes deferred pruning and unblocks writes.
+	sm2, w2 := migrationSM(t)
+	kb2 := sm2.kbs["kb"]
+	kb2.ActiveVersionID = 0
+	kb2.MaxVersions = 5
+	sm2.kbs["kb"] = kb2
+	sm2.nextVersionID = 2
+	a2, _ := createAndSettleVersion(t, sm2, w2, "kb", 1, "")
+	a3, _ := createAndSettleVersion(t, sm2, w2, "kb", a2, "")
+
+	migReq2 := storage.MigrationRequest{
+		OperationID:   "op-activate",
+		KBID:          "kb",
+		ExpectedEpoch: 1,
+		FromID:        2,
+		ToID:          3,
+	}
+	if res := sm2.apply(ctx, command{Type: cmdBeginKBMigration, Migration: &migReq2}, w2, zap.NewNop()); res.Err != nil {
+		t.Fatalf("begin migration 2: %v", res.Err)
+	}
+	if res := sm2.apply(ctx, command{Type: cmdFenceKBMigration, OperationID: "op-activate"}, w2, zap.NewNop()); res.Err != nil {
+		t.Fatalf("fence migration: %v", res.Err)
+	}
+	for _, nid := range sm2.directory.Migrations["op-activate"].FenceIDs() {
+		if res := sm2.apply(ctx, command{Type: cmdAckKBMigrationFence, OperationID: "op-activate", PlacementEpoch: 1, NodeID: nid}, w2, zap.NewNop()); res.Err != nil {
+			t.Fatalf("ack fence %d: %v", nid, res.Err)
+		}
+	}
+	_, manifest, err := sm2.migrationManifest("op-activate")
+	if err != nil {
+		t.Fatalf("migrationManifest: %v", err)
+	}
+	stage := storage.MigrationStageReceipt{
+		SourceID:     1,
+		TargetID:     3,
+		ManifestHash: manifest.Hash(),
+		PayloadHash:  types.EmptyDocIDSetHash,
+		Entries:      1,
+		Bytes:        1,
+	}
+	if res := sm2.apply(ctx, command{Type: cmdRecordKBMigrationStage, OperationID: "op-activate", StageReceipt: &stage}, w2, zap.NewNop()); res.Err != nil {
+		t.Fatalf("stage: %v", res.Err)
+	}
+	install := storage.MigrationInstallReceipt{
+		SourceID:     1,
+		TargetID:     3,
+		ManifestHash: manifest.Hash(),
+		StageHash:    stage.PayloadHash,
+		Versions:     uint64(len(manifest.Versions)),
+	}
+	if res := sm2.apply(ctx, command{Type: cmdRecordKBMigrationInstall, OperationID: "op-activate", InstallReceipt: &install}, w2, zap.NewNop()); res.Err != nil {
+		t.Fatalf("install: %v", res.Err)
+	}
+	serve := storage.MigrationServeReceipt{
+		TargetID:      3,
+		ManifestHash:  manifest.Hash(),
+		ActiveVersion: 0,
+		CursorVersion: a3,
+		BloomVersions: uint64(len(manifest.Versions)),
+		IndexReady:    true,
+	}
+	if res := sm2.apply(ctx, command{Type: cmdRecordKBMigrationServe, OperationID: "op-activate", ServeReceipt: &serve}, w2, zap.NewNop()); res.Err != nil {
+		t.Fatalf("serve: %v", res.Err)
+	}
+	// Lower cap during migration before activation.
+	if upd2 := sm2.apply(ctx, newUpdateKBMaxVersionsCommand("kb", 1), w2, zap.NewNop()); upd2.Err != nil || len(upd2.DeletedVersionIDs) != 0 {
+		t.Fatalf("update during migration 2 = %+v", upd2)
+	}
+	act := storage.MigrationActivation{
+		Epoch:   1,
+		Install: install,
+		Serve:   serve,
+	}
+	actRes := sm2.apply(ctx, command{Type: cmdActivateKBMigration, OperationID: "op-activate", Activation: &act}, w2, zap.NewNop())
+	if actRes.Err != nil {
+		t.Fatalf("activate migration: %v", actRes.Err)
+	}
+	if !reflect.DeepEqual(actRes.DeletedVersionIDs, []int64{1, a2}) || actRes.PrunedKBID != "kb" {
+		t.Fatalf("activate migration pruned = (%v, %q), want ([1 %d], kb)", actRes.DeletedVersionIDs, actRes.PrunedKBID, a2)
+	}
+	if _, err := createAndSettleVersion(t, sm2, w2, "kb", a3, ""); err.Err != nil {
+		t.Fatalf("write after activate: %v", err.Err)
+	}
+}
+
+func TestStateMachine_MaxVersions_NonAdjacentPendingChildBlocksPruning(t *testing.T) {
+	sm, w := newTestSM(t)
+	ctx := context.Background()
+
+	kb := testKB("kb-pending-child")
+	if res := sm.apply(ctx, newCreateKBCommand(kb), w, zap.NewNop()); res.Err != nil {
+		t.Fatalf("create kb: %v", res.Err)
+	}
+	// Build v1(parent=0, DURABLE), v2(parent=0, DURABLE), v3(parent=v1, PENDING).
+	v1, _ := createAndSettleVersion(t, sm, w, "kb-pending-child", 0, "")
+	_, _ = createAndSettleVersion(t, sm, w, "kb-pending-child", 0, "")
+	v3Res := sm.apply(ctx, newCreateVersionCommand("kb-pending-child", v1, ""), w, zap.NewNop())
+	if v3Res.Err != nil {
+		t.Fatalf("create pending v3: %v", v3Res.Err)
+	}
+
+	upd := sm.apply(ctx, newUpdateKBMaxVersionsCommand("kb-pending-child", 1), w, zap.NewNop())
+	if upd.Err != nil {
+		t.Fatalf("UpdateKBMaxVersions: %v", upd.Err)
+	}
+	if len(upd.DeletedVersionIDs) != 0 {
+		t.Fatalf("v1 has non-adjacent PENDING child v%d and must not be pruned, got %v", v3Res.VersionID, upd.DeletedVersionIDs)
+	}
+
+	// Verify MockRaftNode matches the same protection.
+	mock := NewMockRaftNode(wal.NewMockWAL())
+	if err := mock.ProposeCreateKB(ctx, testKB("kb-mock-pending")); err != nil {
+		t.Fatalf("mock create kb: %v", err)
+	}
+	mv1, _ := mock.ProposeCreateVersion(ctx, "kb-mock-pending", 0)
+	_ = mock.ProposeMarkVersionDataDurable(ctx, mv1)
+	mv2, _ := mock.ProposeCreateVersion(ctx, "kb-mock-pending", 0)
+	_ = mock.ProposeMarkVersionDataDurable(ctx, mv2)
+	_, _ = mock.ProposeCreateVersion(ctx, "kb-mock-pending", mv1) // stays PENDING
+	pruned, live, err := mock.ProposeUpdateKBMaxVersions(ctx, "kb-mock-pending", 1)
+	if err != nil || len(pruned) != 0 || live != 3 {
+		t.Fatalf("mock ProposeUpdateKBMaxVersions = (pruned=%v, live=%d, err=%v), want ([], 3, nil)", pruned, live, err)
 	}
 }

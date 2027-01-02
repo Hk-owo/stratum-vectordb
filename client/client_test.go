@@ -23,22 +23,38 @@ import (
 type fakeCluster struct {
 	pb.UnimplementedKnowledgeBaseServiceServer
 
-	mu           sync.Mutex
-	versionCalls []*pb.CreateVersionRequest
-	discardCalls []*pb.DiscardVersionRequest
-	created      map[string]int64
-	nextVersion  int64
-	createErr    error
-	awaitStage   string
-	dataMissing  bool
+	mu            sync.Mutex
+	createKBCalls []*pb.CreateKnowledgeBaseRequest
+	updateMaxCall *pb.UpdateKnowledgeBaseMaxVersionsRequest
+	versionCalls  []*pb.CreateVersionRequest
+	discardCalls  []*pb.DiscardVersionRequest
+	created       map[string]int64
+	nextVersion   int64
+	createErr     error
+	awaitStage    string
+	dataMissing   bool
 }
 
 func newFakeCluster() *fakeCluster {
 	return &fakeCluster{created: map[string]int64{}, nextVersion: 1, awaitStage: "DATA_PENDING"}
 }
 
-func (f *fakeCluster) CreateKnowledgeBase(context.Context, *pb.CreateKnowledgeBaseRequest) (*pb.CreateKnowledgeBaseResponse, error) {
+func (f *fakeCluster) CreateKnowledgeBase(_ context.Context, req *pb.CreateKnowledgeBaseRequest) (*pb.CreateKnowledgeBaseResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.createKBCalls = append(f.createKBCalls, req)
 	return &pb.CreateKnowledgeBaseResponse{KnowledgeBaseId: "kb-1"}, nil
+}
+
+func (f *fakeCluster) UpdateKnowledgeBaseMaxVersions(_ context.Context, req *pb.UpdateKnowledgeBaseMaxVersionsRequest) (*pb.UpdateKnowledgeBaseMaxVersionsResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.updateMaxCall = req
+	return &pb.UpdateKnowledgeBaseMaxVersionsResponse{
+		Success:          true,
+		PrunedVersionIds: []int64{1},
+		LiveVersionCount: 2,
+	}, nil
 }
 
 func (f *fakeCluster) CreateVersion(_ context.Context, req *pb.CreateVersionRequest) (*pb.CreateVersionResponse, error) {
@@ -391,5 +407,29 @@ func TestClient_FailedVersionQueueAndAbandon(t *testing.T) {
 	}
 	if admin.lastAbandon.GetVersionId() != 7 {
 		t.Errorf("abandoned v%d, want v7", admin.lastAbandon.GetVersionId())
+	}
+}
+
+func TestClient_MaxVersionsOptionsAndUpdate(t *testing.T) {
+	cluster := newFakeCluster()
+	c := newTestClient(t, cluster)
+
+	kbID, err := c.CreateKnowledgeBase(context.Background(), "bounded", "embed:8080", "m1", WithMaxVersions(5))
+	if err != nil {
+		t.Fatalf("CreateKnowledgeBase: %v", err)
+	}
+	if kbID != "kb-1" || len(cluster.createKBCalls) != 1 || cluster.createKBCalls[0].GetMaxVersions() != 5 {
+		t.Fatalf("create calls = %+v", cluster.createKBCalls)
+	}
+
+	pruned, live, err := c.UpdateKnowledgeBaseMaxVersions(context.Background(), kbID, 2)
+	if err != nil {
+		t.Fatalf("UpdateKnowledgeBaseMaxVersions: %v", err)
+	}
+	if len(pruned) != 1 || pruned[0] != 1 || live != 2 {
+		t.Fatalf("update result = (pruned=%v, live=%d), want ([1], 2)", pruned, live)
+	}
+	if cluster.updateMaxCall.GetKnowledgeBaseId() != kbID || cluster.updateMaxCall.GetMaxVersions() != 2 {
+		t.Fatalf("update req = %+v", cluster.updateMaxCall)
 	}
 }

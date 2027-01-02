@@ -19,7 +19,7 @@ func (sm *stateMachine) applyStorage(cmd command) (applyResult, bool) {
 	case cmdRenewStorageService, cmdBlockStorageService, cmdResumeStorageService, cmdConfirmStorageServiceRevoked:
 		return sm.applyService(cmd), true
 	case cmdDrainStorageNode, cmdActivateKBMigration, cmdAckStorageCleanup, cmdManageStorageNode, cmdBeginKBMigration, cmdFenceKBMigration, cmdAckKBMigrationFence, cmdCancelKBMigration, cmdRecordKBMigrationStage, cmdRecordKBMigrationInstall, cmdRecordKBMigrationServe:
-		return applyResult{Err: sm.applyMigration(cmd)}, true
+		return sm.applyMigration(cmd), true
 	case cmdRegisterStorageNodes:
 		if cmd.StorageNodes == nil {
 			return applyResult{Err: serrors.ErrInvalidArgument}, true
@@ -92,11 +92,11 @@ func (sm *stateMachine) migrationBlocksCommand(c command) bool {
 
 // The caller holds the state-machine lock. This is metadata-only; it never
 // performs a storage RPC or waits for node-local work to drain.
-func (sm *stateMachine) applyMigration(c command) error {
+func (sm *stateMachine) applyMigration(c command) applyResult {
 	switch c.Type {
 	case cmdDrainStorageNode:
 		if c.Drain == nil {
-			return serrors.ErrInvalidArgument
+			return applyResult{Err: serrors.ErrInvalidArgument}
 		}
 		for kb, p := range sm.directory.Placements {
 			if !p.Contains(c.Drain.NodeID) {
@@ -104,110 +104,129 @@ func (sm *stateMachine) applyMigration(c command) error {
 			}
 			meta, ok := sm.kbs[kb]
 			if !ok || meta.Status != types.KBStatusActive {
-				return serrors.ErrKnowledgeBaseDeleted
+				return applyResult{Err: serrors.ErrKnowledgeBaseDeleted}
 			}
 			for _, id := range sm.versionsByKB[kb] {
 				if sm.versions[id].Deleting {
-					return serrors.ErrMigrationBusy
+					return applyResult{Err: serrors.ErrMigrationBusy}
 				}
 			}
 		}
-		return sm.directory.DrainNode(*c.Drain)
+		return applyResult{Err: sm.directory.DrainNode(*c.Drain)}
 	case cmdAckStorageCleanup:
-		return sm.directory.AckCleanup(c.OperationID)
+		return applyResult{Err: sm.directory.AckCleanup(c.OperationID)}
 	case cmdManageStorageNode:
 		if c.NodeChange == nil {
-			return serrors.ErrInvalidArgument
+			return applyResult{Err: serrors.ErrInvalidArgument}
 		}
-		return sm.directory.ManageNode(*c.NodeChange)
+		return applyResult{Err: sm.directory.ManageNode(*c.NodeChange)}
 	case cmdActivateKBMigration:
 		if c.Activation == nil {
-			return serrors.ErrInvalidArgument
+			return applyResult{Err: serrors.ErrInvalidArgument}
 		}
 		m, ok := sm.directory.Migrations[c.OperationID]
 		if !ok {
-			return serrors.ErrMigrationNotFound
+			return applyResult{Err: serrors.ErrMigrationNotFound}
 		}
 		var manifest storage.MigrationManifest
 		if m.Phase != storage.MigrationActivated {
 			_, read, e := sm.migrationManifest(c.OperationID)
 			if e != nil {
-				return e
+				return applyResult{Err: e}
 			}
 			manifest = read
 		}
 		if err := sm.directory.ActivateMigration(c.OperationID, *c.Activation, manifest); err != nil {
-			return err
+			return applyResult{Err: err}
 		}
-		return nil
+		res := applyResult{}
+		if pruned := sm.pruneExcessVersionsLocked(m.Request.KBID); len(pruned) > 0 {
+			res.DeletedVersionIDs = pruned
+			res.PrunedKBID = m.Request.KBID
+		}
+		return res
 	case cmdRecordKBMigrationStage:
 		if c.StageReceipt == nil {
-			return serrors.ErrInvalidArgument
+			return applyResult{Err: serrors.ErrInvalidArgument}
 		}
 		_, manifest, err := sm.migrationManifest(c.OperationID)
 		if err != nil {
-			return err
+			return applyResult{Err: err}
 		}
-		return sm.directory.RecordMigrationStage(c.OperationID, *c.StageReceipt, manifest)
+		return applyResult{Err: sm.directory.RecordMigrationStage(c.OperationID, *c.StageReceipt, manifest)}
 	case cmdRecordKBMigrationInstall:
 		if c.InstallReceipt == nil {
-			return serrors.ErrInvalidArgument
+			return applyResult{Err: serrors.ErrInvalidArgument}
 		}
 		_, manifest, err := sm.migrationManifest(c.OperationID)
 		if err != nil {
-			return err
+			return applyResult{Err: err}
 		}
-		return sm.directory.RecordMigrationInstall(c.OperationID, *c.InstallReceipt, manifest)
+		return applyResult{Err: sm.directory.RecordMigrationInstall(c.OperationID, *c.InstallReceipt, manifest)}
 	case cmdRecordKBMigrationServe:
 		if c.ServeReceipt == nil {
-			return serrors.ErrInvalidArgument
+			return applyResult{Err: serrors.ErrInvalidArgument}
 		}
 		_, manifest, err := sm.migrationManifest(c.OperationID)
 		if err != nil {
-			return err
+			return applyResult{Err: err}
 		}
-		return sm.directory.RecordMigrationServe(c.OperationID, *c.ServeReceipt, manifest)
+		return applyResult{Err: sm.directory.RecordMigrationServe(c.OperationID, *c.ServeReceipt, manifest)}
 	case cmdBeginKBMigration:
 		if c.Migration == nil {
-			return serrors.ErrInvalidArgument
+			return applyResult{Err: serrors.ErrInvalidArgument}
 		}
 		req := *c.Migration
 		if _, exists := sm.directory.Migrations[req.OperationID]; exists {
-			return sm.directory.BeginMigration(req)
+			return applyResult{Err: sm.directory.BeginMigration(req)}
 		}
 		kb, ok := sm.kbs[req.KBID]
 		if !ok {
-			return serrors.ErrKnowledgeBaseNotFound
+			return applyResult{Err: serrors.ErrKnowledgeBaseNotFound}
 		}
 		if kb.Status != types.KBStatusActive {
-			return serrors.ErrKnowledgeBaseDeleted
+			return applyResult{Err: serrors.ErrKnowledgeBaseDeleted}
 		}
 		for _, id := range sm.versionsByKB[req.KBID] {
 			if sm.versions[id].Deleting {
-				return serrors.ErrMigrationBusy
+				return applyResult{Err: serrors.ErrMigrationBusy}
 			}
 		}
-		return sm.directory.BeginMigration(req)
+		return applyResult{Err: sm.directory.BeginMigration(req)}
 	case cmdFenceKBMigration:
 		m, ok := sm.directory.Migrations[c.OperationID]
 		if !ok {
-			return serrors.ErrMigrationNotFound
+			return applyResult{Err: serrors.ErrMigrationNotFound}
 		}
 		if m.Phase == storage.MigrationDraining {
 			for _, id := range sm.versionsByKB[m.Request.KBID] {
 				v := sm.versions[id]
 				if v.Deleting || v.DataStatus == types.DataStatusPending {
-					return serrors.ErrMigrationBusy
+					return applyResult{Err: serrors.ErrMigrationBusy}
 				}
 			}
 		}
-		return sm.directory.StartFencing(c.OperationID)
+		return applyResult{Err: sm.directory.StartFencing(c.OperationID)}
 	case cmdAckKBMigrationFence:
-		return sm.directory.AckFence(c.OperationID, c.PlacementEpoch, c.NodeID)
+		return applyResult{Err: sm.directory.AckFence(c.OperationID, c.PlacementEpoch, c.NodeID)}
 	case cmdCancelKBMigration:
-		return sm.directory.CancelMigration(c.OperationID)
+		kbID := ""
+		if m, ok := sm.directory.Migrations[c.OperationID]; ok {
+			kbID = m.Request.KBID
+		}
+		if err := sm.directory.CancelMigration(c.OperationID); err != nil {
+			return applyResult{Err: err}
+		}
+		res := applyResult{}
+		if kbID != "" {
+			if pruned := sm.pruneExcessVersionsLocked(kbID); len(pruned) > 0 {
+				res.DeletedVersionIDs = pruned
+				res.PrunedKBID = kbID
+			}
+		}
+		return res
 	default:
-		return serrors.ErrInvalidArgument
+		return applyResult{Err: serrors.ErrInvalidArgument}
 	}
 }
 
