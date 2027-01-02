@@ -182,6 +182,7 @@ type RaftNodeImpl struct {
 	onVersionCreated           func(kbID string, versionID int64)
 	onVersionFailedPermanent   func(kbID string, versionID int64)
 	onVersionCommittedAsLeader func(kbID string, versionID, parentVersionID int64, clientRequestID string)
+	onVersionsMarkedDeleting   func(kbID string)
 
 	// versionWatchers are the local waiters registered through WatchVersion,
 	// keyed by version ID. Its own mutex, not sm.mu: notifications come from the
@@ -224,6 +225,12 @@ func WithOnVersionFailedPermanent(fn func(kbID string, versionID int64)) RaftOpt
 // when cmdCreateVersion applies while this node leads.
 func WithOnVersionCommittedAsLeader(fn func(kbID string, versionID, parentVersionID int64, clientRequestID string)) RaftOption {
 	return func(impl *RaftNodeImpl) { impl.onVersionCommittedAsLeader = fn }
+}
+
+// WithOnVersionsMarkedDeleting registers the callback invoked on the leader when
+// automatic retention pruning marks excess versions Deleting during apply.
+func WithOnVersionsMarkedDeleting(fn func(kbID string)) RaftOption {
+	return func(impl *RaftNodeImpl) { impl.onVersionsMarkedDeleting = fn }
 }
 
 // NewRaftNodeImpl constructs and starts a RaftNodeImpl: it starts the
@@ -511,10 +518,13 @@ func (impl *RaftNodeImpl) handleEntryMsg(msg kvraft.ApplyMsg) {
 
 	// A version marked Deleting is the one state a delete can reach and never leave (see
 	// DeletingVersionSweeper), so remember the knowledge base and let the next sweep ask
-	// about it. Only on a SUCCESSFUL apply: a rejected mark (the version is active, or
-	// PENDING) left nothing to resume.
-	if result.Err == nil && cmd.Type == cmdMarkVersionDeleting {
-		impl.MarkDeletingDirty(cmd.KBID)
+	// about it. Covers both explicit DeleteVersion and automatic retention pruning.
+	prunedKB := result.PrunedKBID
+	if prunedKB == "" {
+		prunedKB = cmd.KBID
+	}
+	if result.Err == nil && (cmd.Type == cmdMarkVersionDeleting || len(result.DeletedVersionIDs) > 0) {
+		impl.MarkDeletingDirty(prunedKB)
 	}
 
 	impl.pendingMu.Lock()
@@ -576,6 +586,16 @@ func (impl *RaftNodeImpl) handleEntryMsg(msg kvraft.ApplyMsg) {
 				defer impl.callbackWG.Done()
 				fn(cmd.KBID, result.VersionID, cmd.ParentVersionID, cmd.ClientRequestID)
 			}()
+		}
+	}
+
+	if err == nil && result.Err == nil && cmd.Type != cmdMarkVersionDeleting && len(result.DeletedVersionIDs) > 0 && impl.IsLeader() {
+		if fn := impl.onVersionsMarkedDeleting; fn != nil && prunedKB != "" {
+			impl.callbackWG.Add(1)
+			go func(kbID string) {
+				defer impl.callbackWG.Done()
+				fn(kbID)
+			}(prunedKB)
 		}
 	}
 
@@ -690,6 +710,7 @@ func (impl *RaftNodeImpl) proposeAndWait(ctx context.Context, cmd command) (appl
 				return applyResult{
 					VersionID:         forwarded.VersionID,
 					DeletedVersionIDs: forwarded.DeletedVersionIDs,
+					LiveVersionCount:  forwarded.LiveVersionCount,
 					Err:               forwarded.Err,
 				}, nil
 			}

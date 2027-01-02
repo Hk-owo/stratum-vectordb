@@ -61,6 +61,7 @@ func (f *GRPCProposeForwarder) ForwardPropose(ctx context.Context, leaderID int6
 	return ForwardedResult{
 		VersionID:         resp.GetVersionId(),
 		DeletedVersionIDs: resp.GetDeletedVersionIds(),
+		LiveVersionCount:  int(resp.GetLiveVersionCount()),
 		Err:               applyErr,
 	}, nil
 }

@@ -168,9 +168,10 @@ type raftApplyGate struct {
 	closeOnce sync.Once
 	abortOnce sync.Once
 
-	onCreated           func(kbID string, versionID int64)
-	onFailed            func(kbID string, versionID int64)
-	onCommittedAsLeader func(kbID string, versionID, parentVersionID int64, clientRequestID string)
+	onCreated                func(kbID string, versionID int64)
+	onFailed                 func(kbID string, versionID int64)
+	onCommittedAsLeader      func(kbID string, versionID, parentVersionID int64, clientRequestID string)
+	onVersionsMarkedDeleting func(kbID string)
 }
 
 func newRaftApplyGate() *raftApplyGate {
@@ -184,10 +185,12 @@ func (g *raftApplyGate) activate(
 	onCreated func(kbID string, versionID int64),
 	onFailed func(kbID string, versionID int64),
 	onCommittedAsLeader func(kbID string, versionID, parentVersionID int64, clientRequestID string),
+	onVersionsMarkedDeleting func(kbID string),
 ) {
 	g.onCreated = onCreated
 	g.onFailed = onFailed
 	g.onCommittedAsLeader = onCommittedAsLeader
+	g.onVersionsMarkedDeleting = onVersionsMarkedDeleting
 	g.closeOnce.Do(func() { close(g.ready) })
 }
 
@@ -223,6 +226,66 @@ func (g *raftApplyGate) handleCommittedAsLeader(kbID string, versionID, parentVe
 		return
 	}
 	g.onCommittedAsLeader(kbID, versionID, parentVersionID, clientRequestID)
+}
+
+func (g *raftApplyGate) handleVersionsMarkedDeleting(kbID string) {
+	if !g.wait() || g.onVersionsMarkedDeleting == nil {
+		return
+	}
+	g.onVersionsMarkedDeleting(kbID)
+}
+
+// newCoalescedDeleteTrigger returns a per-KB deduplicated async trigger for
+// DeleteVersionCoordinator.Execute. At most one cleanup pass runs per KB at a
+// time; if more versions are marked Deleting while a pass is in flight, a single
+// follow-up pass runs immediately afterward so high-frequency rolling writes do
+// not spawn unbounded concurrent cleanup goroutines.
+func newCoalescedDeleteTrigger(
+	ctx context.Context,
+	coord coordinator.DeleteVersionCoordinator,
+	logger *zap.Logger,
+) func(kbID string) {
+	var (
+		mu      sync.Mutex
+		running = make(map[string]bool)
+		rerun   = make(map[string]bool)
+	)
+	return func(kbID string) {
+		if coord == nil || kbID == "" {
+			return
+		}
+		mu.Lock()
+		if running[kbID] {
+			rerun[kbID] = true
+			mu.Unlock()
+			return
+		}
+		running[kbID] = true
+		mu.Unlock()
+
+		for {
+			if ctx.Err() != nil {
+				mu.Lock()
+				delete(running, kbID)
+				delete(rerun, kbID)
+				mu.Unlock()
+				return
+			}
+			if err := coord.Execute(ctx, kbID); err != nil {
+				logger.Warn("auto-prune: background version cleanup did not finish; sweeper will retry",
+					zap.String("kb_id", kbID), zap.Error(err))
+			}
+			mu.Lock()
+			if rerun[kbID] {
+				delete(rerun, kbID)
+				mu.Unlock()
+				continue
+			}
+			delete(running, kbID)
+			mu.Unlock()
+			return
+		}
+	}
 }
 
 // reclaimDiagnosticsSource adapts the data plane's reclaim diagnosis

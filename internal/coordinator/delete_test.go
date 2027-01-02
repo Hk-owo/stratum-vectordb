@@ -33,6 +33,9 @@ func newDeleteTestRaftNode() *deleteTestRaftNode {
 func (r *deleteTestRaftNode) ProposeCreateKB(_ context.Context, kb types.KnowledgeBaseMeta) error {
 	return nil
 }
+func (r *deleteTestRaftNode) ProposeUpdateKBMaxVersions(_ context.Context, _ string, _ int) ([]int64, int, error) {
+	return nil, 0, nil
+}
 func (r *deleteTestRaftNode) ProposeMarkKBDeleting(_ context.Context, kbID string) error { return nil }
 func (r *deleteTestRaftNode) ProposeMarkKBDeleteFailed(_ context.Context, kbID string) error {
 	r.mu.Lock()

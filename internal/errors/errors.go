@@ -62,9 +62,14 @@ var (
 	// NOT a retryable answer for the reporter: retrying the same report reaches the
 	// same state machine and the same verdict. Callers treat it as "already
 	// settled" and stop.
-	ErrVersionDataSettled    = errors.New("version data is already durable")
-	ErrVersionDeleting       = errors.New("version is being deleted")
-	ErrVersionIsActive       = errors.New("version is the active version")
+	ErrVersionDataSettled = errors.New("version data is already durable")
+	ErrVersionDeleting    = errors.New("version is being deleted")
+	ErrVersionIsActive    = errors.New("version is the active version")
+	// ErrVersionLimitExceeded rejects a CreateVersion when the KB already has
+	// more live (non-Deleting) versions than its configured MaxVersions (for
+	// example after lowering MaxVersions or when ActiveVersionID blocks automatic
+	// pruning of older versions).
+	ErrVersionLimitExceeded  = errors.New("knowledge base version limit exceeded")
 	ErrKnowledgeBaseNotFound = errors.New("knowledge base not found")
 	ErrKnowledgeBaseDeleted  = errors.New("knowledge base is deleted")
 	ErrIndexNotReady         = errors.New("index not ready")
@@ -181,6 +186,7 @@ var sentinelNames = []struct {
 	{"version_data_settled", ErrVersionDataSettled},
 	{"version_deleting", ErrVersionDeleting},
 	{"version_is_active", ErrVersionIsActive},
+	{"version_limit_exceeded", ErrVersionLimitExceeded},
 	{"version_not_pending", ErrVersionNotPending},
 	{"version_not_failed_permanent", ErrVersionNotFailedPermanent},
 	{"knowledge_base_not_found", ErrKnowledgeBaseNotFound},
@@ -243,6 +249,7 @@ var grpcCodeMap = map[error]codes.Code{
 	ErrVersionDataFailed:         codes.FailedPrecondition,
 	ErrVersionDeleting:           codes.FailedPrecondition,
 	ErrVersionIsActive:           codes.FailedPrecondition,
+	ErrVersionLimitExceeded:      codes.FailedPrecondition,
 	ErrVersionNotPending:         codes.FailedPrecondition,
 	ErrVersionNotFailedPermanent: codes.FailedPrecondition,
 	ErrKnowledgeBaseNotFound:     codes.NotFound,

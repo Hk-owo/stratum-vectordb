@@ -486,6 +486,10 @@ func (r *testRaftNode) ProposeCreateKB(_ context.Context, kb types.KnowledgeBase
 	return nil
 }
 
+func (r *testRaftNode) ProposeUpdateKBMaxVersions(_ context.Context, _ string, _ int) ([]int64, int, error) {
+	return nil, 0, nil
+}
+
 func (r *testRaftNode) IsLeader() bool { return true }
 
 func (r *testRaftNode) ProposeCreateVersion(_ context.Context, kbID string, parentVersionID int64, opts ...raft.ProposeOption) (int64, error) {

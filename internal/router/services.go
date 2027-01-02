@@ -39,6 +39,12 @@ func (s *KBServer) DeleteKnowledgeBase(ctx context.Context, req *pb.DeleteKnowle
 	}))
 }
 
+func (s *KBServer) UpdateKnowledgeBaseMaxVersions(ctx context.Context, req *pb.UpdateKnowledgeBaseMaxVersionsRequest) (*pb.UpdateKnowledgeBaseMaxVersionsResponse, error) {
+	return forwarded(Forward(s.r, ctx, pb.KnowledgeBaseService_UpdateKnowledgeBaseMaxVersions_FullMethodName, req.GetKnowledgeBaseId(), func(idx int, ctx context.Context) (*pb.UpdateKnowledgeBaseMaxVersionsResponse, error) {
+		return s.r.kbs[idx].UpdateKnowledgeBaseMaxVersions(ctx, req)
+	}))
+}
+
 func (s *KBServer) CreateVersion(ctx context.Context, req *pb.CreateVersionRequest) (*pb.CreateVersionResponse, error) {
 	return forwarded(Forward(s.r, ctx, pb.KnowledgeBaseService_CreateVersion_FullMethodName, req.GetKnowledgeBaseId(), func(idx int, ctx context.Context) (*pb.CreateVersionResponse, error) {
 		return s.r.kbs[idx].CreateVersion(ctx, req)

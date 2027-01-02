@@ -67,6 +67,12 @@ func WithStorageReplicas(ids ...int64) KBCreateOption {
 	return func(req *pb.CreateKnowledgeBaseRequest) { req.StorageReplicaIds = append([]int64(nil), copyIDs...) }
 }
 
+// WithMaxVersions sets an optional upper bound on live (non-deleting) versions
+// kept for a new KB (0 means unbounded).
+func WithMaxVersions(maxVersions int32) KBCreateOption {
+	return func(req *pb.CreateKnowledgeBaseRequest) { req.MaxVersions = maxVersions }
+}
+
 // CreateKnowledgeBase provisions a KB. Chunking retains the existing defaults;
 // callers may explicitly select the initial physical replica IDs.
 func (c *Client) CreateKnowledgeBase(ctx context.Context, name, embedAddr, modelID string, opts ...KBCreateOption) (string, error) {
@@ -84,6 +90,20 @@ func (c *Client) CreateKnowledgeBase(ctx context.Context, name, embedAddr, model
 		return "", fmt.Errorf("client: CreateKnowledgeBase: %w", err)
 	}
 	return resp.GetKnowledgeBaseId(), nil
+}
+
+// UpdateKnowledgeBaseMaxVersions dynamically updates the live version cap for
+// kbID (0 = unbounded). It returns the version IDs immediately marked Deleting
+// (cleaned up asynchronously) and the remaining live version count.
+func (c *Client) UpdateKnowledgeBaseMaxVersions(ctx context.Context, kbID string, maxVersions int32) ([]int64, int32, error) {
+	resp, err := c.kb.UpdateKnowledgeBaseMaxVersions(ctx, &pb.UpdateKnowledgeBaseMaxVersionsRequest{
+		KnowledgeBaseId: kbID,
+		MaxVersions:     maxVersions,
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("client: UpdateKnowledgeBaseMaxVersions: %w", err)
+	}
+	return resp.GetPrunedVersionIds(), resp.GetLiveVersionCount(), nil
 }
 
 // Submit sends one batch and records it locally. Two orderings are deliberate:

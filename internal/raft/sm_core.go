@@ -24,12 +24,18 @@ type applyResult struct {
 	ServiceRevision      uint64
 	ServiceBlockRevision uint64
 	VersionID            int64
-	// DeletedVersionIDs is set by cmdMarkVersionDeleting: every version
-	// that command marked Deleting, so the caller can report the exact
-	// impact set (for ANCESTORS that is every swept-up 前置版本).
-	// Empty for every other command.
+	// DeletedVersionIDs is set by cmdMarkVersionDeleting or automatic
+	// retention pruning: every version that command marked Deleting, so the
+	// caller can report the exact impact set and trigger asynchronous cleanup.
 	DeletedVersionIDs []int64
-	Err               error
+	// PrunedKBID identifies the KB whose versions were automatically marked
+	// Deleting during apply (for commands like cmdUpdateVersionSummary that do
+	// not carry KBID in the command payload).
+	PrunedKBID string
+	// LiveVersionCount is set by cmdUpdateKBMaxVersions: the number of
+	// remaining non-Deleting versions after the update and any pruning.
+	LiveVersionCount int
+	Err              error
 }
 
 // stateMachine holds the in-memory knowledge base and version metadata

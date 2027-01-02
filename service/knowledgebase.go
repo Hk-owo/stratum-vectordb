@@ -245,6 +245,9 @@ func (s *KnowledgeBaseServiceImpl) CreateKnowledgeBase(ctx context.Context, req 
 	if overlapSize < 0 {
 		overlapSize = 64
 	}
+	if req.GetMaxVersions() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "max_versions must be >= 0")
+	}
 
 	kb := types.KnowledgeBaseMeta{
 		KBID:             kbID,
@@ -258,7 +261,8 @@ func (s *KnowledgeBaseServiceImpl) CreateKnowledgeBase(ctx context.Context, req 
 			ServiceAddr: req.EmbedConfig.GetServiceAddr(),
 			ModelID:     req.EmbedConfig.GetModelId(),
 		},
-		Status: types.KBStatusActive,
+		Status:      types.KBStatusActive,
+		MaxVersions: int(req.GetMaxVersions()),
 	}
 
 	var createErr error
@@ -327,6 +331,25 @@ func (s *KnowledgeBaseServiceImpl) DeleteKnowledgeBase(ctx context.Context, req 
 	}()
 
 	return &pb.DeleteKnowledgeBaseResponse{Success: true}, nil
+}
+
+// UpdateKnowledgeBaseMaxVersions implements KnowledgeBaseServiceServer.
+func (s *KnowledgeBaseServiceImpl) UpdateKnowledgeBaseMaxVersions(ctx context.Context, req *pb.UpdateKnowledgeBaseMaxVersionsRequest) (*pb.UpdateKnowledgeBaseMaxVersionsResponse, error) {
+	if req.GetKnowledgeBaseId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "knowledge_base_id is required")
+	}
+	if req.GetMaxVersions() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "max_versions must be >= 0")
+	}
+	pruned, liveCount, err := s.raftNode.ProposeUpdateKBMaxVersions(ctx, req.GetKnowledgeBaseId(), int(req.GetMaxVersions()))
+	if err != nil {
+		return nil, stratumerrors.ToGRPCStatus(err)
+	}
+	return &pb.UpdateKnowledgeBaseMaxVersionsResponse{
+		Success:          true,
+		PrunedVersionIds: pruned,
+		LiveVersionCount: int32(liveCount),
+	}, nil
 }
 
 // CreateVersion implements KnowledgeBaseServiceServer.
@@ -625,6 +648,7 @@ func kbToProto(kb types.KnowledgeBaseMeta) *pb.KnowledgeBaseInfo {
 		},
 		ActiveVersionId: kb.ActiveVersionID,
 		Status:          kbStatusToProto(kb.Status),
+		MaxVersions:     int32(kb.MaxVersions),
 	}
 }
 

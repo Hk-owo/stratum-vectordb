@@ -12,6 +12,7 @@ import {
   useCreateKnowledgeBase,
   useDeleteKnowledgeBase,
   useKnowledgeBases,
+  useUpdateKnowledgeBaseMaxVersions,
 } from '../api/queries'
 import { ConfirmButton } from './ConfirmButton'
 
@@ -37,6 +38,7 @@ export function KbManagerDialog({
   const kbs = useKnowledgeBases()
   const createKb = useCreateKnowledgeBase()
   const deleteKb = useDeleteKnowledgeBase()
+  const updateMaxVersions = useUpdateKnowledgeBaseMaxVersions()
 
   const [tab, setTab] = useState<'list' | 'create'>('list')
   const [name, setName] = useState('')
@@ -48,6 +50,9 @@ export function KbManagerDialog({
   const [embedAddr, setEmbedAddr] = useState('http://localhost:8080')
   const [embedModel, setEmbedModel] = useState('mock-embed-v1')
   const [replicaIdsRaw, setReplicaIdsRaw] = useState('')
+  const [maxVersionsRaw, setMaxVersionsRaw] = useState('0')
+  const [editingLimitKbId, setEditingLimitKbId] = useState<string | null>(null)
+  const [editingLimitVal, setEditingLimitVal] = useState('0')
   const [formError, setFormError] = useState<string | null>(null)
 
   if (!open) return null
@@ -61,6 +66,7 @@ export function KbManagerDialog({
     const trimmedName = name.trim()
     const win = Number(windowSize)
     const overlap = Number(overlapSize)
+    const maxVersions = maxVersionsRaw.trim() === '' ? 0 : Number(maxVersionsRaw)
     if (trimmedName === '') {
       setFormError('请输入知识库名称')
       return
@@ -71,6 +77,10 @@ export function KbManagerDialog({
     }
     if (!Number.isInteger(overlap) || overlap < 0 || overlap >= win) {
       setFormError('重叠大小必须是非负整数且小于窗口大小')
+      return
+    }
+    if (!Number.isInteger(maxVersions) || maxVersions < 0) {
+      setFormError('最大版本数必须是非负整数（0 表示无界）')
       return
     }
     const replicas = replicaIdsRaw
@@ -97,11 +107,31 @@ export function KbManagerDialog({
           model_id: embedModel.trim(),
         },
         storage_replica_ids: replicas,
+        max_versions: maxVersions,
       })
       onSelectKb(resp.knowledge_base_id)
       setName('')
+      setMaxVersionsRaw('0')
       setTab('list')
       onClose()
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  async function handleSaveMaxVersions(kbId: string) {
+    setFormError(null)
+    const parsed = editingLimitVal.trim() === '' ? 0 : Number(editingLimitVal)
+    if (!Number.isInteger(parsed) || parsed < 0) {
+      setFormError('最大版本数必须是非负整数（0 表示无界）')
+      return
+    }
+    try {
+      await updateMaxVersions.mutateAsync({
+        knowledge_base_id: kbId,
+        max_versions: parsed,
+      })
+      setEditingLimitKbId(null)
     } catch (err) {
       setFormError(err instanceof Error ? err.message : String(err))
     }
@@ -167,6 +197,7 @@ export function KbManagerDialog({
                       <th>名称 / ID</th>
                       <th>状态</th>
                       <th>激活版本</th>
+                      <th>版本上限</th>
                       <th>索引与量化</th>
                       <th>Embed</th>
                       <th>操作</th>
@@ -200,6 +231,48 @@ export function KbManagerDialog({
                             <code>
                               {kb.active_version_id === '0' ? '—' : `v${kb.active_version_id}`}
                             </code>
+                          </td>
+                          <td className="small">
+                            {editingLimitKbId === kb.knowledge_base_id ? (
+                              <div className="actions">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  value={editingLimitVal}
+                                  aria-label="最大版本数"
+                                  style={{ width: '5rem' }}
+                                  onChange={(e) => setEditingLimitVal(e.target.value)}
+                                />
+                                <button
+                                  type="button"
+                                  disabled={updateMaxVersions.isPending}
+                                  onClick={() => void handleSaveMaxVersions(kb.knowledge_base_id)}
+                                >
+                                  保存
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={updateMaxVersions.isPending}
+                                  onClick={() => setEditingLimitKbId(null)}
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="actions">
+                                <code>{kb.max_versions > 0 ? kb.max_versions : '无界'}</code>
+                                <button
+                                  type="button"
+                                  disabled={kb.status !== KBStatus.KB_STATUS_ACTIVE}
+                                  onClick={() => {
+                                    setEditingLimitKbId(kb.knowledge_base_id)
+                                    setEditingLimitVal(String(kb.max_versions ?? 0))
+                                  }}
+                                >
+                                  改上限
+                                </button>
+                              </div>
+                            )}
                           </td>
                           <td className="small">
                             <div>
@@ -334,6 +407,15 @@ export function KbManagerDialog({
                   value={replicaIdsRaw}
                   placeholder="留空则按集群默认策略"
                   onChange={(e) => setReplicaIdsRaw(e.target.value)}
+                />
+              </label>
+              <label>
+                <span>最大版本数（0 表示无界）</span>
+                <input
+                  type="number"
+                  min={0}
+                  value={maxVersionsRaw}
+                  onChange={(e) => setMaxVersionsRaw(e.target.value)}
                 />
               </label>
             </div>

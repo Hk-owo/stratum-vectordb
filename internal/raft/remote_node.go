@@ -122,6 +122,18 @@ func (r *RemoteRaftNode) ProposeCreateKB(ctx context.Context, kb types.Knowledge
 	return res.Err
 }
 
+// ProposeUpdateKBMaxVersions implements KBWriter / RaftNode by forwarding to the control leader.
+func (r *RemoteRaftNode) ProposeUpdateKBMaxVersions(ctx context.Context, kbID string, maxVersions int) ([]int64, int, error) {
+	res, err := r.propose(ctx, newUpdateKBMaxVersionsCommand(kbID, maxVersions))
+	if err != nil {
+		return nil, 0, err
+	}
+	if res.Err != nil {
+		return nil, 0, res.Err
+	}
+	return res.DeletedVersionIDs, res.LiveVersionCount, nil
+}
+
 func (r *RemoteRaftNode) ProposeMarkKBDeleting(ctx context.Context, kbID string) error {
 	res, err := r.propose(ctx, newMarkKBDeletingCommand(kbID))
 	if err != nil {
@@ -319,6 +331,7 @@ func (r *RemoteRaftNode) proposeAt(ctx context.Context, id int64, addr string, d
 	return ForwardedResult{
 		VersionID:         resp.GetVersionId(),
 		DeletedVersionIDs: resp.GetDeletedVersionIds(),
+		LiveVersionCount:  int(resp.GetLiveVersionCount()),
 		Err:               applyErr,
 	}, 0, nil
 }

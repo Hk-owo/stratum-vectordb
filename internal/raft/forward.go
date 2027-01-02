@@ -24,6 +24,7 @@ type ProposeForwarder interface {
 type ForwardedResult struct {
 	VersionID         int64
 	DeletedVersionIDs []int64
+	LiveVersionCount  int
 	// Err is the leader's apply error, rebuilt from its wire name so
 	// errors.Is keeps working across the forward.
 	Err error

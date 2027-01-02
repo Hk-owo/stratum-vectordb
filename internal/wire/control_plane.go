@@ -46,6 +46,7 @@ func KnowledgeBaseFromInfo(info *pb.KnowledgeBaseInfo) (types.KnowledgeBaseMeta,
 		},
 		ActiveVersionID: info.GetActiveVersionId(),
 		Status:          kbStatusFromProto(info.GetStatus()),
+		MaxVersions:     int(info.GetMaxVersions()),
 	}, nil
 }
 

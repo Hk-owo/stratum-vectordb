@@ -341,9 +341,10 @@ func (a *nodeAssembly) startupAndHooks(records []types.PendingRecord) []plane.Ve
 		)
 	}
 	var (
-		onCreated           func(kbID string, versionID int64)
-		onFailed            func(kbID string, versionID int64)
-		onCommittedAsLeader func(kbID string, versionID, parentVersionID int64, clientRequestID string)
+		onCreated                func(kbID string, versionID int64)
+		onFailed                 func(kbID string, versionID int64)
+		onCommittedAsLeader      func(kbID string, versionID, parentVersionID int64, clientRequestID string)
+		onVersionsMarkedDeleting func(kbID string)
 	)
 	if a.stor != nil && a.raftNode != nil {
 		onFailed = a.dataPlane.NoteTerminalVersion
@@ -353,9 +354,10 @@ func (a *nodeAssembly) startupAndHooks(records []types.PendingRecord) []plane.Ve
 		onCommittedAsLeader = func(kbID string, versionID, parentVersionID int64, clientRequestID string) {
 			dispatchCommittedVersion(a.writeCoord, a.writeDispatcher, a.logger, kbID, versionID, parentVersionID, clientRequestID)
 		}
+		onVersionsMarkedDeleting = newCoalescedDeleteTrigger(a.ctx, a.deleteVersionCoord, a.logger)
 	}
 	if a.applyGate != nil {
-		a.applyGate.activate(onCreated, onFailed, onCommittedAsLeader)
+		a.applyGate.activate(onCreated, onFailed, onCommittedAsLeader, onVersionsMarkedDeleting)
 	}
 	if a.raftNode != nil {
 		startControlRaftLoops(a.ctx, a.cfg, a.logger, a.topology, a.raftNode,

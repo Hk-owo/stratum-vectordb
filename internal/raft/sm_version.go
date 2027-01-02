@@ -37,7 +37,12 @@ func (sm *stateMachine) applyVersion(ctx context.Context, cmd command, w wal.WAL
 		v.DocIDSetHash = cmd.DocIDSetHash
 		v.DataStatus = types.DataStatusDurable
 		sm.versions[cmd.VersionID] = v
-		return applyResult{}, true
+		res := applyResult{}
+		if pruned := sm.pruneExcessVersionsLocked(v.KBID); len(pruned) > 0 {
+			res.DeletedVersionIDs = pruned
+			res.PrunedKBID = v.KBID
+		}
+		return res, true
 
 	case cmdMarkDataDurable:
 		return sm.applyMarkDataDurable(cmd), true
@@ -59,7 +64,12 @@ func (sm *stateMachine) applyVersion(ctx context.Context, cmd command, w wal.WAL
 		}
 		kb.ActiveVersionID = cmd.TargetVersionID
 		sm.kbs[cmd.KBID] = kb
-		return applyResult{}, true
+		res := applyResult{}
+		if pruned := sm.pruneExcessVersionsLocked(cmd.KBID); len(pruned) > 0 {
+			res.DeletedVersionIDs = pruned
+			res.PrunedKBID = cmd.KBID
+		}
+		return res, true
 
 	case cmdMarkVersionDeleting:
 		return sm.applyMarkVersionDeleting(cmd), true
@@ -96,7 +106,96 @@ func (sm *stateMachine) applyMarkDataDurable(cmd command) applyResult {
 	}
 	v.DataStatus = types.DataStatusDurable
 	sm.versions[cmd.VersionID] = v
-	return applyResult{}
+	res := applyResult{}
+	if pruned := sm.pruneExcessVersionsLocked(v.KBID); len(pruned) > 0 {
+		res.DeletedVersionIDs = pruned
+		res.PrunedKBID = v.KBID
+	}
+	return res
+}
+
+// liveVersionsLocked returns all non-Deleting version IDs of kbID in chain order
+// (oldest to newest, matching sm.versionsByKB[kbID]). Caller holds sm.mu.
+func (sm *stateMachine) liveVersionsLocked(kbID string) []int64 {
+	ids := sm.versionsByKB[kbID]
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if v, ok := sm.versions[id]; ok && !v.Deleting {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// countLiveVersionsLocked counts non-Deleting versions in kbID. Caller holds sm.mu.
+func (sm *stateMachine) countLiveVersionsLocked(kbID string) int {
+	count := 0
+	for _, id := range sm.versionsByKB[kbID] {
+		if v, ok := sm.versions[id]; ok && !v.Deleting {
+			count++
+		}
+	}
+	return count
+}
+
+// pruneExcessVersionsLocked deterministically marks the oldest prunable prefix
+// of kbID as Deleting when kb.MaxVersions > 0 and live versions exceed the cap.
+//
+// Strict prefix pruning stops immediately at ActiveVersionID, any DATA_PENDING
+// version, or any version whose direct surviving child is still DATA_PENDING
+// (mirroring validateSurvivorsNotPending). Migrations pause pruning so the
+// version chain does not mutate mid-transfer. Caller holds sm.mu.
+func (sm *stateMachine) pruneExcessVersionsLocked(kbID string) []int64 {
+	kb, ok := sm.kbs[kbID]
+	if !ok || kb.Status != types.KBStatusActive || kb.MaxVersions <= 0 {
+		return nil
+	}
+	if _, active := sm.directory.ActiveMigration(kbID); active {
+		return nil
+	}
+
+	live := sm.liveVersionsLocked(kbID)
+	excess := len(live) - kb.MaxVersions
+	if excess <= 0 {
+		return nil
+	}
+
+	pruned := make([]int64, 0, excess)
+	for i := 0; i < excess; i++ {
+		id := live[i]
+		v := sm.versions[id]
+		if kb.ActiveVersionID == id {
+			break
+		}
+		if deleteBlockedByPending(v) {
+			break
+		}
+		if i+1 < len(live) {
+			next := sm.versions[live[i+1]]
+			if next.ParentVersionID == id && deleteBlockedByPending(next) {
+				break
+			}
+		}
+		pruned = append(pruned, id)
+	}
+	if len(pruned) == 0 {
+		return nil
+	}
+
+	for _, id := range pruned {
+		v := sm.versions[id]
+		v.Deleting = true
+		sm.versions[id] = v
+	}
+	if len(pruned) < len(live) {
+		newRootID := live[len(pruned)]
+		newRoot := sm.versions[newRootID]
+		if newRoot.ParentVersionID != 0 {
+			newRoot.ParentVersionID = 0
+			sm.versions[newRootID] = newRoot
+		}
+	}
+	return pruned
 }
 
 // applyMarkVersionFailedPermanent records the terminal DATA_FAILED_PERMANENT
@@ -543,14 +642,15 @@ func (sm *stateMachine) collectVersionSubtree(kbID string, rootID int64) []int64
 // RaftNodeImpl doc comment), and finally writes the new version into the
 // state machine. Must be called with sm.mu held.
 func (sm *stateMachine) applyCreateVersion(ctx context.Context, cmd command, w wal.WAL, logger *zap.Logger) applyResult {
-	if _, ok := sm.kbs[cmd.KBID]; !ok {
+	kb, ok := sm.kbs[cmd.KBID]
+	if !ok {
 		return applyResult{Err: stratumerrors.ErrKnowledgeBaseNotFound}
 	}
 
 	// Idempotent retry: a request that already allocated a version returns
 	// that same version instead of allocating another one. Checked before the
-	// parent validation, because the parent's state may legitimately have
-	// moved on (e.g. it is READY now) since the first attempt.
+	// parent validation and version-cap gate, because the parent's state or
+	// version count may legitimately have moved on since the first attempt.
 	if cmd.ClientRequestID != "" {
 		if id, ok := sm.versionsByRequest[requestKey(cmd.KBID, cmd.ClientRequestID)]; ok {
 			return applyResult{VersionID: id}
@@ -558,6 +658,18 @@ func (sm *stateMachine) applyCreateVersion(ctx context.Context, cmd command, w w
 	}
 	if _, active := sm.directory.ActiveMigration(cmd.KBID); active {
 		return applyResult{Err: stratumerrors.ErrMigrationInProgress}
+	}
+	// Version-cap write gate: liveCount == MaxVersions is allowed so rolling
+	// retention can write one PENDING successor (and so MaxVersions == 1 does not
+	// deadlock when ActiveVersionID is pinned on v1). Once liveCount > MaxVersions
+	// (e.g. ActiveVersionID blocked pruning or MaxVersions was lowered), new
+	// writes are rejected until the excess is cleared.
+	if kb.MaxVersions > 0 {
+		if liveCount := sm.countLiveVersionsLocked(cmd.KBID); liveCount > kb.MaxVersions {
+			return applyResult{Err: fmt.Errorf(
+				"kb %s has %d live versions exceeding max_versions %d (active_version=%d): %w",
+				cmd.KBID, liveCount, kb.MaxVersions, kb.ActiveVersionID, stratumerrors.ErrVersionLimitExceeded)}
+		}
 	}
 
 	if cmd.ParentVersionID != 0 {

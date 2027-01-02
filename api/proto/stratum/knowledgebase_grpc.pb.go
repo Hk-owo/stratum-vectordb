@@ -35,17 +35,18 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	KnowledgeBaseService_CreateKnowledgeBase_FullMethodName   = "/stratum.KnowledgeBaseService/CreateKnowledgeBase"
-	KnowledgeBaseService_DeleteKnowledgeBase_FullMethodName   = "/stratum.KnowledgeBaseService/DeleteKnowledgeBase"
-	KnowledgeBaseService_CreateVersion_FullMethodName         = "/stratum.KnowledgeBaseService/CreateVersion"
-	KnowledgeBaseService_ListVersions_FullMethodName          = "/stratum.KnowledgeBaseService/ListVersions"
-	KnowledgeBaseService_AwaitVersion_FullMethodName          = "/stratum.KnowledgeBaseService/AwaitVersion"
-	KnowledgeBaseService_RollbackVersion_FullMethodName       = "/stratum.KnowledgeBaseService/RollbackVersion"
-	KnowledgeBaseService_DeleteVersion_FullMethodName         = "/stratum.KnowledgeBaseService/DeleteVersion"
-	KnowledgeBaseService_DiscardVersion_FullMethodName        = "/stratum.KnowledgeBaseService/DiscardVersion"
-	KnowledgeBaseService_ListKnowledgeBases_FullMethodName    = "/stratum.KnowledgeBaseService/ListKnowledgeBases"
-	KnowledgeBaseService_GetKnowledgeBase_FullMethodName      = "/stratum.KnowledgeBaseService/GetKnowledgeBase"
-	KnowledgeBaseService_GetStorageDegradation_FullMethodName = "/stratum.KnowledgeBaseService/GetStorageDegradation"
+	KnowledgeBaseService_CreateKnowledgeBase_FullMethodName            = "/stratum.KnowledgeBaseService/CreateKnowledgeBase"
+	KnowledgeBaseService_DeleteKnowledgeBase_FullMethodName            = "/stratum.KnowledgeBaseService/DeleteKnowledgeBase"
+	KnowledgeBaseService_UpdateKnowledgeBaseMaxVersions_FullMethodName = "/stratum.KnowledgeBaseService/UpdateKnowledgeBaseMaxVersions"
+	KnowledgeBaseService_CreateVersion_FullMethodName                  = "/stratum.KnowledgeBaseService/CreateVersion"
+	KnowledgeBaseService_ListVersions_FullMethodName                   = "/stratum.KnowledgeBaseService/ListVersions"
+	KnowledgeBaseService_AwaitVersion_FullMethodName                   = "/stratum.KnowledgeBaseService/AwaitVersion"
+	KnowledgeBaseService_RollbackVersion_FullMethodName                = "/stratum.KnowledgeBaseService/RollbackVersion"
+	KnowledgeBaseService_DeleteVersion_FullMethodName                  = "/stratum.KnowledgeBaseService/DeleteVersion"
+	KnowledgeBaseService_DiscardVersion_FullMethodName                 = "/stratum.KnowledgeBaseService/DiscardVersion"
+	KnowledgeBaseService_ListKnowledgeBases_FullMethodName             = "/stratum.KnowledgeBaseService/ListKnowledgeBases"
+	KnowledgeBaseService_GetKnowledgeBase_FullMethodName               = "/stratum.KnowledgeBaseService/GetKnowledgeBase"
+	KnowledgeBaseService_GetStorageDegradation_FullMethodName          = "/stratum.KnowledgeBaseService/GetStorageDegradation"
 )
 
 // KnowledgeBaseServiceClient is the client API for KnowledgeBaseService service.
@@ -54,6 +55,7 @@ const (
 type KnowledgeBaseServiceClient interface {
 	CreateKnowledgeBase(ctx context.Context, in *CreateKnowledgeBaseRequest, opts ...grpc.CallOption) (*CreateKnowledgeBaseResponse, error)
 	DeleteKnowledgeBase(ctx context.Context, in *DeleteKnowledgeBaseRequest, opts ...grpc.CallOption) (*DeleteKnowledgeBaseResponse, error)
+	UpdateKnowledgeBaseMaxVersions(ctx context.Context, in *UpdateKnowledgeBaseMaxVersionsRequest, opts ...grpc.CallOption) (*UpdateKnowledgeBaseMaxVersionsResponse, error)
 	CreateVersion(ctx context.Context, in *CreateVersionRequest, opts ...grpc.CallOption) (*CreateVersionResponse, error)
 	ListVersions(ctx context.Context, in *ListVersionsRequest, opts ...grpc.CallOption) (*ListVersionsResponse, error)
 	// AwaitVersion waits for a version to reach a target state. It reports the
@@ -107,6 +109,16 @@ func (c *knowledgeBaseServiceClient) DeleteKnowledgeBase(ctx context.Context, in
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(DeleteKnowledgeBaseResponse)
 	err := c.cc.Invoke(ctx, KnowledgeBaseService_DeleteKnowledgeBase_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *knowledgeBaseServiceClient) UpdateKnowledgeBaseMaxVersions(ctx context.Context, in *UpdateKnowledgeBaseMaxVersionsRequest, opts ...grpc.CallOption) (*UpdateKnowledgeBaseMaxVersionsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UpdateKnowledgeBaseMaxVersionsResponse)
+	err := c.cc.Invoke(ctx, KnowledgeBaseService_UpdateKnowledgeBaseMaxVersions_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -209,6 +221,7 @@ func (c *knowledgeBaseServiceClient) GetStorageDegradation(ctx context.Context, 
 type KnowledgeBaseServiceServer interface {
 	CreateKnowledgeBase(context.Context, *CreateKnowledgeBaseRequest) (*CreateKnowledgeBaseResponse, error)
 	DeleteKnowledgeBase(context.Context, *DeleteKnowledgeBaseRequest) (*DeleteKnowledgeBaseResponse, error)
+	UpdateKnowledgeBaseMaxVersions(context.Context, *UpdateKnowledgeBaseMaxVersionsRequest) (*UpdateKnowledgeBaseMaxVersionsResponse, error)
 	CreateVersion(context.Context, *CreateVersionRequest) (*CreateVersionResponse, error)
 	ListVersions(context.Context, *ListVersionsRequest) (*ListVersionsResponse, error)
 	// AwaitVersion waits for a version to reach a target state. It reports the
@@ -253,6 +266,9 @@ func (UnimplementedKnowledgeBaseServiceServer) CreateKnowledgeBase(context.Conte
 }
 func (UnimplementedKnowledgeBaseServiceServer) DeleteKnowledgeBase(context.Context, *DeleteKnowledgeBaseRequest) (*DeleteKnowledgeBaseResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method DeleteKnowledgeBase not implemented")
+}
+func (UnimplementedKnowledgeBaseServiceServer) UpdateKnowledgeBaseMaxVersions(context.Context, *UpdateKnowledgeBaseMaxVersionsRequest) (*UpdateKnowledgeBaseMaxVersionsResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method UpdateKnowledgeBaseMaxVersions not implemented")
 }
 func (UnimplementedKnowledgeBaseServiceServer) CreateVersion(context.Context, *CreateVersionRequest) (*CreateVersionResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method CreateVersion not implemented")
@@ -334,6 +350,24 @@ func _KnowledgeBaseService_DeleteKnowledgeBase_Handler(srv interface{}, ctx cont
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(KnowledgeBaseServiceServer).DeleteKnowledgeBase(ctx, req.(*DeleteKnowledgeBaseRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _KnowledgeBaseService_UpdateKnowledgeBaseMaxVersions_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UpdateKnowledgeBaseMaxVersionsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(KnowledgeBaseServiceServer).UpdateKnowledgeBaseMaxVersions(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: KnowledgeBaseService_UpdateKnowledgeBaseMaxVersions_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(KnowledgeBaseServiceServer).UpdateKnowledgeBaseMaxVersions(ctx, req.(*UpdateKnowledgeBaseMaxVersionsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -514,6 +548,10 @@ var KnowledgeBaseService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeleteKnowledgeBase",
 			Handler:    _KnowledgeBaseService_DeleteKnowledgeBase_Handler,
+		},
+		{
+			MethodName: "UpdateKnowledgeBaseMaxVersions",
+			Handler:    _KnowledgeBaseService_UpdateKnowledgeBaseMaxVersions_Handler,
 		},
 		{
 			MethodName: "CreateVersion",
