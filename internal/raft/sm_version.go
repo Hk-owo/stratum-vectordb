@@ -172,17 +172,18 @@ func (sm *stateMachine) pruneExcessVersionsLocked(kbID string) []int64 {
 		return nil
 	}
 
+	prunedSet := make(map[int64]struct{}, len(pruned))
 	for _, id := range pruned {
+		prunedSet[id] = struct{}{}
 		v := sm.versions[id]
 		v.Deleting = true
 		sm.versions[id] = v
 	}
-	if len(pruned) < len(live) {
-		newRootID := live[len(pruned)]
-		newRoot := sm.versions[newRootID]
-		if newRoot.ParentVersionID != 0 {
-			newRoot.ParentVersionID = 0
-			sm.versions[newRootID] = newRoot
+	for _, id := range live[len(pruned):] {
+		survivor := sm.versions[id]
+		if _, parentPruned := prunedSet[survivor.ParentVersionID]; parentPruned {
+			survivor.ParentVersionID = 0
+			sm.versions[id] = survivor
 		}
 	}
 	return pruned

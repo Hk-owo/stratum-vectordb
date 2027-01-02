@@ -178,17 +178,18 @@ func (r *MockRaftNode) pruneExcessVersionsLocked(kbID string) []int64 {
 	if len(pruned) == 0 {
 		return nil
 	}
+	prunedSet := make(map[int64]struct{}, len(pruned))
 	for _, id := range pruned {
+		prunedSet[id] = struct{}{}
 		v := r.versions[id]
 		v.Deleting = true
 		r.versions[id] = v
 	}
-	if len(pruned) < len(live) {
-		newRootID := live[len(pruned)]
-		newRoot := r.versions[newRootID]
-		if newRoot.ParentVersionID != 0 {
-			newRoot.ParentVersionID = 0
-			r.versions[newRootID] = newRoot
+	for _, id := range live[len(pruned):] {
+		survivor := r.versions[id]
+		if _, parentPruned := prunedSet[survivor.ParentVersionID]; parentPruned {
+			survivor.ParentVersionID = 0
+			r.versions[id] = survivor
 		}
 	}
 	return pruned

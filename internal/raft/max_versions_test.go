@@ -637,6 +637,10 @@ func TestStateMachine_MaxVersions_MarkVersionFailedPermanentResumesPruning(t *te
 	if !reflect.DeepEqual(fpRes.DeletedVersionIDs, []int64{v1}) || fpRes.PrunedKBID != "kb-fp-prune" {
 		t.Fatalf("failed-permanent pruned = (%v, %q), want ([%d], kb-fp-prune)", fpRes.DeletedVersionIDs, fpRes.PrunedKBID, v1)
 	}
+	// Non-adjacent survivor v3 pointed at pruned v1; its ParentVersionID must be cleared.
+	if sm.versions[v3Res.VersionID].ParentVersionID != 0 {
+		t.Fatalf("non-adjacent survivor v%d parent = %d, want 0", v3Res.VersionID, sm.versions[v3Res.VersionID].ParentVersionID)
+	}
 	if sm.countLiveVersionsLocked("kb-fp-prune") != 2 {
 		t.Fatalf("live count = %d, want 2", sm.countLiveVersionsLocked("kb-fp-prune"))
 	}
@@ -655,6 +659,9 @@ func TestStateMachine_MaxVersions_MarkVersionFailedPermanentResumesPruning(t *te
 	_, _, _ = mock.ProposeUpdateKBMaxVersions(ctx, "kb-mock-fp", 2)
 	if err := mock.ProposeMarkVersionFailedPermanent(ctx, "kb-mock-fp", mv3, "fatal", 3); err != nil {
 		t.Fatalf("mock ProposeMarkVersionFailedPermanent: %v", err)
+	}
+	if gotV3, err := mock.GetVersion(ctx, "kb-mock-fp", mv3); err != nil || gotV3.ParentVersionID != 0 {
+		t.Fatalf("mock non-adjacent survivor v%d parent = %d (err=%v), want 0", mv3, gotV3.ParentVersionID, err)
 	}
 	if _, err := mock.ProposeCreateVersion(ctx, "kb-mock-fp", 0); err != nil {
 		t.Fatalf("mock CreateVersion after failed-permanent prune failed: %v", err)
