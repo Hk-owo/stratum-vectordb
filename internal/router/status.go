@@ -27,7 +27,7 @@ type StatusSnapshot struct {
 }
 
 // snapshot returns the breaker's effective display state and in-window counts
-// without mutating b.state, b.probes, or b.window.
+// without mutating b.state, b.probes, or b.buckets.
 func (b *breaker) snapshot(now time.Time) (state string, failures, total int) {
 	if b == nil {
 		return breakerClosed.String(), 0, 0
@@ -39,15 +39,21 @@ func (b *breaker) snapshot(now time.Time) (state string, failures, total int) {
 	if !b.externalProbe && st == breakerOpen && now.Sub(b.opened) >= b.cfg.cooldown {
 		st = breakerHalfOpen
 	}
-	cutoff := now.Add(-b.cfg.window)
-	for _, o := range b.window {
-		if o.at.Before(cutoff) {
-			continue
-		}
-		total++
-		if !o.success {
-			failures++
-		}
+	if !b.hasHead {
+		return st.String(), 0, 0
+	}
+	nowEpoch := b.epochForLocked(now)
+	if nowEpoch <= b.headEpoch {
+		return st.String(), b.failureCount, b.totalCount
+	}
+	cutoffEpoch := nowEpoch - breakerBucketCount + 1
+	if b.headEpoch < cutoffEpoch {
+		return st.String(), 0, 0
+	}
+	for ep := cutoffEpoch; ep <= b.headEpoch; ep++ {
+		bk := b.buckets[bucketSlot(ep)]
+		total += bk.total
+		failures += bk.failures
 	}
 	return st.String(), failures, total
 }

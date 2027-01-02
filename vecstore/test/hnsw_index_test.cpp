@@ -1342,6 +1342,23 @@ TEST_F(HNSWVectorIndexTest, IVFFP16ExtremeNonCosineVectorsRemainSearchable) {
   }
 }
 
+TEST_F(HNSWVectorIndexTest, CosineSearchHandlesTinySubnormalQueryVector) {
+  HNSWVectorIndex idx;
+  std::vector<ChunkVector> chunks = {
+      {"x_axis", {1.0f, 0.0f}},
+      {"y_axis", {0.0f, 1.0f}},
+  };
+  ASSERT_TRUE(idx.Build(chunks, MetricType::COSINE).ok());
+  ASSERT_TRUE(idx.Save(save_path_).ok());
+
+  auto res = idx.Search({1e-40f, 0.0f}, 2);
+  ASSERT_TRUE(res.ok()) << res.status();
+  ASSERT_EQ(res->size(), 2u);
+  EXPECT_EQ((*res)[0].chunk_id, "x_axis");
+  EXPECT_TRUE(std::isfinite((*res)[0].score));
+  EXPECT_NEAR((*res)[0].score, 1.0f, 1e-2f);
+}
+
 }  // namespace
 }  // namespace vecstore
 }  // namespace stratum

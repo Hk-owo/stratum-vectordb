@@ -108,6 +108,26 @@ func BenchmarkVersionView_TiersAndEviction(b *testing.B) {
 		}
 	})
 
+	b.Run("L1_hit_only_serial", func(b *testing.B) {
+		// MaxEntries=1 alternating between two seeded versions guarantees 100% pure L1 .vview reloads.
+		l1Store := NewStore(Config{
+			DataDir:        store.dataDir,
+			MaxEntries:     1,
+			VersionDocList: store.vdl,
+			ChunkDocMapper: store.cdm,
+		})
+		pair := versions[:2]
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			sv := pair[i&1]
+			v, src, err := l1Store.Lookup(ctx, kbID, sv.id, sv.digest)
+			if err != nil || v == nil || src != HitL1 {
+				b.Fatalf("Lookup(L1 only v%d): src=%v err=%v", sv.id, src, err)
+			}
+		}
+	})
+
 	b.Run("L2_derive_uncached", func(b *testing.B) {
 		target := versions[0]
 		b.ReportAllocs()

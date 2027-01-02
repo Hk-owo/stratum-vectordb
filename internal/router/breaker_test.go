@@ -297,8 +297,26 @@ func TestBreaker_BusinessAnswerStaysOutOfAClosedWindow(t *testing.T) {
 
 	b.observe(status.Error(codes.FailedPrecondition, "x"))
 
-	if len(b.window) != 0 {
-		t.Fatalf("window = %+v, want empty", b.window)
+	if b.totalCount != 0 {
+		t.Fatalf("totalCount = %d, want 0", b.totalCount)
+	}
+}
+
+// TestBreaker_OldFailuresExpireOutOfWindow verifies that failures older than the
+// sliding window expire out of the ring buckets and no longer trip the breaker.
+func TestBreaker_OldFailuresExpireOutOfWindow(t *testing.T) {
+	b := newBreaker(defaultBreakerConfig)
+	now := time.Now()
+	for i := 0; i < defaultBreakerConfig.minSamples-1; i++ {
+		b.record(now, false)
+	}
+	later := now.Add(defaultBreakerConfig.window + time.Second)
+	b.record(later, false)
+	if got := b.stateNow(later); got != breakerClosed {
+		t.Fatalf("state = %v after old failures expired, want closed", got)
+	}
+	if failures, total := b.countsLocked(); failures != 1 || total != 1 {
+		t.Fatalf("counts = (%d, %d), want (1, 1)", failures, total)
 	}
 }
 

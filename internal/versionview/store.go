@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -387,14 +387,14 @@ func (s *Store) mapChunks(ctx context.Context, kbID string, sortedDocs []string)
 		if err != nil {
 			return nil, err
 		}
-		var indices []uint32
+		indices := make([]uint32, 0, len(mappedDocs))
 		for _, docID := range mappedDocs {
 			if idx, ok := docIndex[docID]; ok {
 				indices = append(indices, idx)
 			}
 		}
 		if len(indices) > 0 {
-			sort.Slice(indices, func(i, j int) bool { return indices[i] < indices[j] })
+			slices.Sort(indices)
 			dedup := indices[:1]
 			for _, idx := range indices[1:] {
 				if idx != dedup[len(dedup)-1] {
@@ -487,7 +487,7 @@ func (s *Store) ListVersionIDs(kbID string) ([]int64, error) {
 	for v := range seen {
 		out = append(out, v)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	slices.Sort(out)
 	return out, nil
 }
 
@@ -509,8 +509,8 @@ func deduplicateAndSort(docIDs []string) []string {
 	}
 	sorted := make([]string, len(docIDs))
 	copy(sorted, docIDs)
-	if !sort.StringsAreSorted(sorted) {
-		sort.Strings(sorted)
+	if !slices.IsSorted(sorted) {
+		slices.Sort(sorted)
 	}
 	out := sorted[:1]
 	for _, id := range sorted[1:] {
@@ -527,7 +527,7 @@ func normalizeWarmInputs(docIDs []string, chunkToDocs map[string][]uint32) ([]st
 	if len(docIDs) == 0 {
 		return nil, map[string][]uint32{}
 	}
-	if sort.StringsAreSorted(docIDs) {
+	if slices.IsSorted(docIDs) {
 		allUnique := true
 		for i := 1; i < len(docIDs); i++ {
 			if docIDs[i] == docIDs[i-1] {
@@ -565,7 +565,7 @@ func normalizeWarmInputs(docIDs []string, chunkToDocs map[string][]uint32) ([]st
 		if len(mapped) == 0 {
 			continue
 		}
-		sort.Slice(mapped, func(i, j int) bool { return mapped[i] < mapped[j] })
+		slices.Sort(mapped)
 		dedup := mapped[:1]
 		for _, idx := range mapped[1:] {
 			if idx != dedup[len(dedup)-1] {

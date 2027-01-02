@@ -18,7 +18,6 @@ import (
 	"sync/atomic"
 
 	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/proto"
 
 	pb "stratum/api/proto/stratum"
 )
@@ -61,34 +60,85 @@ func NewQueryCacheKey(req *pb.QueryRequest, versionID int64) QueryCacheKey {
 
 // Digest returns a stable hex digest for this key, suitable as a map key or filename.
 func (k QueryCacheKey) Digest() string {
-	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s|%s|%d|%d|%d|%s|",
-		queryCacheSchemaVersion,
-		k.KnowledgeBaseID,
-		k.VersionID,
-		k.TopK,
-		int32(k.Aggregation),
-		k.VectorHash,
-	)
+	var stack [256]byte
+	b := stack[:0]
+	b = append(b, queryCacheSchemaVersion...)
+	b = append(b, '|')
+	b = append(b, k.KnowledgeBaseID...)
+	b = append(b, '|')
+	b = strconv.AppendInt(b, k.VersionID, 10)
+	b = append(b, '|')
+	b = strconv.AppendInt(b, int64(k.TopK), 10)
+	b = append(b, '|')
+	b = strconv.AppendInt(b, int64(k.Aggregation), 10)
+	b = append(b, '|')
+	b = append(b, k.VectorHash...)
+	b = append(b, '|')
 	if k.Threshold != nil {
-		var buf [4]byte
-		binary.LittleEndian.PutUint32(buf[:], math.Float32bits(*k.Threshold))
-		_, _ = h.Write([]byte("t:"))
-		_, _ = h.Write(buf[:])
+		b = append(b, 't', ':')
+		b = binary.LittleEndian.AppendUint32(b, math.Float32bits(*k.Threshold))
 	} else {
-		_, _ = h.Write([]byte("t:none"))
+		b = append(b, "t:none"...)
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	sum := sha256.Sum256(b)
+	var out [sha256.Size * 2]byte
+	hex.Encode(out[:], sum[:])
+	return string(out[:])
 }
 
 func hashVector(vec []float32) string {
-	h := sha256.New()
-	var buf [4]byte
-	for _, v := range vec {
-		binary.LittleEndian.PutUint32(buf[:], math.Float32bits(v))
-		_, _ = h.Write(buf[:])
+	const batchFloats = 1024
+	var chunk [batchFloats * 4]byte
+	var sum [sha256.Size]byte
+	if len(vec) <= batchFloats {
+		for i, v := range vec {
+			binary.LittleEndian.PutUint32(chunk[i*4:], math.Float32bits(v))
+		}
+		sum = sha256.Sum256(chunk[:len(vec)*4])
+	} else {
+		h := sha256.New()
+		for base := 0; base < len(vec); base += batchFloats {
+			end := base + batchFloats
+			if end > len(vec) {
+				end = len(vec)
+			}
+			n := end - base
+			for i := 0; i < n; i++ {
+				binary.LittleEndian.PutUint32(chunk[i*4:], math.Float32bits(vec[base+i]))
+			}
+			_, _ = h.Write(chunk[:n*4])
+		}
+		h.Sum(sum[:0])
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	var out [sha256.Size * 2]byte
+	hex.Encode(out[:], sum[:])
+	return string(out[:])
+}
+
+func cloneQueryResponse(resp *pb.QueryResponse) *pb.QueryResponse {
+	if resp == nil {
+		return nil
+	}
+	out := &pb.QueryResponse{
+		VersionId:       resp.VersionId,
+		StorageDegraded: resp.StorageDegraded,
+	}
+	if n := len(resp.Results); n > 0 {
+		vals := make([]pb.QueryResult, n)
+		ptrs := make([]*pb.QueryResult, n)
+		for i, r := range resp.Results {
+			if r != nil {
+				vals[i] = pb.QueryResult{
+					DocId:   r.DocId,
+					Content: r.Content,
+					Score:   r.Score,
+				}
+				ptrs[i] = &vals[i]
+			}
+		}
+		out.Results = ptrs
+	}
+	return out
 }
 
 // QueryCacheStats summarizes cache occupancy and process-local hit counters.
@@ -113,7 +163,7 @@ type QueryCache interface {
 
 // MemoryQueryCache is a lightweight in-process cache with FIFO capacity eviction.
 type MemoryQueryCache struct {
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	maxEntries int
 	entries    map[string]memCacheEntry
 	order      []string
@@ -144,15 +194,15 @@ func (m *MemoryQueryCache) Get(_ context.Context, key QueryCacheKey) (*pb.QueryR
 		return nil, false, nil
 	}
 	d := key.Digest()
-	m.mu.Lock()
+	m.mu.RLock()
 	entry, ok := m.entries[d]
-	m.mu.Unlock()
+	m.mu.RUnlock()
 	if !ok {
 		m.misses.Add(1)
 		return nil, false, nil
 	}
 	m.hits.Add(1)
-	return proto.Clone(entry.resp).(*pb.QueryResponse), true, nil
+	return cloneQueryResponse(entry.resp), true, nil
 }
 
 func (m *MemoryQueryCache) Put(_ context.Context, key QueryCacheKey, resp *pb.QueryResponse) error {
@@ -160,7 +210,7 @@ func (m *MemoryQueryCache) Put(_ context.Context, key QueryCacheKey, resp *pb.Qu
 		return nil
 	}
 	d := key.Digest()
-	cloned := proto.Clone(resp).(*pb.QueryResponse)
+	cloned := cloneQueryResponse(resp)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -213,9 +263,9 @@ func (m *MemoryQueryCache) Clear() error {
 }
 
 func (m *MemoryQueryCache) Stats() (QueryCacheStats, error) {
-	m.mu.Lock()
+	m.mu.RLock()
 	n := len(m.entries)
-	m.mu.Unlock()
+	m.mu.RUnlock()
 	return QueryCacheStats{
 		Entries: n,
 		Hits:    m.hits.Load(),

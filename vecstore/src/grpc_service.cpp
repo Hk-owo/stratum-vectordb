@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -171,8 +172,10 @@ grpc::Status ChunkStorageServiceImpl::Read(grpc::ServerContext* context,
     if (!result.ok()) {
       return ToGrpcStatus(result.status());
     }
+    auto* out = response->mutable_vector();
+    out->Reserve(static_cast<int>(result.value().size()));
     for (float v : result.value()) {
-      response->add_vector(v);
+      out->Add(v);
     }
     return grpc::Status::OK;
   });
@@ -371,7 +374,7 @@ std::shared_ptr<VectorIndex> VectorIndexServiceImpl::GetOrCreateForShapeLocked(
 // grpc_service.h for why the lock must not survive the lookup and what keeps the
 // unlocked use safe. The map work itself lives in the *Locked helpers above.
 std::shared_ptr<VectorIndex> VectorIndexServiceImpl::IndexFor(const IndexKey& key) {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::shared_lock<std::shared_mutex> lock(mu_);
   auto it = indexes_.find(key);
   if (it == indexes_.end()) {
     return nullptr;
@@ -381,13 +384,13 @@ std::shared_ptr<VectorIndex> VectorIndexServiceImpl::IndexFor(const IndexKey& ke
 
 std::shared_ptr<VectorIndex> VectorIndexServiceImpl::GetOrCreate(const IndexKey& key,
                                                                  const QuantizerConfig& config) {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::unique_lock<std::shared_mutex> lock(mu_);
   return GetOrCreateLocked(key, config);
 }
 
 std::shared_ptr<VectorIndex> VectorIndexServiceImpl::GetOrCreateForShape(
     const IndexKey& key, const QuantizerConfig& config) {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::unique_lock<std::shared_mutex> lock(mu_);
   return GetOrCreateForShapeLocked(key, config);
 }
 
@@ -501,9 +504,11 @@ grpc::Status VectorIndexServiceImpl::Search(grpc::ServerContext* context,
     if (!result.ok()) {
       return ToGrpcStatus(result.status());
     }
-    for (const auto& r : result.value()) {
+    auto& hits = result.value();
+    response->mutable_results()->Reserve(static_cast<int>(hits.size()));
+    for (auto& r : hits) {
       auto* proto_result = response->add_results();
-      proto_result->set_chunk_id(r.chunk_id);
+      proto_result->set_chunk_id(std::move(r.chunk_id));
       proto_result->set_score(r.score);
     }
     return grpc::Status::OK;
@@ -755,7 +760,7 @@ grpc::Status VectorIndexServiceImpl::Drop(grpc::ServerContext* context,
   }
   return Guard("Drop", [&] {
     IndexKey key{request->kb_id(), request->version_id()};
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::shared_mutex> lock(mu_);
     // erase() is what actually frees the object — and with it the Faiss index and
     // the id table, the two things that make an index big. Reset (called by the Go
     // side's Discard before this existed) empties an index but keeps the object, so
