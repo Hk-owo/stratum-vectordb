@@ -591,6 +591,11 @@ func (s *QueryServiceImpl) Query(ctx context.Context, req *pb.QueryRequest) (*pb
 		searchResults, searchErr = scanned, scanErr
 	case answered:
 		searchResults = scanned
+		if !replaceableWarm {
+			if promoter, ok := s.indexManager.(buildPromoter); ok {
+				promoter.PromoteBuild(kbID, versionID)
+			}
+		}
 		if shouldWarm {
 			s.warmIndexInBackground(kbID, versionID, replaceableWarm)
 		}

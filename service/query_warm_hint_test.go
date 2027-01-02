@@ -142,9 +142,11 @@ func TestQueryService_WarmHintSkipsBuildAndUsesReplaceableForActive(t *testing.T
 		mockIM.mu.Unlock()
 		t.Fatalf("regularBuilds = %v, want [%d]", mockIM.regularBuilds, v1)
 	}
-	// 4. Pinned query while a replaceable build is already in flight (Resident=true)
-	// must still promote it to non-replaceable synchronously.
+	// 4. Pinned query while a replaceable build is already in flight (Resident=true,
+	// shouldWarm=false as returned by TrySearchWithWarmHint's loading branch) must
+	// still promote it to non-replaceable synchronously without starting a new build.
 	mockIM.resident = true
+	mockIM.shouldWarm = false
 	mockIM.mu.Unlock()
 	if _, err := h.svc.Query(ctx, &pb.QueryRequest{
 		KnowledgeBaseId: kbID,
