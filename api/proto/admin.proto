@@ -63,6 +63,10 @@ service AdminService {
   // inspect them and abandon them.
   rpc ListFailedVersions(ListFailedVersionsRequest) returns (ListFailedVersionsResponse);
   rpc ForceAbandonVersion(ForceAbandonVersionRequest) returns (ForceAbandonVersionResponse);
+
+  // TriggerGC runs a synchronous tri-color GC cycle for one knowledge base
+  // (or sweeps all knowledge bases on this node when knowledge_base_id is empty).
+  rpc TriggerGC(TriggerGCRequest) returns (TriggerGCResponse);
 }
 
 message HealthCheckRequest {}
@@ -259,4 +263,26 @@ message ForceAbandonVersionResponse {
   // operation under SINGLE semantics: the version leaves the chain, and any child
   // is spliced onto its parent rather than removed with it.
   repeated int64 deleted_version_ids = 2;
+}
+
+// TriggerGCRequest requests an on-demand tri-color GC cycle on this node.
+message TriggerGCRequest {
+  // Empty sweeps every knowledge base; non-empty targets a single knowledge base.
+  string knowledge_base_id = 1;
+}
+
+// TriggerGCResponse summarizes the completed GC cycle (for a single KB) or
+// confirms completion of a full-node sweep.
+message TriggerGCResponse {
+  uint64 epoch = 1;
+  int32 live_versions = 2;
+  int32 marked_docs = 3;
+  int32 marked_chunks = 4;
+  int32 reclaimed_chunks = 5;
+  int32 resurrected_chunks = 6;
+  int32 reclaimed_derived_files = 7;
+  int32 reclaimed_doc_records = 8;
+  int64 mark_duration_us = 9;
+  int64 quiesce_duration_us = 10;
+  int64 sweep_duration_us = 11;
 }

@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc"
 
 	vecstorepb "stratum/api/proto/vecstore"
+	"stratum/internal/gcbarrier"
 	"stratum/internal/rpcpool"
 	"stratum/internal/types"
 )
@@ -239,6 +240,10 @@ type IndexManagerConfig struct {
 	// alone, because the next version will replace it and start clean. <= 0 means
 	// DefaultCompactGraphRebuildRatio.
 	CompactGraphRebuildRatio float64
+
+	// MaintenanceBudget optionally bounds concurrent background index
+	// compactions alongside tri-color GC cycles. Nil disables the gate.
+	MaintenanceBudget *gcbarrier.MaintenanceBudget
 
 	// BuildConcurrency is how many index builds may run at once. <= 0 means
 	// defaultBuildConcurrency() (the CPU count).
@@ -696,6 +701,15 @@ func (im *IndexManagerImpl) loggerOrNop() *zap.Logger {
 // that turns a logger-less manager into a crash.
 func (im *IndexManagerImpl) buildLogger() *zap.Logger {
 	return im.loggerOrNop()
+}
+
+// SetMaintenanceBudget binds a shared node-wide maintenance concurrency gate
+// onto an already-constructed IndexManagerImpl (called at node assembly time
+// before StartCompactor).
+func (im *IndexManagerImpl) SetMaintenanceBudget(b *gcbarrier.MaintenanceBudget) {
+	im.mu.Lock()
+	im.cfg.MaintenanceBudget = b
+	im.mu.Unlock()
 }
 
 // Close releases the vecstore gRPC connection, if one was created. It

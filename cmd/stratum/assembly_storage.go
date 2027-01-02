@@ -48,14 +48,15 @@ type storageAssembly struct {
 	embedClient       *embed.HTTPEmbedClient
 	versionTombstones *tombstone.PebbleStore
 
-	syncLeader       *stratumsync.LeaderHandler
-	syncFollower     *stratumsync.Follower
-	syncPusher       *stratumsync.Pusher
-	serviceLease     *storage.ServiceLease
-	gcBarrier        *gcbarrier.Barrier
-	localAdvancer    *lateVersionAdvancer
-	chainTailsSource func() map[string]int64
-	peerPool         *rpcpool.Pool
+	syncLeader        *stratumsync.LeaderHandler
+	syncFollower      *stratumsync.Follower
+	syncPusher        *stratumsync.Pusher
+	serviceLease      *storage.ServiceLease
+	gcBarrier         *gcbarrier.Barrier
+	maintenanceBudget *gcbarrier.MaintenanceBudget
+	localAdvancer     *lateVersionAdvancer
+	chainTailsSource  func() map[string]int64
+	peerPool          *rpcpool.Pool
 }
 
 type lateVersionAdvancer struct {
@@ -88,6 +89,7 @@ type coordinatorStorageHandles struct {
 	embedClient       *embed.HTTPEmbedClient
 	versionTombstones *tombstone.PebbleStore
 	gcBarrier         *gcbarrier.Barrier
+	maintenanceBudget *gcbarrier.MaintenanceBudget
 }
 
 // openStorageAssembly opens the storage fences, creates the storage node state
@@ -148,6 +150,10 @@ func openStorageAssembly(
 	stor.embedClient = stack.EmbedClient
 	stor.versionTombstones = stack.Tombstones
 	stor.gcBarrier = gcbarrier.New()
+	stor.maintenanceBudget = gcbarrier.NewMaintenanceBudget(gcbarrier.DefaultMaintenanceConcurrency)
+	if stor.indexMgr != nil {
+		stor.indexMgr.SetMaintenanceBudget(stor.maintenanceBudget)
+	}
 	return stor, nil
 }
 
@@ -201,6 +207,7 @@ func (s *storageAssembly) coordinatorHandles() coordinatorStorageHandles {
 		embedClient:       s.embedClient,
 		versionTombstones: s.versionTombstones,
 		gcBarrier:         s.gcBarrier,
+		maintenanceBudget: s.maintenanceBudget,
 	}
 }
 

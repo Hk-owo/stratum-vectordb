@@ -115,6 +115,10 @@ type ChunkGarbageCollectorConfig struct {
 	// per-KB lock path.
 	Barrier *gcbarrier.Barrier
 
+	// MaintenanceBudget optionally caps node-wide concurrent background
+	// maintenance work shared with IndexCompactor. Nil disables the gate.
+	MaintenanceBudget *gcbarrier.MaintenanceBudget
+
 	// GCTriggerRatio is the GOGC-style dirty ratio threshold (dirtyDocs /
 	// max(lastLiveDocs, 1)) that schedules a background GC cycle for a KB.
 	// <= 0 defaults to DefaultGCTriggerRatio (0.2).
