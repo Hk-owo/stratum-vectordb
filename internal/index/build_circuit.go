@@ -12,13 +12,12 @@ import (
 // context so Discard, InstallIndex, and DeleteFilesByKB can supersede and
 // cancel a queued or in-flight build in one place.
 type activeBuild struct {
-	gen            uint64
-	ctx            context.Context
-	cancel         context.CancelFunc
-	replaceable    bool
-	superseded     bool
-	stateScheduled bool
-	done           chan struct{}
+	gen         uint64
+	ctx         context.Context
+	cancel      context.CancelFunc
+	replaceable bool
+	superseded  bool
+	done        chan struct{}
 }
 
 // BuildFailureSnapshot is a read-only copy of a version's local in-memory

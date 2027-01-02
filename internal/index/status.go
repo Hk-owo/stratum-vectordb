@@ -56,12 +56,13 @@ func (im *IndexManagerImpl) reportBuildScheduledForHandle(kbID string, versionID
 	key := indexKey{kbID, versionID}
 	im.mu.Lock()
 	shouldReport := handle != nil && !handle.superseded && im.activeBuilds[key] == handle
-	if shouldReport {
-		handle.stateScheduled = true
-	}
 	im.mu.Unlock()
 
 	if shouldReport {
+		if im.buildStateOwner == nil {
+			im.buildStateOwner = make(map[indexKey]*activeBuild)
+		}
+		im.buildStateOwner[key] = handle
 		im.reportBuildScheduled(kbID, versionID)
 	}
 }
@@ -71,21 +72,33 @@ func (im *IndexManagerImpl) reportBuildCancelledForHandle(kbID string, versionID
 	defer im.buildStateMu.Unlock()
 
 	key := indexKey{kbID, versionID}
-	im.mu.Lock()
-	cur, exists := im.activeBuilds[key]
-	// Allow cancellation reporting if this handle is still the active entry OR
-	// has already cleaned itself up without any newer build taking over the key
-	// (supersedeStaleReplaceableBuildsLocked advanced buildGen by exactly 1).
-	stillOwner := cur == handle || (!exists && handle != nil && im.buildGen[key] == handle.gen+1)
-	shouldReport := handle != nil && handle.stateScheduled && stillOwner
-	if shouldReport {
-		handle.stateScheduled = false
+	if handle == nil || im.buildStateOwner[key] != handle {
+		return
 	}
-	im.mu.Unlock()
+	delete(im.buildStateOwner, key)
+	im.reportBuildCancelled(kbID, versionID)
+}
 
-	if shouldReport {
-		im.reportBuildCancelled(kbID, versionID)
+func (im *IndexManagerImpl) reportBuildSucceededForHandle(kbID string, versionID int64, handle *activeBuild) {
+	im.buildStateMu.Lock()
+	defer im.buildStateMu.Unlock()
+
+	key := indexKey{kbID, versionID}
+	if handle != nil && im.buildStateOwner[key] == handle {
+		delete(im.buildStateOwner, key)
 	}
+	im.reportBuildSucceeded(kbID, versionID)
+}
+
+func (im *IndexManagerImpl) reportBuildFailedForHandle(kbID string, versionID int64, handle *activeBuild, detail string) {
+	im.buildStateMu.Lock()
+	defer im.buildStateMu.Unlock()
+
+	key := indexKey{kbID, versionID}
+	if handle != nil && im.buildStateOwner[key] == handle {
+		delete(im.buildStateOwner, key)
+	}
+	im.reportBuildFailed(kbID, versionID, detail)
 }
 
 func (im *IndexManagerImpl) reportBuildCancelled(kbID string, versionID int64) {

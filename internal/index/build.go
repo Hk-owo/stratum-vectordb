@@ -152,7 +152,7 @@ func (im *IndexManagerImpl) triggerBuild(kbID string, versionID int64, graphFree
 		// The state machine needs the same correction, and it is exactly the case a
 		// callback-based report would miss: no build ever ran, so no completion
 		// callback will fire, and the version would read BUILDING forever.
-		im.reportBuildFailed(kbID, versionID, "the build pool is closed")
+		im.reportBuildFailedForHandle(kbID, versionID, handle, "the build pool is closed")
 		return errors.New("index: the build pool is closed")
 	}
 	return nil
@@ -355,12 +355,12 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 		if buildOK {
 			im.persistSizeSidecar(kbID, versionID, sizeBytes)
 			im.recordInterestNow(kbID, versionID)
-			im.reportBuildSucceeded(kbID, versionID)
+			im.reportBuildSucceededForHandle(kbID, versionID, req.handle)
 			for _, cb := range callbacks {
 				im.invokeCallback(cb, kbID, versionID, leaseCtx)
 			}
 		} else {
-			im.reportBuildFailed(kbID, versionID, buildErrMsg)
+			im.reportBuildFailedForHandle(kbID, versionID, req.handle, buildErrMsg)
 		}
 	}()
 

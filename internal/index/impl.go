@@ -407,10 +407,12 @@ type IndexManagerImpl struct {
 	// cleanup barrier. Guarded by mu.
 	cleaning map[indexKey]chan struct{}
 
-	// buildStateMu serializes BuildScheduled/BuildCancelled notifications bound
-	// to specific activeBuild handles so concurrent admission and superseding
-	// never interleave out of order on nodestate.Machine.
-	buildStateMu sync.Mutex
+	// buildStateMu serializes BuildScheduled/BuildCancelled/BuildSucceeded/
+	// BuildFailed notifications bound to specific activeBuild handles, and
+	// guards buildStateOwner so stale cancellations can never overwrite a newer
+	// build's nodestate entry.
+	buildStateMu    sync.Mutex
+	buildStateOwner map[indexKey]*activeBuild
 
 	// installShards serialise InstallIndex per version (see install.go). They
 	// exist because one version can be shipped more than once, and two installs
