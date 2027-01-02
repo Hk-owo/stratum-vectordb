@@ -601,3 +601,62 @@ func TestStateMachine_MaxVersions_ProtectsLatestDurableVersion(t *testing.T) {
 		t.Fatalf("mock must protect latest durable version, got (pruned=%v, live=%d, err=%v)", pruned, live, err)
 	}
 }
+
+func TestStateMachine_MaxVersions_MarkVersionFailedPermanentResumesPruning(t *testing.T) {
+	ctx := context.Background()
+	sm, w := newTestSM(t)
+
+	kb := testKB("kb-fp-prune")
+	if res := sm.apply(ctx, newCreateKBCommand(kb), w, zap.NewNop()); res.Err != nil {
+		t.Fatalf("create kb: %v", res.Err)
+	}
+	v1, _ := createAndSettleVersion(t, sm, w, "kb-fp-prune", 0, "")
+	_, _ = createAndSettleVersion(t, sm, w, "kb-fp-prune", 0, "")
+	v3Res := sm.apply(ctx, newCreateVersionCommand("kb-fp-prune", v1, ""), w, zap.NewNop())
+	if v3Res.Err != nil {
+		t.Fatalf("create pending v3: %v", v3Res.Err)
+	}
+
+	// Lower cap to 2: v3 (PENDING child of v1) blocks pruning v1.
+	if upd := sm.apply(ctx, newUpdateKBMaxVersionsCommand("kb-fp-prune", 2), w, zap.NewNop()); upd.Err != nil || len(upd.DeletedVersionIDs) != 0 || upd.LiveVersionCount != 3 {
+		t.Fatalf("update to 2 = %+v, want deferred pruning with live=3", upd)
+	}
+
+	// Legacy index-side failure record is ignored and must NOT prune.
+	legacyCmd := newMarkVersionFailedPermanentCommand("kb-fp-prune", v3Res.VersionID, "legacy", 1)
+	legacyCmd.LegacyFailureSide = legacyFailureSideIndex
+	if legRes := sm.apply(ctx, legacyCmd, w, zap.NewNop()); legRes.Err != nil || len(legRes.DeletedVersionIDs) != 0 {
+		t.Fatalf("legacy index failure should be ignored without pruning, got %+v", legRes)
+	}
+
+	// Real data-side FAILED_PERMANENT lifts PENDING-child protection and prunes v1.
+	fpRes := sm.apply(ctx, newMarkVersionFailedPermanentCommand("kb-fp-prune", v3Res.VersionID, "fatal", 3), w, zap.NewNop())
+	if fpRes.Err != nil {
+		t.Fatalf("MarkVersionFailedPermanent: %v", fpRes.Err)
+	}
+	if !reflect.DeepEqual(fpRes.DeletedVersionIDs, []int64{v1}) || fpRes.PrunedKBID != "kb-fp-prune" {
+		t.Fatalf("failed-permanent pruned = (%v, %q), want ([%d], kb-fp-prune)", fpRes.DeletedVersionIDs, fpRes.PrunedKBID, v1)
+	}
+	if sm.countLiveVersionsLocked("kb-fp-prune") != 2 {
+		t.Fatalf("live count = %d, want 2", sm.countLiveVersionsLocked("kb-fp-prune"))
+	}
+	if res := sm.apply(ctx, newCreateVersionCommand("kb-fp-prune", 0, ""), w, zap.NewNop()); res.Err != nil {
+		t.Fatalf("CreateVersion after failed-permanent prune failed: %v", res.Err)
+	}
+
+	// Verify MockRaftNode matches.
+	mock := NewMockRaftNode(wal.NewMockWAL())
+	_ = mock.ProposeCreateKB(ctx, testKB("kb-mock-fp"))
+	mv1, _ := mock.ProposeCreateVersion(ctx, "kb-mock-fp", 0)
+	_ = mock.ProposeMarkVersionDataDurable(ctx, mv1)
+	mv2, _ := mock.ProposeCreateVersion(ctx, "kb-mock-fp", 0)
+	_ = mock.ProposeMarkVersionDataDurable(ctx, mv2)
+	mv3, _ := mock.ProposeCreateVersion(ctx, "kb-mock-fp", mv1)
+	_, _, _ = mock.ProposeUpdateKBMaxVersions(ctx, "kb-mock-fp", 2)
+	if err := mock.ProposeMarkVersionFailedPermanent(ctx, "kb-mock-fp", mv3, "fatal", 3); err != nil {
+		t.Fatalf("mock ProposeMarkVersionFailedPermanent: %v", err)
+	}
+	if _, err := mock.ProposeCreateVersion(ctx, "kb-mock-fp", 0); err != nil {
+		t.Fatalf("mock CreateVersion after failed-permanent prune failed: %v", err)
+	}
+}

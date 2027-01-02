@@ -169,6 +169,10 @@ func (sm *stateMachine) autoPruneTargetKBLocked(cmd command) string {
 	switch cmd.Type {
 	case cmdUpdateKBMaxVersions, cmdRollback, cmdDiscardVersion, cmdRemoveVersionMeta:
 		return cmd.KBID
+	case cmdMarkVersionFailedPermanent:
+		if cmd.LegacyFailureSide != legacyFailureSideIndex {
+			return cmd.KBID
+		}
 	case cmdUpdateVersionSummary, cmdMarkDataDurable:
 		if v, ok := sm.versions[cmd.VersionID]; ok {
 			return v.KBID

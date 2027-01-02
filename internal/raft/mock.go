@@ -374,6 +374,7 @@ func (r *MockRaftNode) ProposeMarkVersionFailedPermanent(_ context.Context, kbID
 	v.FailureReason = reason
 	v.FailureCount = count
 	r.versions[versionID] = v
+	r.pruneExcessVersionsLocked(kbID)
 	return nil
 }
 
