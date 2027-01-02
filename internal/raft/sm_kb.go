@@ -103,15 +103,7 @@ func (sm *stateMachine) applyKB(cmd command) (applyResult, bool) {
 		}
 		kb.MaxVersions = cmd.MaxVersions
 		sm.kbs[cmd.KBID] = kb
-		pruned := sm.pruneExcessVersionsLocked(cmd.KBID)
-		res := applyResult{
-			DeletedVersionIDs: pruned,
-			LiveVersionCount:  sm.countLiveVersionsLocked(cmd.KBID),
-		}
-		if len(pruned) > 0 {
-			res.PrunedKBID = cmd.KBID
-		}
-		return res, true
+		return applyResult{}, true
 
 	case cmdMarkKBDeleting:
 		kb, ok := sm.kbs[cmd.KBID]

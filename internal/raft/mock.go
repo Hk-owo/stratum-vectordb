@@ -159,11 +159,18 @@ func (r *MockRaftNode) pruneExcessVersionsLocked(kbID string) []int64 {
 	if excess <= 0 {
 		return nil
 	}
+	var latestDurableID int64
+	for i := len(live) - 1; i >= 0; i-- {
+		if r.versions[live[i]].DataStatus == types.DataStatusDurable {
+			latestDurableID = live[i]
+			break
+		}
+	}
 	pruned := make([]int64, 0, excess)
 	for i := 0; i < excess; i++ {
 		id := live[i]
 		v := r.versions[id]
-		if kb.ActiveVersionID == id || deleteBlockedByPending(v) || r.hasPendingChildLocked(kbID, id) {
+		if kb.ActiveVersionID == id || id == latestDurableID || deleteBlockedByPending(v) || r.hasPendingChildLocked(kbID, id) {
 			break
 		}
 		pruned = append(pruned, id)
@@ -684,6 +691,7 @@ func (r *MockRaftNode) ProposeDiscardVersion(_ context.Context, kbID string, ver
 			delete(r.versionsByRequest, key)
 		}
 	}
+	r.pruneExcessVersionsLocked(kbID)
 	return nil
 }
 

@@ -37,12 +37,7 @@ func (sm *stateMachine) applyVersion(ctx context.Context, cmd command, w wal.WAL
 		v.DocIDSetHash = cmd.DocIDSetHash
 		v.DataStatus = types.DataStatusDurable
 		sm.versions[cmd.VersionID] = v
-		res := applyResult{}
-		if pruned := sm.pruneExcessVersionsLocked(v.KBID); len(pruned) > 0 {
-			res.DeletedVersionIDs = pruned
-			res.PrunedKBID = v.KBID
-		}
-		return res, true
+		return applyResult{}, true
 
 	case cmdMarkDataDurable:
 		return sm.applyMarkDataDurable(cmd), true
@@ -64,12 +59,7 @@ func (sm *stateMachine) applyVersion(ctx context.Context, cmd command, w wal.WAL
 		}
 		kb.ActiveVersionID = cmd.TargetVersionID
 		sm.kbs[cmd.KBID] = kb
-		res := applyResult{}
-		if pruned := sm.pruneExcessVersionsLocked(cmd.KBID); len(pruned) > 0 {
-			res.DeletedVersionIDs = pruned
-			res.PrunedKBID = cmd.KBID
-		}
-		return res, true
+		return applyResult{}, true
 
 	case cmdMarkVersionDeleting:
 		return sm.applyMarkVersionDeleting(cmd), true
@@ -106,12 +96,7 @@ func (sm *stateMachine) applyMarkDataDurable(cmd command) applyResult {
 	}
 	v.DataStatus = types.DataStatusDurable
 	sm.versions[cmd.VersionID] = v
-	res := applyResult{}
-	if pruned := sm.pruneExcessVersionsLocked(v.KBID); len(pruned) > 0 {
-		res.DeletedVersionIDs = pruned
-		res.PrunedKBID = v.KBID
-	}
-	return res
+	return applyResult{}
 }
 
 // liveVersionsLocked returns all non-Deleting version IDs of kbID in chain order
@@ -160,11 +145,19 @@ func (sm *stateMachine) pruneExcessVersionsLocked(kbID string) []int64 {
 		return nil
 	}
 
+	var latestDurableID int64
+	for i := len(live) - 1; i >= 0; i-- {
+		if sm.versions[live[i]].DataStatus == types.DataStatusDurable {
+			latestDurableID = live[i]
+			break
+		}
+	}
+
 	pruned := make([]int64, 0, excess)
 	for i := 0; i < excess; i++ {
 		id := live[i]
 		v := sm.versions[id]
-		if kb.ActiveVersionID == id {
+		if kb.ActiveVersionID == id || id == latestDurableID {
 			break
 		}
 		if deleteBlockedByPending(v) {

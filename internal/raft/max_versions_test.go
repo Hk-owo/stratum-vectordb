@@ -492,7 +492,23 @@ func TestStateMachine_MaxVersions_NonAdjacentPendingChildBlocksPruning(t *testin
 		t.Fatalf("v1 has non-adjacent PENDING child v%d and must not be pruned, got %v", v3Res.VersionID, upd.DeletedVersionIDs)
 	}
 
-	// Verify MockRaftNode matches the same protection.
+	// Discarding the blocking PENDING child immediately resumes pruning and lifts
+	// the write gate.
+	discardRes := sm.apply(ctx, newDiscardVersionCommand("kb-pending-child", v3Res.VersionID), w, zap.NewNop())
+	if discardRes.Err != nil {
+		t.Fatalf("DiscardVersion(v%d): %v", v3Res.VersionID, discardRes.Err)
+	}
+	if !reflect.DeepEqual(discardRes.DeletedVersionIDs, []int64{v1}) || discardRes.PrunedKBID != "kb-pending-child" {
+		t.Fatalf("discard pruned = (%v, %q), want ([%d], kb-pending-child)", discardRes.DeletedVersionIDs, discardRes.PrunedKBID, v1)
+	}
+	if sm.countLiveVersionsLocked("kb-pending-child") != 1 {
+		t.Fatalf("live count after discard = %d, want 1", sm.countLiveVersionsLocked("kb-pending-child"))
+	}
+	if createRes := sm.apply(ctx, newCreateVersionCommand("kb-pending-child", 0, ""), w, zap.NewNop()); createRes.Err != nil {
+		t.Fatalf("CreateVersion after discard failed: %v", createRes.Err)
+	}
+
+	// Verify MockRaftNode matches both PENDING-child protection and post-discard pruning.
 	mock := NewMockRaftNode(wal.NewMockWAL())
 	if err := mock.ProposeCreateKB(ctx, testKB("kb-mock-pending")); err != nil {
 		t.Fatalf("mock create kb: %v", err)
@@ -501,9 +517,87 @@ func TestStateMachine_MaxVersions_NonAdjacentPendingChildBlocksPruning(t *testin
 	_ = mock.ProposeMarkVersionDataDurable(ctx, mv1)
 	mv2, _ := mock.ProposeCreateVersion(ctx, "kb-mock-pending", 0)
 	_ = mock.ProposeMarkVersionDataDurable(ctx, mv2)
-	_, _ = mock.ProposeCreateVersion(ctx, "kb-mock-pending", mv1) // stays PENDING
+	mv3, _ := mock.ProposeCreateVersion(ctx, "kb-mock-pending", mv1) // stays PENDING
 	pruned, live, err := mock.ProposeUpdateKBMaxVersions(ctx, "kb-mock-pending", 1)
 	if err != nil || len(pruned) != 0 || live != 3 {
 		t.Fatalf("mock ProposeUpdateKBMaxVersions = (pruned=%v, live=%d, err=%v), want ([], 3, nil)", pruned, live, err)
+	}
+	if err := mock.ProposeDiscardVersion(ctx, "kb-mock-pending", mv3); err != nil {
+		t.Fatalf("mock ProposeDiscardVersion: %v", err)
+	}
+	if _, err := mock.ProposeCreateVersion(ctx, "kb-mock-pending", 0); err != nil {
+		t.Fatalf("mock CreateVersion after discard failed: %v", err)
+	}
+}
+
+func TestStateMachine_MaxVersions_ProtectsLatestDurableVersion(t *testing.T) {
+	ctx := context.Background()
+
+	// Case 1: max_versions=1, v1=DURABLE, v2=FAILED_PERMANENT -> v1 must NOT be pruned.
+	sm, w := newTestSM(t)
+	kb := testKB("kb-failed-tail")
+	kb.MaxVersions = 1
+	if res := sm.apply(ctx, newCreateKBCommand(kb), w, zap.NewNop()); res.Err != nil {
+		t.Fatalf("create kb: %v", res.Err)
+	}
+	v1, _ := createAndSettleVersion(t, sm, w, "kb-failed-tail", 0, "")
+	v2Created := sm.apply(ctx, newCreateVersionCommand("kb-failed-tail", v1, ""), w, zap.NewNop())
+	if v2Created.Err != nil {
+		t.Fatalf("create v2: %v", v2Created.Err)
+	}
+	if res := sm.apply(ctx, newMarkVersionFailedPermanentCommand("kb-failed-tail", v2Created.VersionID, "boom", 3), w, zap.NewNop()); res.Err != nil {
+		t.Fatalf("mark v2 failed permanent: %v", res.Err)
+	}
+	if upd := sm.apply(ctx, newUpdateKBMaxVersionsCommand("kb-failed-tail", 1), w, zap.NewNop()); upd.Err != nil || len(upd.DeletedVersionIDs) != 0 {
+		t.Fatalf("only durable v1 must not be pruned when v2 is FAILED_PERMANENT, got %+v", upd)
+	}
+	if sm.versions[v1].Deleting {
+		t.Fatalf("v1 should remain live")
+	}
+
+	// Case 2: max_versions lowered from 2 to 1 with v1=DURABLE, v2=FAILED_PERMANENT -> v1 preserved.
+	sm2, w2 := newTestSM(t)
+	kb2 := testKB("kb-lower-failed")
+	kb2.MaxVersions = 2
+	if res := sm2.apply(ctx, newCreateKBCommand(kb2), w2, zap.NewNop()); res.Err != nil {
+		t.Fatalf("create kb2: %v", res.Err)
+	}
+	lv1, _ := createAndSettleVersion(t, sm2, w2, "kb-lower-failed", 0, "")
+	lv2 := sm2.apply(ctx, newCreateVersionCommand("kb-lower-failed", lv1, ""), w2, zap.NewNop())
+	_ = sm2.apply(ctx, newMarkVersionFailedPermanentCommand("kb-lower-failed", lv2.VersionID, "boom", 3), w2, zap.NewNop())
+	if upd := sm2.apply(ctx, newUpdateKBMaxVersionsCommand("kb-lower-failed", 1), w2, zap.NewNop()); upd.Err != nil || len(upd.DeletedVersionIDs) != 0 || upd.LiveVersionCount != 2 {
+		t.Fatalf("lowering cap from 2 to 1 must protect v1, got %+v", upd)
+	}
+
+	// Case 3: independent root PENDING v2 must not cause only durable v1 to be pruned.
+	sm3, w3 := newTestSM(t)
+	kb3 := testKB("kb-root-pending")
+	kb3.MaxVersions = 1
+	if res := sm3.apply(ctx, newCreateKBCommand(kb3), w3, zap.NewNop()); res.Err != nil {
+		t.Fatalf("create kb3: %v", res.Err)
+	}
+	rv1, _ := createAndSettleVersion(t, sm3, w3, "kb-root-pending", 0, "")
+	rv2 := sm3.apply(ctx, newCreateVersionCommand("kb-root-pending", 0, ""), w3, zap.NewNop())
+	if rv2.Err != nil {
+		t.Fatalf("create independent root pending v2: %v", rv2.Err)
+	}
+	if upd := sm3.apply(ctx, newUpdateKBMaxVersionsCommand("kb-root-pending", 1), w3, zap.NewNop()); upd.Err != nil || len(upd.DeletedVersionIDs) != 0 {
+		t.Fatalf("only durable v1 must not be pruned while independent root v2 is PENDING, got %+v", upd)
+	}
+	if sm3.versions[rv1].Deleting {
+		t.Fatalf("rv1 should remain live")
+	}
+
+	// Verify MockRaftNode protects the latest durable version identically.
+	mock := NewMockRaftNode(wal.NewMockWAL())
+	mkb := testKB("kb-mock-durable")
+	mkb.MaxVersions = 2
+	_ = mock.ProposeCreateKB(ctx, mkb)
+	mv1, _ := mock.ProposeCreateVersion(ctx, "kb-mock-durable", 0)
+	_ = mock.ProposeMarkVersionDataDurable(ctx, mv1)
+	mv2, _ := mock.ProposeCreateVersion(ctx, "kb-mock-durable", mv1)
+	_ = mock.ProposeMarkVersionFailedPermanent(ctx, "kb-mock-durable", mv2, "boom", 3)
+	if pruned, live, err := mock.ProposeUpdateKBMaxVersions(ctx, "kb-mock-durable", 1); err != nil || len(pruned) != 0 || live != 2 {
+		t.Fatalf("mock must protect latest durable version, got (pruned=%v, live=%d, err=%v)", pruned, live, err)
 	}
 }

@@ -880,12 +880,13 @@ func TestT4_MultiVersionEviction(t *testing.T) {
 	}
 	t.Logf("built %d versions: %v", len(ids), ids)
 
-	// Every version must have a real on-disk index artifact on the storage
-	// replicas holding this KB before rotation starts (not merely a brute-force
-	// scan), so rotation genuinely exercises LRU eviction and reload.
-	// Note: target := storageAddrs[0] is the station address in two-tier mode
-	// (station_test.go), which does not serve DataSyncService.IndexPresence —
-	// probe the actual storage replicas via storageAddrOf / storageReplicaAddrs.
+	// Pick one storage replica holding this KB and ensure EVERY version has a
+	// real on-disk index artifact on THAT replica before rotation starts, then
+	// rotate queries directly against that same replica. Using MinVersion on the
+	// direct query triggers background catch-up if this replica lagged behind a
+	// quorum fan-out, and pinning both the presence check and the rotation to the
+	// same replica guarantees every rotation query exercises real index load/evict
+	// instead of silently falling back to brute-force scan on another replica.
 	var replicaAddrs []string
 	if members := placementOf(storageDirectory(t, ctx), kbID).GetReplicaIds(); len(members) > 0 {
 		for _, memberID := range members {
@@ -894,29 +895,38 @@ func TestT4_MultiVersionEviction(t *testing.T) {
 	} else {
 		replicaAddrs = storageReplicaAddrs
 	}
-	target := storageAddrs[0]
-	for _, id := range ids {
-		awaitServable(t, ctx, target, kbID, id, indexBuildTimeout())
-		deadline := time.Now().Add(indexBuildTimeout())
-		hasArtifact := func() bool {
-			for _, replicaAddr := range replicaAddrs {
-				if replicaHasIndex(ctx, replicaAddr, kbID, id) {
-					return true
-				}
-			}
-			return false
+	if len(replicaAddrs) == 0 {
+		t.Fatalf("no storage replicas resolved for %s", kbID)
+	}
+	replicaAddr := replicaAddrs[0]
+	queryReplicaFresh := func(id int64) (*pb.QueryResponse, error) {
+		_, q, _, conn, err := dialNode(replicaAddr)
+		if err != nil {
+			return nil, err
 		}
-		for !hasArtifact() {
+		defer conn.Close()
+		v := id
+		return q.Query(asStation(ctx), &pb.QueryRequest{
+			KnowledgeBaseId: kbID,
+			VersionId:       &v,
+			MinVersion:      &v,
+			Vector:          queryVector(768),
+			TopK:            5,
+		})
+	}
+	for _, id := range ids {
+		deadline := time.Now().Add(indexBuildTimeout())
+		for !replicaHasIndex(ctx, replicaAddr, kbID, id) {
 			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for index artifact of %s v%d on any replica %v before eviction rotation", kbID, id, replicaAddrs)
+				t.Fatalf("timed out waiting for index artifact of %s v%d on %s before eviction rotation", kbID, id, replicaAddr)
 			}
-			_, _ = serveFrom(ctx, target, kbID, id)
+			_, _ = queryReplicaFresh(id)
 			time.Sleep(500 * time.Millisecond)
 		}
 	}
 
-	// Rotate: ask for each version in turn, several times around, and require every
-	// answer to keep coming back non-empty.
+	// Rotate: ask for each version in turn on the same replica, several times
+	// around, and require every answer to keep coming back non-empty.
 	rounds := 3
 	perRound := 0
 	for round := 0; round < rounds; round++ {
@@ -931,7 +941,7 @@ func TestT4_MultiVersionEviction(t *testing.T) {
 		}
 		for _, idx := range order {
 			id := ids[idx]
-			resp, err := serveFrom(ctx, target, kbID, id)
+			resp, err := queryReplicaFresh(id)
 			if err != nil {
 				t.Fatalf("round %d: query on version %d failed: %v", round+1, id, err)
 			}
