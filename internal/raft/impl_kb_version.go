@@ -16,6 +16,17 @@ func (impl *RaftNodeImpl) ProposeCreateKB(ctx context.Context, kb types.Knowledg
 	return res.Err
 }
 
+func (impl *RaftNodeImpl) ProposeUpdateKBMaxVersions(ctx context.Context, kbID string, maxVersions int) ([]int64, int, error) {
+	res, err := impl.proposeAndWait(ctx, newUpdateKBMaxVersionsCommand(kbID, maxVersions))
+	if err != nil {
+		return nil, 0, err
+	}
+	if res.Err != nil {
+		return nil, 0, res.Err
+	}
+	return res.DeletedVersionIDs, res.LiveVersionCount, nil
+}
+
 func (impl *RaftNodeImpl) ProposeMarkKBDeleting(ctx context.Context, kbID string) error {
 	res, err := impl.proposeAndWait(ctx, newMarkKBDeletingCommand(kbID))
 	if err != nil {

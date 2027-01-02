@@ -23,6 +23,7 @@ type fakeRoutesTier struct {
 	pb.UnimplementedStorageAdminServiceServer
 
 	deletedKB     string
+	updateMaxReq  *pb.UpdateKnowledgeBaseMaxVersionsRequest
 	rollbackReq   *pb.RollbackVersionRequest
 	deleteVerReq  *pb.DeleteVersionRequest
 	dirReq        *pb.GetStorageDirectoryRequest
@@ -40,6 +41,18 @@ func (f *fakeRoutesTier) DeleteKnowledgeBase(_ context.Context, req *pb.DeleteKn
 		return nil, f.rpcErr
 	}
 	return &pb.DeleteKnowledgeBaseResponse{Success: true}, nil
+}
+
+func (f *fakeRoutesTier) UpdateKnowledgeBaseMaxVersions(_ context.Context, req *pb.UpdateKnowledgeBaseMaxVersionsRequest) (*pb.UpdateKnowledgeBaseMaxVersionsResponse, error) {
+	f.updateMaxReq = req
+	if f.rpcErr != nil {
+		return nil, f.rpcErr
+	}
+	return &pb.UpdateKnowledgeBaseMaxVersionsResponse{
+		Success:          true,
+		PrunedVersionIds: []int64{1, 2},
+		LiveVersionCount: 3,
+	}, nil
 }
 
 func (f *fakeRoutesTier) RollbackVersion(_ context.Context, req *pb.RollbackVersionRequest) (*pb.RollbackVersionResponse, error) {
@@ -342,5 +355,34 @@ func TestCreateKBQuantizerJSON(t *testing.T) {
 		} else if err != nil || req.Quantizer != tc.want {
 			t.Fatalf("%s: %v, %v", tc.body, req.Quantizer, err)
 		}
+	}
+}
+
+func TestGateway_UpdateKnowledgeBaseMaxVersionsRoute(t *testing.T) {
+	tier := &fakeRoutesTier{}
+	ts := newRoutesTestServer(t, tier)
+	defer ts.Close()
+
+	req, err := http.NewRequest(http.MethodPut, ts.URL+"/api/knowledge-bases/kb-99/max-versions", strings.NewReader(`{"max_versions":7}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("PUT max-versions: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if tier.updateMaxReq == nil || tier.updateMaxReq.GetKnowledgeBaseId() != "kb-99" || tier.updateMaxReq.GetMaxVersions() != 7 {
+		t.Fatalf("forwarded request = %+v, want kb-99/7", tier.updateMaxReq)
+	}
+	var body map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if body["success"] != true || body["live_version_count"] != float64(3) {
+		t.Fatalf("unexpected response body: %v", body)
 	}
 }

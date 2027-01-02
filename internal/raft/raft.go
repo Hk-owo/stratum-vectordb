@@ -106,6 +106,11 @@ type KBWriter interface {
 	// ProposeCreateKB commits new knowledge base metadata.
 	ProposeCreateKB(ctx context.Context, kb types.KnowledgeBaseMeta) error
 
+	// ProposeUpdateKBMaxVersions updates kbID's live version cap (0 = unbounded),
+	// immediately marking any prunable excess prefix versions as Deleting, and
+	// returns the pruned version IDs plus the remaining live (non-Deleting) count.
+	ProposeUpdateKBMaxVersions(ctx context.Context, kbID string, maxVersions int) ([]int64, int, error)
+
 	// ProposeMarkKBDeleting marks kbID as KBStatusDeleting, rejecting new
 	// queries and writes against it going forward.
 	ProposeMarkKBDeleting(ctx context.Context, kbID string) error

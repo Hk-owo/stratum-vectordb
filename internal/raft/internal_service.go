@@ -154,6 +154,7 @@ func (s *InternalServiceServer) Propose(ctx context.Context, req *pb.ProposeRequ
 	return &pb.ProposeResponse{
 		VersionId:         res.VersionID,
 		DeletedVersionIds: res.DeletedVersionIDs,
+		LiveVersionCount:  int32(res.LiveVersionCount),
 		ErrorName:         stratumerrors.Name(res.Err),
 		ErrorMessage:      errorMessage(res.Err),
 	}, nil

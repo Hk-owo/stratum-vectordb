@@ -425,3 +425,46 @@ func TestLocalDataPlane_TakeoverRetriesWhatCouldNotFinish(t *testing.T) {
 		}
 	})
 }
+
+type blockingPresence struct {
+	started chan struct{}
+	release chan struct{}
+	asked   atomic.Int64
+}
+
+func (p *blockingPresence) HasVersion(context.Context, string, string, int64) (bool, error) {
+	if p.asked.Add(1) == 1 {
+		close(p.started)
+		<-p.release
+	}
+	return false, nil
+}
+
+// ConfirmVersionWrite arriving while an attempt is already in flight must prevent
+// retryTakeover from re-arming a timer after the in-flight probe returns.
+func TestLocalDataPlane_ConfirmationDuringInFlightAttemptCancelsRetry(t *testing.T) {
+	shortenTakeover(t, time.Millisecond)
+	control := &takeoverControl{}
+	presence := &blockingPresence{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	dp := newTakeoverPlane(control, presence, &stubDigest{digest: "d"}, []string{"peer-a"})
+
+	dp.WatchVersionWrite("kb-1", 7)
+	select {
+	case <-presence.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first takeover probe")
+	}
+
+	// Confirm while HasVersion is blocked in flight.
+	dp.ConfirmVersionWrite("kb-1", 7)
+	close(presence.release)
+
+	waitForNoTakeover(t, dp, "kb-1", 7)
+	time.Sleep(20 * time.Millisecond)
+	if got := presence.asked.Load(); got != 1 {
+		t.Errorf("presence asked %d times, want 1 (in-flight confirm must suppress retry)", got)
+	}
+}

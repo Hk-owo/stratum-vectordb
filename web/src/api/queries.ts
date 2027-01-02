@@ -30,6 +30,8 @@ import type {
   DiscardVersionResponse,
   RollbackVersionRequest,
   RollbackVersionResponse,
+  UpdateKnowledgeBaseMaxVersionsRequest,
+  UpdateKnowledgeBaseMaxVersionsResponse,
 } from './gen/knowledgebase'
 import type { RebuildIndexRequest, RebuildIndexResponse, WarmupVersionRequest, WarmupVersionResponse } from './gen/admin'
 import type {
@@ -138,6 +140,22 @@ export function useDeleteKnowledgeBase() {
       void qc.invalidateQueries({ queryKey: qk.knowledgeBases })
       void qc.removeQueries({ queryKey: qk.knowledgeBase(req.knowledge_base_id) })
       void qc.removeQueries({ queryKey: qk.versions(req.knowledge_base_id) })
+    },
+  })
+}
+
+export function useUpdateKnowledgeBaseMaxVersions() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (req: UpdateKnowledgeBaseMaxVersionsRequest) =>
+      api.put<UpdateKnowledgeBaseMaxVersionsResponse>(
+        kbPath(req.knowledge_base_id, '/max-versions'),
+        { max_versions: req.max_versions },
+      ),
+    onSuccess: (_resp, req) => {
+      void qc.invalidateQueries({ queryKey: qk.knowledgeBases })
+      void qc.invalidateQueries({ queryKey: qk.knowledgeBase(req.knowledge_base_id) })
+      void qc.invalidateQueries({ queryKey: qk.versions(req.knowledge_base_id) })
     },
   })
 }

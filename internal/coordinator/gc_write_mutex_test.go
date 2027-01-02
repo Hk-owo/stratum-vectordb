@@ -79,6 +79,10 @@ func (r *gcWriteRaftNode) ProposeCreateKB(_ context.Context, kb types.KnowledgeB
 	return nil
 }
 
+func (r *gcWriteRaftNode) ProposeUpdateKBMaxVersions(_ context.Context, _ string, _ int) ([]int64, int, error) {
+	return nil, 0, nil
+}
+
 func (r *gcWriteRaftNode) ProposeCreateVersion(_ context.Context, kbID string, parentVersionID int64, opts ...raft.ProposeOption) (int64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

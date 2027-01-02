@@ -100,11 +100,15 @@ message KnowledgeBaseInfo {
   KBStatus status = 9;
   QuantizerType quantizer = 10;
   reserved 11, 12;
+  // Optional upper bound on live (non-deleting) versions kept for this KB.
+  // 0 means unbounded.
+  int32 max_versions = 13;
 }
 
 service KnowledgeBaseService {
   rpc CreateKnowledgeBase(CreateKnowledgeBaseRequest) returns (CreateKnowledgeBaseResponse);
   rpc DeleteKnowledgeBase(DeleteKnowledgeBaseRequest) returns (DeleteKnowledgeBaseResponse);
+  rpc UpdateKnowledgeBaseMaxVersions(UpdateKnowledgeBaseMaxVersionsRequest) returns (UpdateKnowledgeBaseMaxVersionsResponse);
   rpc CreateVersion(CreateVersionRequest) returns (CreateVersionResponse);
   rpc ListVersions(ListVersionsRequest) returns (ListVersionsResponse);
 
@@ -169,6 +173,9 @@ message CreateKnowledgeBaseRequest {
   // Initial placement for a NEW KB only. Empty preserves the full deployment
   // policy. Changing an existing KB's members requires a migration.
   repeated int64 storage_replica_ids = 10;
+  // Optional upper bound on live (non-deleting) versions kept for this KB.
+  // 0 (or omitted) means unbounded; negative values are rejected.
+  int32 max_versions = 11;
 }
 message CreateKnowledgeBaseResponse {
   string knowledge_base_id = 1;
@@ -188,6 +195,22 @@ message DeleteKnowledgeBaseRequest {
 }
 message DeleteKnowledgeBaseResponse {
   bool success = 1; // returned immediately after marking for deletion; cleanup runs asynchronously
+}
+
+message UpdateKnowledgeBaseMaxVersionsRequest {
+  string knowledge_base_id = 1;
+  // 0 switches back to unbounded; > 0 sets the live version cap; < 0 is rejected.
+  int32 max_versions = 2;
+}
+message UpdateKnowledgeBaseMaxVersionsResponse {
+  bool success = 1;
+  // Oldest prefix versions immediately marked Deleting by this update (if any);
+  // physical cleanup runs asynchronously.
+  repeated int64 pruned_version_ids = 2;
+  // Number of live (non-deleting) versions remaining after this update.
+  // May temporarily exceed max_versions when ActiveVersionID or a migration
+  // blocks pruning.
+  int32 live_version_count = 3;
 }
 
 message CreateVersionRequest {

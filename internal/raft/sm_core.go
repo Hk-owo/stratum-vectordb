@@ -24,12 +24,18 @@ type applyResult struct {
 	ServiceRevision      uint64
 	ServiceBlockRevision uint64
 	VersionID            int64
-	// DeletedVersionIDs is set by cmdMarkVersionDeleting: every version
-	// that command marked Deleting, so the caller can report the exact
-	// impact set (for ANCESTORS that is every swept-up 前置版本).
-	// Empty for every other command.
+	// DeletedVersionIDs is set by cmdMarkVersionDeleting or automatic
+	// retention pruning: every version that command marked Deleting, so the
+	// caller can report the exact impact set and trigger asynchronous cleanup.
 	DeletedVersionIDs []int64
-	Err               error
+	// PrunedKBID identifies the KB whose versions were automatically marked
+	// Deleting during apply (for commands like cmdUpdateVersionSummary that do
+	// not carry KBID in the command payload).
+	PrunedKBID string
+	// LiveVersionCount is set by cmdUpdateKBMaxVersions: the number of
+	// remaining non-Deleting versions after the update and any pruning.
+	LiveVersionCount int
+	Err              error
 }
 
 // stateMachine holds the in-memory knowledge base and version metadata
@@ -127,16 +133,56 @@ func (sm *stateMachine) apply(ctx context.Context, cmd command, w wal.WAL, logge
 		return applyResult{Err: stratumerrors.ErrMigrationInProgress}
 	}
 
-	if res, ok := sm.applyStorage(cmd); ok {
-		return res
+	// Capture the KB eligible for post-apply retention pruning before the command
+	// mutates or removes migration/version entries.
+	pruneKB := sm.autoPruneTargetKBLocked(cmd)
+
+	var (
+		res applyResult
+		ok  bool
+	)
+	if res, ok = sm.applyStorage(cmd); !ok {
+		if res, ok = sm.applyKB(cmd); !ok {
+			if res, ok = sm.applyVersion(ctx, cmd, w, logger); !ok {
+				return applyResult{Err: fmt.Errorf("raft: unknown command type %q", cmd.Type)}
+			}
+		}
 	}
-	if res, ok := sm.applyKB(cmd); ok {
-		return res
+	if res.Err == nil && pruneKB != "" {
+		if pruned := sm.pruneExcessVersionsLocked(pruneKB); len(pruned) > 0 {
+			res.DeletedVersionIDs = pruned
+			res.PrunedKBID = pruneKB
+		}
+		if cmd.Type == cmdUpdateKBMaxVersions {
+			res.LiveVersionCount = sm.countLiveVersionsLocked(pruneKB)
+		}
 	}
-	if res, ok := sm.applyVersion(ctx, cmd, w, logger); ok {
-		return res
+	return res
+}
+
+// autoPruneTargetKBLocked returns the KB whose version-cap retention should be
+// re-evaluated after cmd succeeds. Centralising this at the single apply exit
+// ensures every state transition that can clear a pruning blocker (durable data,
+// active-version switch, cap change, discard, metadata removal, or migration
+// end) converges automatically. Caller holds sm.mu.
+func (sm *stateMachine) autoPruneTargetKBLocked(cmd command) string {
+	switch cmd.Type {
+	case cmdUpdateKBMaxVersions, cmdRollback, cmdDiscardVersion, cmdRemoveVersionMeta:
+		return cmd.KBID
+	case cmdMarkVersionFailedPermanent:
+		if cmd.LegacyFailureSide != legacyFailureSideIndex {
+			return cmd.KBID
+		}
+	case cmdUpdateVersionSummary, cmdMarkDataDurable:
+		if v, ok := sm.versions[cmd.VersionID]; ok {
+			return v.KBID
+		}
+	case cmdActivateKBMigration, cmdCancelKBMigration:
+		if m, ok := sm.directory.Migrations[cmd.OperationID]; ok {
+			return m.Request.KBID
+		}
 	}
-	return applyResult{Err: fmt.Errorf("raft: unknown command type %q", cmd.Type)}
+	return ""
 }
 
 // snapshotState is the gob-serializable form of the full state machine,

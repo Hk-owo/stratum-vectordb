@@ -48,7 +48,7 @@ func (sm *stateMachine) recordDeletion(kbID string, versionID int64) {
 func (sm *stateMachine) applyKB(cmd command) (applyResult, bool) {
 	switch cmd.Type {
 	case cmdCreateKB:
-		if cmd.KB == nil || cmd.KB.KBID == "" {
+		if cmd.KB == nil || cmd.KB.KBID == "" || cmd.KB.MaxVersions < 0 {
 			return applyResult{Err: stratumerrors.ErrInvalidArgument}, true
 		}
 		kb := *cmd.KB
@@ -88,6 +88,21 @@ func (sm *stateMachine) applyKB(cmd command) (applyResult, bool) {
 			}
 		}
 		sm.kbs[kb.KBID] = kb
+		return applyResult{}, true
+
+	case cmdUpdateKBMaxVersions:
+		if cmd.KBID == "" || cmd.MaxVersions < 0 {
+			return applyResult{Err: stratumerrors.ErrInvalidArgument}, true
+		}
+		kb, ok := sm.kbs[cmd.KBID]
+		if !ok {
+			return applyResult{Err: stratumerrors.ErrKnowledgeBaseNotFound}, true
+		}
+		if kb.Status != types.KBStatusActive {
+			return applyResult{Err: stratumerrors.ErrKnowledgeBaseDeleted}, true
+		}
+		kb.MaxVersions = cmd.MaxVersions
+		sm.kbs[cmd.KBID] = kb
 		return applyResult{}, true
 
 	case cmdMarkKBDeleting:

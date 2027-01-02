@@ -240,6 +240,9 @@ type KnowledgeBaseMeta struct {
 	EmbedConfig     EmbedConfig
 	ActiveVersionID int64
 	Status          KBStatus
+	// MaxVersions caps the number of live (non-Deleting) versions kept for this KB.
+	// 0 means unbounded (default).
+	MaxVersions int `json:"max_versions,omitempty"`
 }
 
 // Chunking returns the splitter input this knowledge base's versions must be

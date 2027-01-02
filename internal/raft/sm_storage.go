@@ -136,10 +136,7 @@ func (sm *stateMachine) applyMigration(c command) error {
 			}
 			manifest = read
 		}
-		if err := sm.directory.ActivateMigration(c.OperationID, *c.Activation, manifest); err != nil {
-			return err
-		}
-		return nil
+		return sm.directory.ActivateMigration(c.OperationID, *c.Activation, manifest)
 	case cmdRecordKBMigrationStage:
 		if c.StageReceipt == nil {
 			return serrors.ErrInvalidArgument

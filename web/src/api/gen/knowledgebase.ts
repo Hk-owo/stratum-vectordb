@@ -175,6 +175,11 @@ export interface KnowledgeBaseInfo {
   active_version_id: string;
   status: KBStatus;
   quantizer: QuantizerType;
+  /**
+   * Optional upper bound on live (non-deleting) versions kept for this KB.
+   * 0 means unbounded.
+   */
+  max_versions: number;
 }
 
 export interface GetStorageDegradationRequest {
@@ -215,6 +220,11 @@ export interface CreateKnowledgeBaseRequest {
    * policy. Changing an existing KB's members requires a migration.
    */
   storage_replica_ids: string[];
+  /**
+   * Optional upper bound on live (non-deleting) versions kept for this KB.
+   * 0 (or omitted) means unbounded; negative values are rejected.
+   */
+  max_versions: number;
 }
 
 export interface CreateKnowledgeBaseResponse {
@@ -239,6 +249,27 @@ export interface DeleteKnowledgeBaseRequest {
 export interface DeleteKnowledgeBaseResponse {
   /** returned immediately after marking for deletion; cleanup runs asynchronously */
   success: boolean;
+}
+
+export interface UpdateKnowledgeBaseMaxVersionsRequest {
+  knowledge_base_id: string;
+  /** 0 switches back to unbounded; > 0 sets the live version cap; < 0 is rejected. */
+  max_versions: number;
+}
+
+export interface UpdateKnowledgeBaseMaxVersionsResponse {
+  success: boolean;
+  /**
+   * Oldest prefix versions immediately marked Deleting by this update (if any);
+   * physical cleanup runs asynchronously.
+   */
+  pruned_version_ids: string[];
+  /**
+   * Number of live (non-deleting) versions remaining after this update.
+   * May temporarily exceed max_versions when ActiveVersionID or a migration
+   * blocks pruning.
+   */
+  live_version_count: number;
 }
 
 export interface CreateVersionRequest {
@@ -385,6 +416,9 @@ export interface GetKnowledgeBaseResponse {
 export interface KnowledgeBaseService {
   CreateKnowledgeBase(request: CreateKnowledgeBaseRequest): Promise<CreateKnowledgeBaseResponse>;
   DeleteKnowledgeBase(request: DeleteKnowledgeBaseRequest): Promise<DeleteKnowledgeBaseResponse>;
+  UpdateKnowledgeBaseMaxVersions(
+    request: UpdateKnowledgeBaseMaxVersionsRequest,
+  ): Promise<UpdateKnowledgeBaseMaxVersionsResponse>;
   CreateVersion(request: CreateVersionRequest): Promise<CreateVersionResponse>;
   ListVersions(request: ListVersionsRequest): Promise<ListVersionsResponse>;
   /**

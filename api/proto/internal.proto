@@ -198,6 +198,9 @@ message ProposeResponse {
   // leader_id is set when the receiving node is not the leader, telling the
   // caller who to ask instead of forwarding the proposal onwards.
   int64 leader_id = 5;
+  // live_version_count is set by UpdateKBMaxVersions: remaining non-deleting
+  // versions after the update and any immediate prefix pruning.
+  int32 live_version_count = 6;
 }
 
 message StorageServiceBlock { string operation_id = 1; uint64 revision = 2; bool revoked = 3; }

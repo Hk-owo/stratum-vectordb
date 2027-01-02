@@ -292,6 +292,7 @@ func bootstrapNode() *nodeBoot {
 			raft.WithOnVersionCreated(applyGate.handleCreated),
 			raft.WithOnVersionFailedPermanent(applyGate.handleFailed),
 			raft.WithOnVersionCommittedAsLeader(applyGate.handleCommittedAsLeader),
+			raft.WithOnVersionsMarkedDeleting(applyGate.handleVersionsMarkedDeleting),
 		)
 		if err != nil {
 			_ = peerPool.Close()

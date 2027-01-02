@@ -440,6 +440,9 @@ func (r *reconcileRaftNode) ProposeMarkVersionFailedPermanent(_ context.Context,
 func (r *reconcileRaftNode) ProposeCreateKB(_ context.Context, kb types.KnowledgeBaseMeta) error {
 	return nil
 }
+func (r *reconcileRaftNode) ProposeUpdateKBMaxVersions(_ context.Context, _ string, _ int) ([]int64, int, error) {
+	return nil, 0, nil
+}
 func (r *reconcileRaftNode) ProposeMarkKBDeleting(_ context.Context, kbID string) error { return nil }
 func (r *reconcileRaftNode) ProposeMarkKBDeleteFailed(_ context.Context, kbID string) error {
 	return nil

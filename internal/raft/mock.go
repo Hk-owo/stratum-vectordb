@@ -78,7 +78,7 @@ func (r *MockRaftNode) ProposeCreateKB(_ context.Context, kb types.KnowledgeBase
 }
 
 func (r *MockRaftNode) createKBLocked(kb types.KnowledgeBaseMeta, placement *storage.Placement) error {
-	if kb.KBID == "" {
+	if kb.KBID == "" || kb.MaxVersions < 0 {
 		return stratumerrors.ErrInvalidArgument
 	}
 	if _, deleted := r.directory.Tombstones[kb.KBID]; deleted {
@@ -104,6 +104,108 @@ func (r *MockRaftNode) createKBLocked(kb types.KnowledgeBaseMeta, placement *sto
 	}
 	r.kbs[kb.KBID] = kb
 	return nil
+}
+
+func (r *MockRaftNode) ProposeUpdateKBMaxVersions(_ context.Context, kbID string, maxVersions int) ([]int64, int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if kbID == "" || maxVersions < 0 {
+		return nil, 0, stratumerrors.ErrInvalidArgument
+	}
+	kb, ok := r.kbs[kbID]
+	if !ok {
+		return nil, 0, stratumerrors.ErrKnowledgeBaseNotFound
+	}
+	if kb.Status != types.KBStatusActive {
+		return nil, 0, stratumerrors.ErrKnowledgeBaseDeleted
+	}
+	kb.MaxVersions = maxVersions
+	r.kbs[kbID] = kb
+	pruned := r.pruneExcessVersionsLocked(kbID)
+	return pruned, r.countLiveVersionsLocked(kbID), nil
+}
+
+func (r *MockRaftNode) liveVersionsLocked(kbID string) []int64 {
+	ids := r.versionsByKB[kbID]
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if v, ok := r.versions[id]; ok && !v.Deleting {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (r *MockRaftNode) countLiveVersionsLocked(kbID string) int {
+	count := 0
+	for _, id := range r.versionsByKB[kbID] {
+		if v, ok := r.versions[id]; ok && !v.Deleting {
+			count++
+		}
+	}
+	return count
+}
+
+func (r *MockRaftNode) pruneExcessVersionsLocked(kbID string) []int64 {
+	kb, ok := r.kbs[kbID]
+	if !ok || kb.Status != types.KBStatusActive || kb.MaxVersions <= 0 {
+		return nil
+	}
+	if _, active := r.directory.ActiveMigration(kbID); active {
+		return nil
+	}
+	live := r.liveVersionsLocked(kbID)
+	excess := len(live) - kb.MaxVersions
+	if excess <= 0 {
+		return nil
+	}
+	var latestDurableID int64
+	for i := len(live) - 1; i >= 0; i-- {
+		if r.versions[live[i]].DataStatus == types.DataStatusDurable {
+			latestDurableID = live[i]
+			break
+		}
+	}
+	pruned := make([]int64, 0, excess)
+	for i := 0; i < excess; i++ {
+		id := live[i]
+		v := r.versions[id]
+		if kb.ActiveVersionID == id || id == latestDurableID || deleteBlockedByPending(v) || r.hasPendingChildLocked(kbID, id) {
+			break
+		}
+		pruned = append(pruned, id)
+	}
+	if len(pruned) == 0 {
+		return nil
+	}
+	prunedSet := make(map[int64]struct{}, len(pruned))
+	for _, id := range pruned {
+		prunedSet[id] = struct{}{}
+		v := r.versions[id]
+		v.Deleting = true
+		r.versions[id] = v
+	}
+	for _, id := range live[len(pruned):] {
+		survivor := r.versions[id]
+		if _, parentPruned := prunedSet[survivor.ParentVersionID]; parentPruned {
+			survivor.ParentVersionID = 0
+			r.versions[id] = survivor
+		}
+	}
+	return pruned
+}
+
+func (r *MockRaftNode) hasPendingChildLocked(kbID string, parentID int64) bool {
+	for _, id := range r.versionsByKB[kbID] {
+		v, ok := r.versions[id]
+		if !ok || v.Deleting {
+			continue
+		}
+		if v.ParentVersionID == parentID && deleteBlockedByPending(v) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *MockRaftNode) ProposeMarkKBDeleting(_ context.Context, kbID string) error {
@@ -168,7 +270,8 @@ func (r *MockRaftNode) ProposeCreateVersion(ctx context.Context, kbID string, pa
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if _, ok := r.kbs[kbID]; !ok {
+	kb, ok := r.kbs[kbID]
+	if !ok {
 		return 0, stratumerrors.ErrKnowledgeBaseNotFound
 	}
 
@@ -184,6 +287,12 @@ func (r *MockRaftNode) ProposeCreateVersion(ctx context.Context, kbID string, pa
 
 	if _, active := r.directory.ActiveMigration(kbID); active {
 		return 0, stratumerrors.ErrMigrationInProgress
+	}
+	if kb.MaxVersions > 0 {
+		if liveCount := r.countLiveVersionsLocked(kbID); liveCount > kb.MaxVersions {
+			return 0, fmt.Errorf("kb %s has %d live versions exceeding max_versions %d (active_version=%d): %w",
+				kbID, liveCount, kb.MaxVersions, kb.ActiveVersionID, stratumerrors.ErrVersionLimitExceeded)
+		}
 	}
 
 	// parentVersionID == 0 is treated as "no parent" (initial version of a
@@ -266,6 +375,7 @@ func (r *MockRaftNode) ProposeMarkVersionFailedPermanent(_ context.Context, kbID
 	v.FailureReason = reason
 	v.FailureCount = count
 	r.versions[versionID] = v
+	r.pruneExcessVersionsLocked(kbID)
 	return nil
 }
 
@@ -282,6 +392,7 @@ func (r *MockRaftNode) ProposeMarkVersionDataDurable(_ context.Context, versionI
 	if v.DataStatus == types.DataStatusPending {
 		v.DataStatus = types.DataStatusDurable
 		r.versions[versionID] = v
+		r.pruneExcessVersionsLocked(v.KBID)
 	}
 	return nil
 }
@@ -299,6 +410,7 @@ func (r *MockRaftNode) ProposeUpdateVersionSummary(_ context.Context, versionID 
 	}
 	v.DocIDSetHash = docIDSetHash
 	r.versions[versionID] = v
+	r.pruneExcessVersionsLocked(v.KBID)
 	return nil
 }
 
@@ -326,6 +438,7 @@ func (r *MockRaftNode) ProposeRollback(_ context.Context, kbID string, targetVer
 	}
 	kb.ActiveVersionID = targetVersionID
 	r.kbs[kbID] = kb
+	r.pruneExcessVersionsLocked(kbID)
 	return nil
 }
 
@@ -580,6 +693,7 @@ func (r *MockRaftNode) ProposeDiscardVersion(_ context.Context, kbID string, ver
 			delete(r.versionsByRequest, key)
 		}
 	}
+	r.pruneExcessVersionsLocked(kbID)
 	return nil
 }
 

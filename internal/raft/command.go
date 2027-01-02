@@ -33,6 +33,7 @@ const (
 	cmdRegisterStorageNodes         commandType = "RegisterStorageNodes"
 	cmdAssignKBPlacement            commandType = "AssignKBPlacement"
 	cmdCreateKB                     commandType = "CreateKB"
+	cmdUpdateKBMaxVersions          commandType = "UpdateKBMaxVersions"
 	cmdMarkKBDeleting               commandType = "MarkKBDeleting"
 	cmdMarkKBDeleteFailed           commandType = "MarkKBDeleteFailed"
 	cmdRemoveKBMeta                 commandType = "RemoveKBMeta"
@@ -82,6 +83,9 @@ type command struct {
 
 	// cmdCreateKB
 	KB *types.KnowledgeBaseMeta `json:"kb,omitempty"`
+
+	// cmdUpdateKBMaxVersions
+	MaxVersions int `json:"max_versions,omitempty"`
 
 	// cmdMarkKBDeleting / cmdMarkKBDeleteFailed / cmdRemoveKBMeta /
 	// cmdCreateVersion / cmdRollback / cmdMarkVersionDeleting /
@@ -156,6 +160,10 @@ func decodeCommand(data []byte) (command, error) {
 
 func newCreateKBCommand(kb types.KnowledgeBaseMeta) command {
 	return command{Type: cmdCreateKB, KB: &kb}
+}
+
+func newUpdateKBMaxVersionsCommand(kbID string, maxVersions int) command {
+	return command{Type: cmdUpdateKBMaxVersions, KBID: kbID, MaxVersions: maxVersions}
 }
 
 func newMarkKBDeletingCommand(kbID string) command {

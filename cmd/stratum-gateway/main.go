@@ -255,6 +255,13 @@ func (g *gateway) registerRoutes(mux *http.ServeMux) {
 		}
 		writeJSON(w, resp)
 	})
+	mux.HandleFunc("PUT /api/knowledge-bases/{id}/max-versions", handleWithID(
+		func() *pb.UpdateKnowledgeBaseMaxVersionsRequest { return &pb.UpdateKnowledgeBaseMaxVersionsRequest{} },
+		func(r *pb.UpdateKnowledgeBaseMaxVersionsRequest, id string) { r.KnowledgeBaseId = id },
+		func(ctx context.Context, r *pb.UpdateKnowledgeBaseMaxVersionsRequest) (*pb.UpdateKnowledgeBaseMaxVersionsResponse, error) {
+			return g.kb.UpdateKnowledgeBaseMaxVersions(ctx, r)
+		},
+	))
 	mux.HandleFunc("GET /api/knowledge-bases/{id}/versions", func(w http.ResponseWriter, r *http.Request) {
 		resp, err := g.kb.ListVersions(r.Context(), &pb.ListVersionsRequest{KnowledgeBaseId: r.PathValue("id")})
 		if err != nil {
