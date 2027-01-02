@@ -31,6 +31,16 @@ type IndexManagerConfig struct {
 	// Zero means DefaultBruteForceMaxChunks.
 	BruteForceMaxChunks int
 
+	// Base+Delta serving and lazy checkpoint materialization thresholds.
+	// Zero takes the Default* constants; DeltaSearchMaxChunks < 0 disables
+	// Base+Delta serving and restores immediate build scheduling on every version.
+	DeltaSearchMaxChunks      int
+	DeltaSearchMaxDeadRatio   float64
+	DeltaSearchMaxVersionSpan int
+	MaterializeMinDeltaChunks int
+	MaterializeMaxDeadRatio   float64
+	MaterializeMaxVersionSpan int
+
 	// LoadWaitTimeout bounds how long a Search call blocks waiting for a
 	// concurrent load of the same version to finish.
 	LoadWaitTimeout time.Duration
@@ -438,6 +448,10 @@ type IndexManagerImpl struct {
 	// traffic alone. Dropped with the version
 	// or KB, like the access record. Guarded by mu.
 	builtGraphFree map[indexKey]bool
+
+	// deltaCache caches immutable (baseVersion -> targetVersion) chunk diffs for
+	// Base+Delta serving. Guarded by mu.
+	deltaCache map[deltaCacheKey]deltaCacheEntry
 
 	// startedAt is when this process constructed the manager. A version this
 	// process has neither queried nor built has no access record at all, so it

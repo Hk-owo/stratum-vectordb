@@ -1,0 +1,363 @@
+package index
+
+import (
+	"context"
+	"errors"
+	"math"
+	"sort"
+
+	"go.uber.org/zap"
+
+	stratumerrors "stratum/internal/errors"
+	"stratum/internal/types"
+)
+
+const (
+	// DefaultDeltaSearchMaxChunks is the upper bound on new chunks (relative to a
+	// local materialized ancestor base index) that TrySearch will serve by merging
+	// base ANN results with an exact scan of the delta chunks.
+	DefaultDeltaSearchMaxChunks = 2000
+
+	// DefaultDeltaSearchMaxDeadRatio is the upper bound on the fraction of base
+	// chunks deleted in the target version for Base+Delta serving.
+	DefaultDeltaSearchMaxDeadRatio = 0.25
+
+	// DefaultDeltaSearchMaxVersionSpan bounds how many generations back
+	// TrySearch walks along the linear version chain to find a base index.
+	DefaultDeltaSearchMaxVersionSpan = 32
+
+	// DefaultMaterializeMinDeltaChunks is the delta-chunk threshold at which a
+	// Base+Delta-served version triggers an asynchronous checkpoint index build.
+	DefaultMaterializeMinDeltaChunks = 500
+
+	// DefaultMaterializeMaxDeadRatio is the deleted-chunk ratio at which a
+	// Base+Delta-served version triggers an asynchronous checkpoint index build.
+	DefaultMaterializeMaxDeadRatio = 0.15
+
+	// DefaultMaterializeMaxVersionSpan is the version-hop span at which a
+	// Base+Delta-served version triggers an asynchronous checkpoint index build.
+	DefaultMaterializeMaxVersionSpan = 16
+
+	defaultDeltaCacheCapacity = 256
+)
+
+type deltaCacheKey struct {
+	kbID            string
+	baseVersionID   int64
+	targetVersionID int64
+}
+
+type deltaCacheEntry struct {
+	deltaChunkIDs []string
+	deadCount     int
+	baseTotal     int
+	targetTotal   int
+}
+
+func (im *IndexManagerImpl) deltaSearchEnabled() bool {
+	return im.cfg.DeltaSearchMaxChunks >= 0
+}
+
+func (im *IndexManagerImpl) deltaSearchMaxChunks() int {
+	if im.cfg.DeltaSearchMaxChunks > 0 {
+		return im.cfg.DeltaSearchMaxChunks
+	}
+	return DefaultDeltaSearchMaxChunks
+}
+
+func (im *IndexManagerImpl) deltaSearchMaxDeadRatio() float64 {
+	if im.cfg.DeltaSearchMaxDeadRatio > 0 {
+		return im.cfg.DeltaSearchMaxDeadRatio
+	}
+	return DefaultDeltaSearchMaxDeadRatio
+}
+
+func (im *IndexManagerImpl) deltaSearchMaxVersionSpan() int {
+	if im.cfg.DeltaSearchMaxVersionSpan > 0 {
+		return im.cfg.DeltaSearchMaxVersionSpan
+	}
+	return DefaultDeltaSearchMaxVersionSpan
+}
+
+func (im *IndexManagerImpl) materializeMinDeltaChunks() int {
+	if im.cfg.MaterializeMinDeltaChunks > 0 {
+		return im.cfg.MaterializeMinDeltaChunks
+	}
+	return DefaultMaterializeMinDeltaChunks
+}
+
+func (im *IndexManagerImpl) materializeMaxDeadRatio() float64 {
+	if im.cfg.MaterializeMaxDeadRatio > 0 {
+		return im.cfg.MaterializeMaxDeadRatio
+	}
+	return DefaultMaterializeMaxDeadRatio
+}
+
+func (im *IndexManagerImpl) materializeMaxVersionSpan() int {
+	if im.cfg.MaterializeMaxVersionSpan > 0 {
+		return im.cfg.MaterializeMaxVersionSpan
+	}
+	return DefaultMaterializeMaxVersionSpan
+}
+
+func (im *IndexManagerImpl) getDeltaCache(key deltaCacheKey) (deltaCacheEntry, bool) {
+	im.mu.Lock()
+	defer im.mu.Unlock()
+	if im.deltaCache == nil {
+		return deltaCacheEntry{}, false
+	}
+	entry, ok := im.deltaCache[key]
+	return entry, ok
+}
+
+func (im *IndexManagerImpl) putDeltaCache(key deltaCacheKey, entry deltaCacheEntry) {
+	im.mu.Lock()
+	defer im.mu.Unlock()
+	if im.deletedKBs[key.kbID] || im.deletedVersions[indexKey{key.kbID, key.baseVersionID}] || im.deletedVersions[indexKey{key.kbID, key.targetVersionID}] {
+		return
+	}
+	if im.deltaCache == nil {
+		im.deltaCache = make(map[deltaCacheKey]deltaCacheEntry)
+	}
+	if len(im.deltaCache) >= defaultDeltaCacheCapacity {
+		for k := range im.deltaCache {
+			delete(im.deltaCache, k)
+			if len(im.deltaCache) < defaultDeltaCacheCapacity {
+				break
+			}
+		}
+	}
+	im.deltaCache[key] = entry
+}
+
+func (im *IndexManagerImpl) invalidateDeltaCacheVersionLocked(kbID string, versionID int64) {
+	for k := range im.deltaCache {
+		if k.kbID == kbID && (k.baseVersionID == versionID || k.targetVersionID == versionID) {
+			delete(im.deltaCache, k)
+		}
+	}
+}
+
+func (im *IndexManagerImpl) invalidateDeltaCacheKBLocked(kbID string) {
+	for k := range im.deltaCache {
+		if k.kbID == kbID {
+			delete(im.deltaCache, k)
+		}
+	}
+}
+
+// findDeltaBase walks up versionID's linear ancestor chain (up to maxHops) to
+// find the nearest ancestor that already has a usable local index (in memory or
+// on disk) and is neither deleted, in maintenance, nor currently loading.
+func (im *IndexManagerImpl) findDeltaBase(ctx context.Context, kbID string, versionID int64, maxHops int) (baseID int64, hops int, inMem bool, ok bool) {
+	if im.versionParent == nil || maxHops <= 0 {
+		return 0, 0, false, false
+	}
+	cur := versionID
+	for hops = 1; hops <= maxHops; hops++ {
+		if ctx.Err() != nil {
+			return 0, 0, false, false
+		}
+		parent, err := im.versionParent(ctx, kbID, cur)
+		if err != nil || parent <= 0 || parent == cur {
+			return 0, 0, false, false
+		}
+		key := indexKey{kbID, parent}
+		im.mu.Lock()
+		unavailable := im.deletedKBs[kbID] || im.deletedVersions[key] || im.maintenance[key] || im.loading[key]
+		_, loaded := im.loaded[key]
+		im.mu.Unlock()
+		if !unavailable {
+			if loaded {
+				return parent, hops, true, true
+			}
+			if im.cfg.IndexDataDir != "" && fileExists(im.indexPath(kbID, parent)) && fileExists(im.sidecarPath(kbID, parent)) {
+				return parent, hops, false, true
+			}
+		}
+		cur = parent
+	}
+	return 0, 0, false, false
+}
+
+func (im *IndexManagerImpl) computeOrLoadDelta(ctx context.Context, kbID string, baseVersionID, targetVersionID int64) (deltaCacheEntry, bool, error) {
+	cacheKey := deltaCacheKey{kbID: kbID, baseVersionID: baseVersionID, targetVersionID: targetVersionID}
+	if cached, ok := im.getDeltaCache(cacheKey); ok {
+		return cached, true, nil
+	}
+	targetChunks, err := im.listChunkIDs(ctx, kbID, targetVersionID)
+	if err != nil {
+		return deltaCacheEntry{}, false, err
+	}
+	if len(targetChunks) == 0 {
+		return deltaCacheEntry{}, false, nil
+	}
+	baseChunks, err := im.listChunkIDs(ctx, kbID, baseVersionID)
+	if err != nil {
+		return deltaCacheEntry{}, false, err
+	}
+	if len(baseChunks) == 0 {
+		return deltaCacheEntry{}, false, nil
+	}
+
+	baseSet := make(map[string]struct{}, len(baseChunks))
+	for _, id := range baseChunks {
+		baseSet[id] = struct{}{}
+	}
+	targetSet := make(map[string]struct{}, len(targetChunks))
+	delta := make([]string, 0)
+	for _, id := range targetChunks {
+		targetSet[id] = struct{}{}
+		if _, inBase := baseSet[id]; !inBase {
+			delta = append(delta, id)
+		}
+	}
+	deadCount := 0
+	for _, id := range baseChunks {
+		if _, inTarget := targetSet[id]; !inTarget {
+			deadCount++
+		}
+	}
+
+	entry := deltaCacheEntry{
+		deltaChunkIDs: delta,
+		deadCount:     deadCount,
+		baseTotal:     len(baseChunks),
+		targetTotal:   len(targetChunks),
+	}
+	im.putDeltaCache(cacheKey, entry)
+	return entry, true, nil
+}
+
+// tryBaseDeltaSearch answers a query for an unmaterialized version by searching
+// the nearest local ancestor index (base) with oversampling for deleted chunks
+// and merging exact scan results over the newly added delta chunks.
+//
+// It returns (results, answered, shouldWarm, err):
+//   - answered=true, shouldWarm=false: served within checkpoint thresholds;
+//     caller should NOT trigger a background index build.
+//   - answered=true, shouldWarm=true: served immediately without ErrVersionPending,
+//     but thresholds were reached so caller should asynchronously materialize a
+//     new checkpoint index for versionID.
+//   - answered=false: no usable base or delta exceeded DeltaSearchMaxChunks /
+//     DeltaSearchMaxDeadRatio; caller falls back to brute-force or pending build.
+func (im *IndexManagerImpl) tryBaseDeltaSearch(
+	ctx context.Context, kbID string, versionID int64, vector []float32, topK int,
+) ([]types.SearchResult, bool, bool, error) {
+	if !im.deltaSearchEnabled() || im.vectorIndexClient == nil || im.listDocIDs == nil || im.listChunkIDsByDocs == nil || im.readChunkVector == nil {
+		return nil, false, true, nil
+	}
+
+	im.mu.Lock()
+	deleted := im.deletedKBs[kbID] || im.deletedVersions[indexKey{kbID, versionID}]
+	im.mu.Unlock()
+	if deleted {
+		return nil, true, false, stratumerrors.ErrIndexNotReady
+	}
+
+	baseID, hops, inMem, found := im.findDeltaBase(ctx, kbID, versionID, im.deltaSearchMaxVersionSpan())
+	if !found {
+		return nil, false, true, nil
+	}
+
+	entry, ok, err := im.computeOrLoadDelta(ctx, kbID, baseID, versionID)
+	if err != nil || !ok {
+		return nil, false, true, nil
+	}
+
+	deadRatio := float64(entry.deadCount) / float64(max(entry.baseTotal, 1))
+	if len(entry.deltaChunkIDs) > im.deltaSearchMaxChunks() || deadRatio > im.deltaSearchMaxDeadRatio() {
+		return nil, false, true, nil
+	}
+
+	if !inMem {
+		if loadErr := im.loadFromDisk(ctx, kbID, baseID); loadErr != nil {
+			return nil, false, true, nil
+		}
+	}
+
+	baseTopK := topK
+	if entry.deadCount > 0 {
+		surviving := 1.0 - deadRatio
+		if surviving < 0.25 {
+			surviving = 0.25
+		}
+		oversampled := int(math.Ceil(float64(topK)/surviving)) + min(entry.deadCount, topK)
+		if oversampled > baseTopK {
+			baseTopK = oversampled
+		}
+		maxCap := max(topK*4, 1000)
+		if baseTopK > maxCap {
+			baseTopK = maxCap
+		}
+	}
+
+	baseSearch, err := im.searchLoaded(ctx, indexKey{kbID, baseID}, vector, baseTopK)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, true, false, ctx.Err()
+		}
+		return nil, false, true, nil
+	}
+
+	var deltaResults []types.SearchResult
+	if len(entry.deltaChunkIDs) > 0 {
+		deltaResults, err = im.bruteForceSearch(ctx, kbID, versionID, entry.deltaChunkIDs, vector, topK)
+		if err != nil {
+			if errors.Is(err, stratumerrors.ErrIndexNotReady) || ctx.Err() != nil {
+				return nil, true, false, err
+			}
+			return nil, false, true, nil
+		}
+	}
+
+	merged := mergeSearchResults(baseSearch.results, deltaResults, baseTopK)
+	shouldWarm := len(entry.deltaChunkIDs) >= im.materializeMinDeltaChunks() ||
+		deadRatio >= im.materializeMaxDeadRatio() ||
+		hops >= im.materializeMaxVersionSpan()
+
+	im.loggerOrNop().Debug("index: served via base+delta search",
+		zap.String("kb_id", kbID),
+		zap.Int64("version_id", versionID),
+		zap.Int64("base_version_id", baseID),
+		zap.Int("version_hops", hops),
+		zap.Int("delta_chunks", len(entry.deltaChunkIDs)),
+		zap.Int("dead_chunks", entry.deadCount),
+		zap.Bool("should_warm", shouldWarm))
+
+	return merged, true, shouldWarm, nil
+}
+
+func mergeSearchResults(baseResults, deltaResults []types.SearchResult, limit int) []types.SearchResult {
+	if len(deltaResults) == 0 {
+		if limit > 0 && len(baseResults) > limit {
+			return baseResults[:limit]
+		}
+		return baseResults
+	}
+	byID := make(map[string]float32, len(baseResults)+len(deltaResults))
+	for _, r := range baseResults {
+		if prev, exists := byID[r.ChunkID]; !exists || r.Score > prev {
+			byID[r.ChunkID] = r.Score
+		}
+	}
+	for _, r := range deltaResults {
+		if prev, exists := byID[r.ChunkID]; !exists || r.Score > prev {
+			byID[r.ChunkID] = r.Score
+		}
+	}
+	out := make([]types.SearchResult, 0, len(byID))
+	for id, score := range byID {
+		out = append(out, types.SearchResult{ChunkID: id, Score: score})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].ChunkID < out[j].ChunkID
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}

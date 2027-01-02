@@ -430,8 +430,15 @@ type appConfig struct {
 	DeletedVersionRetryInterval time.Duration
 	TombstoneGrace              time.Duration
 
-	// index_manager.*: build-side timing and the brute-force fallback size.
+	// index_manager.*: build-side timing, brute-force fallback, and Base+Delta
+	// lazy checkpoint thresholds.
 	IndexBruteForceMaxChunks       int
+	IndexDeltaSearchMaxChunks      int
+	IndexDeltaSearchMaxDeadRatio   float64
+	IndexDeltaSearchMaxVersionSpan int
+	IndexMaterializeMinDeltaChunks int
+	IndexMaterializeMaxDeadRatio   float64
+	IndexMaterializeMaxVersionSpan int
 	IndexBuildAbandonSweepInterval time.Duration
 	IndexBuildRetryTimeout         time.Duration
 	IndexBuildRetryInterval        time.Duration
@@ -689,6 +696,15 @@ type fileConfig struct {
 		// unbuilt version is answered by scanning instead of building (§8.6b).
 		// <= 0 takes the IndexManager's default (50 000).
 		BruteForceMaxChunks int `yaml:"brute_force_max_chunks"`
+		// Base+Delta serving and lazy checkpoint materialization thresholds.
+		// 0 takes the IndexManager defaults; delta_search_max_chunks < 0 disables
+		// Base+Delta serving and restores eager per-version build scheduling.
+		DeltaSearchMaxChunks      int     `yaml:"delta_search_max_chunks"`
+		DeltaSearchMaxDeadRatio   float64 `yaml:"delta_search_max_dead_ratio"`
+		DeltaSearchMaxVersionSpan int     `yaml:"delta_search_max_version_span"`
+		MaterializeMinDeltaChunks int     `yaml:"materialize_min_delta_chunks"`
+		MaterializeMaxDeadRatio   float64 `yaml:"materialize_max_dead_ratio"`
+		MaterializeMaxVersionSpan int     `yaml:"materialize_max_version_span"`
 		// BuildAbandonSweepIntervalMS is how often the abandoned-artifact sweeper
 		// looks (<= 0 takes 5 minutes).
 		BuildAbandonSweepIntervalMS int `yaml:"build_abandon_sweep_interval_ms"`
@@ -1113,6 +1129,16 @@ func loadConfig(path string) (appConfig, error) {
 	applyMS(&cfg.TombstoneGrace, fc.Reconcile.TombstoneGraceMS)
 
 	applyInt(&cfg.IndexBruteForceMaxChunks, fc.IndexManager.BruteForceMaxChunks)
+	applyInt(&cfg.IndexDeltaSearchMaxChunks, fc.IndexManager.DeltaSearchMaxChunks)
+	if fc.IndexManager.DeltaSearchMaxDeadRatio != 0 {
+		cfg.IndexDeltaSearchMaxDeadRatio = fc.IndexManager.DeltaSearchMaxDeadRatio
+	}
+	applyInt(&cfg.IndexDeltaSearchMaxVersionSpan, fc.IndexManager.DeltaSearchMaxVersionSpan)
+	applyInt(&cfg.IndexMaterializeMinDeltaChunks, fc.IndexManager.MaterializeMinDeltaChunks)
+	if fc.IndexManager.MaterializeMaxDeadRatio != 0 {
+		cfg.IndexMaterializeMaxDeadRatio = fc.IndexManager.MaterializeMaxDeadRatio
+	}
+	applyInt(&cfg.IndexMaterializeMaxVersionSpan, fc.IndexManager.MaterializeMaxVersionSpan)
 	applyMS(&cfg.IndexBuildAbandonSweepInterval, fc.IndexManager.BuildAbandonSweepIntervalMS)
 	applyMS(&cfg.IndexBuildRetryTimeout, fc.IndexManager.BuildRetryTimeoutMS)
 	applyMS(&cfg.IndexBuildRetryInterval, fc.IndexManager.BuildRetryIntervalMS)

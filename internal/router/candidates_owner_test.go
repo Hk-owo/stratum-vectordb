@@ -38,7 +38,7 @@ func sortedInts(in []int) []int {
 // ownerIndexes computes the k=2 owners of v7 the way the router does.
 func ownerIndexes(r *Router, versionID int64, k int) (owners []int, other int) {
 	inSet := map[string]bool{}
-	for _, addr := range owner.Owners("kb-1", versionID, r.storageAddrs, k) {
+	for _, addr := range owner.BucketedOwners("kb-1", versionID, r.storageAddrs, k, owner.DefaultVersionBucketSize) {
 		inSet[addr] = true
 	}
 	for i, addr := range r.storageAddrs {

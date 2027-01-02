@@ -12,9 +12,10 @@ import (
 // context so Discard, InstallIndex, and DeleteFilesByKB can supersede and
 // cancel a queued or in-flight build in one place.
 type activeBuild struct {
-	gen    uint64
-	ctx    context.Context
-	cancel context.CancelFunc
+	gen         uint64
+	ctx         context.Context
+	cancel      context.CancelFunc
+	replaceable bool
 }
 
 // BuildFailureSnapshot is a read-only copy of a version's local in-memory
@@ -125,6 +126,27 @@ func (im *IndexManagerImpl) supersedeBuildsByKBLocked(kbID string) {
 			delete(im.activeBuilds, key)
 		}
 	}
+}
+
+// supersedeStaleReplaceableBuildsLocked cancels and supersedes any queued or
+// in-flight replaceable builds for older versions of the same KB. Non-replaceable
+// builds (e.g. pinned historical queries or explicit RebuildIndex) are untouched.
+// Caller holds im.mu.
+func (im *IndexManagerImpl) supersedeStaleReplaceableBuildsLocked(kbID string, newerVersionID int64) int {
+	superseded := 0
+	for key, ab := range im.activeBuilds {
+		if key.kbID == kbID && key.versionID < newerVersionID && ab.replaceable {
+			im.advanceBuildGenLocked(key)
+			ab.cancel()
+			delete(im.activeBuilds, key)
+			delete(im.loading, key)
+			superseded++
+		}
+	}
+	if superseded > 0 && im.cond != nil {
+		im.cond.Broadcast()
+	}
+	return superseded
 }
 
 // clearBuildFailuresByKBLocked drops all circuit breaker entries for kbID.

@@ -177,7 +177,15 @@ func (s *QueryServiceImpl) hasLocalIndexArtifact(ctx context.Context, kbID strin
 //
 // It runs on its own context, like startBackgroundPull and for the same reason: tied to
 // the caller's ctx, the work is cancelled by the very deadline that made the caller ask.
-func (s *QueryServiceImpl) warmIndexInBackground(kbID string, versionID int64) {
+type warmHintSearcher interface {
+	TrySearchWithWarmHint(ctx context.Context, kbID string, versionID int64, vector []float32, topK int) ([]types.SearchResult, bool, bool, error)
+}
+
+type replaceableBuildTrigger interface {
+	TriggerBuildReplaceable(ctx context.Context, kbID string, versionID int64) error
+}
+
+func (s *QueryServiceImpl) warmIndexInBackground(kbID string, versionID int64, replaceable bool) {
 	if s.indexManager == nil || s.indexManager.Resident(kbID, versionID) {
 		return
 	}
@@ -199,7 +207,17 @@ func (s *QueryServiceImpl) warmIndexInBackground(kbID string, versionID int64) {
 				return // installed and loaded; the next query answers from it
 			}
 		}
-		if err := s.indexManager.TriggerBuild(ctx, kbID, versionID); err != nil {
+		var err error
+		if replaceable {
+			if rb, ok := s.indexManager.(replaceableBuildTrigger); ok {
+				err = rb.TriggerBuildReplaceable(ctx, kbID, versionID)
+			} else {
+				err = s.indexManager.TriggerBuild(ctx, kbID, versionID)
+			}
+		} else {
+			err = s.indexManager.TriggerBuild(ctx, kbID, versionID)
+		}
+		if err != nil {
 			s.logger.Debug("query: could not schedule a lazy build for a PENDING version",
 				zap.String("kb_id", kbID), zap.Int64("version_id", versionID), zap.Error(err))
 		}
@@ -540,21 +558,35 @@ func (s *QueryServiceImpl) Query(ctx context.Context, req *pb.QueryRequest) (*pb
 		searchResults []types.SearchResult
 		searchErr     error
 	)
+	replaceableWarm := req.VersionId == nil
 	scanStart := time.Now()
-	scanned, answered, scanErr := s.indexManager.TrySearch(ctx, kbID, versionID, req.Vector, searchTopK)
+	var (
+		scanned    []types.SearchResult
+		answered   bool
+		shouldWarm bool
+		scanErr    error
+	)
+	if ws, ok := s.indexManager.(warmHintSearcher); ok {
+		scanned, answered, shouldWarm, scanErr = ws.TrySearchWithWarmHint(ctx, kbID, versionID, req.Vector, searchTopK)
+	} else {
+		scanned, answered, scanErr = s.indexManager.TrySearch(ctx, kbID, versionID, req.Vector, searchTopK)
+		shouldWarm = true
+	}
 	stageSearch = time.Since(scanStart)
 	switch {
 	case scanErr != nil:
 		searchResults, searchErr = scanned, scanErr
 	case answered:
 		searchResults = scanned
-		s.warmIndexInBackground(kbID, versionID)
+		if shouldWarm {
+			s.warmIndexInBackground(kbID, versionID, replaceableWarm)
+		}
 	default:
 		if snap, open := s.indexManager.BuildCircuitOpen(kbID, versionID); open {
 			return nil, stratumerrors.ToGRPCStatus(fmt.Errorf("%w: %s: version %d index build circuit open: %s",
 				stratumerrors.ErrVersionFailed, kbID, versionID, snap.LastError))
 		}
-		s.warmIndexInBackground(kbID, versionID)
+		s.warmIndexInBackground(kbID, versionID, replaceableWarm)
 		return nil, stratumerrors.ToGRPCStatus(stratumerrors.ErrVersionPending)
 	}
 	candidateCount = len(searchResults)
