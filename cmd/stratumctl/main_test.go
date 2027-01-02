@@ -522,10 +522,11 @@ func TestCLI_KBAndVersionLifecycle(t *testing.T) {
 	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "version", "discard", "kb-1", "5"); err != nil {
 		t.Fatalf("version discard on PENDING version 5 failed: %v", err)
 	}
-	// Deleting chain tail must cause default-parent version create to fail before creating a pending record.
+	// Deleting (but DURABLE) chain tail must fail specifically due to deletion state before recording a pending write.
+	station.versions[len(station.versions)-1].DataStatus = pb.DataStatus_DATA_STATUS_DURABLE
 	station.versions[len(station.versions)-1].Deleting = true
-	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "version", "create", "kb-1", "--add", "d-blocked", "--content", "x"); err == nil {
-		t.Fatalf("expected version create to fail when chain tail is deleting")
+	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "version", "create", "kb-1", "--add", "d-blocked", "--content", "x"); err == nil || !strings.Contains(err.Error(), "deleting") {
+		t.Fatalf("expected version create to fail with deleting error, got %v", err)
 	}
 	station.versions = station.versions[:2]
 
@@ -694,6 +695,7 @@ func TestCLI_AdminAndStorageExitCodes(t *testing.T) {
 
 func TestCLI_PendingWorkflowAndVectorFile(t *testing.T) {
 	addr, _ := startFakeStation(t)
+	otherAddr, _ := startFakeStation(t)
 	stateDir := t.TempDir()
 
 	// Write raw-array changes file and submit without --wait.
@@ -710,7 +712,7 @@ func TestCLI_PendingWorkflowAndVectorFile(t *testing.T) {
 		t.Fatalf("parse submit record json: %v (out=%q)", err, out)
 	}
 
-	// pending list / status / resend / cross-station guard / discard / settled resend guard
+	// pending list / status / resend / cross-station guard (against a live second station) / discard / settled resend guard
 	if out, _, err = runCLI(t, "--state-dir", stateDir, "--addr", addr, "pending", "list"); err != nil || !strings.Contains(out, rec.ID) {
 		t.Fatalf("pending list failed: out=%q err=%v", out, err)
 	}
@@ -720,19 +722,23 @@ func TestCLI_PendingWorkflowAndVectorFile(t *testing.T) {
 	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "pending", "resend", rec.ID); err != nil {
 		t.Fatalf("pending resend failed: %v", err)
 	}
-	// Cross-station resend/discard must be refused without --force.
-	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", "127.0.0.1:9999", "pending", "resend", rec.ID); err == nil {
-		t.Fatalf("expected cross-station pending resend without --force to fail")
+	// Cross-station status/resend/discard against a reachable second station must fail with TargetAddr mismatch (not dial error).
+	for _, sub := range []string{"status", "resend", "discard"} {
+		_, _, err := runCLI(t, "--state-dir", stateDir, "--addr", otherAddr, "pending", sub, rec.ID)
+		if err == nil || !strings.Contains(err.Error(), "was submitted to") {
+			t.Fatalf("expected cross-station pending %s to be refused by TargetAddr guard, got %v", sub, err)
+		}
 	}
-	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", "127.0.0.1:9999", "pending", "discard", rec.ID); err == nil {
-		t.Fatalf("expected cross-station pending discard without --force to fail")
+	// Explicit --force overrides the cross-station guard.
+	if out, _, err = runCLI(t, "--state-dir", stateDir, "--addr", otherAddr, "pending", "status", rec.ID, "--force"); err != nil || !strings.Contains(out, "decision=DONE") {
+		t.Fatalf("pending status --force failed: out=%q err=%v", out, err)
 	}
 	// Discard the still-pending newly allocated version, then confirm resend is refused once settled.
 	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "pending", "discard", rec.ID); err != nil {
 		t.Fatalf("pending discard failed: %v", err)
 	}
-	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "pending", "resend", rec.ID); err == nil {
-		t.Fatalf("expected pending resend on already-discarded record to fail")
+	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "pending", "resend", rec.ID); err == nil || !strings.Contains(err.Error(), "already settled") {
+		t.Fatalf("expected pending resend on already-discarded record to fail with settled error, got %v", err)
 	}
 	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "pending", "forget", rec.ID); err != nil {
 		t.Fatalf("pending forget failed: %v", err)
@@ -792,13 +798,16 @@ func TestCLI_FlagOverridesConfigAndAwaitTimeout(t *testing.T) {
 		t.Fatalf("expected --allow-insecure-token=false to override env/config: out=%q err=%v", out, err)
 	}
 
-	// 3. version await --timeout bounds total polling duration cleanly.
+	// 3. version await --timeout bounds total polling duration AND outputs last observed stage before failing.
 	station.awaitStage = "DATA_PENDING"
 	start := time.Now()
-	_, _, err = runCLI(t, "--state-dir", stateDir, "--addr", addr, "version", "await", "kb-1", "3", "--timeout", "120ms")
+	out, _, err = runCLI(t, "--state-dir", stateDir, "--addr", addr, "version", "await", "kb-1", "3", "--timeout", "120ms")
 	elapsed := time.Since(start)
-	if err == nil {
-		t.Fatalf("expected version await to time out")
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected version await to time out, got err=%v", err)
+	}
+	if !strings.Contains(out, "stage=DATA_PENDING") {
+		t.Fatalf("expected version await timeout to print last observed stage, got out=%q", out)
 	}
 	if elapsed > 2*time.Second {
 		t.Fatalf("version await exceeded total timeout bound: %v", elapsed)

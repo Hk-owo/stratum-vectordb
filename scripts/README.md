@@ -204,7 +204,7 @@ READY，需要 READY 的用例会红。两层拓扑不受影响，CI 也因此�
 
 日常业务与集群运维已收口到统一 Go CLI `cmd/stratumctl`（`make build-cli` 构建至 `./run/bin/stratumctl`，不会自动加入 `PATH`；下文示例可用 `./run/bin/stratumctl` 直接执行，或 `export PATH="$PWD/run/bin:$PATH"`）。CLI 直连服务站（`stratum-router`）gRPC，默认地址 `127.0.0.1:7009`，可用 `--addr` / `STRATUM_ADDR` / `~/.stratum/config.yaml` 指向目标服务站，`-o json` 输出机器可读 JSON。
 
-> **凭据说明**：按快速开始运行 `scripts/gateway.sh` 时，服务站默认启用凭据表。本地默认环境请通过全局参数 `--token-file run/console-token`（或 `stratumctl config set token_file "$PWD/run/console-token"`）传入凭据；使用自定义凭据表时，请配置对应租户的 `--token` / `--token-file` 或环境变量 `STRATUM_TOKEN` / `STRATUM_TOKEN_FILE`。
+> **凭据说明**：按快速开始运行 `scripts/gateway.sh` 时，服务站默认启用凭据表。本地默认环境请通过全局参数 `--token-file run/console-token`（或 `stratumctl config set token_file "$PWD/run/console-token"`）传入凭据；使用自定义凭据表时，请配置对应租户的 `--token` / `--token-file` 或环境变量 `STRATUM_TOKEN` / `STRATUM_TOKEN_FILE`。注意：`storage` 子命令（`StorageAdminService`）需要单独的 `storage_admin` 凭据，普通业务凭据会被服务站拒绝。
 
 ### 停止本地进程与容器
 
@@ -278,7 +278,7 @@ stratumctl query kb-xxx --text "…" --top-k 5
 |---|---|---|
 | `data_missing`（`admin status` / `version await`） | 写入方在数据落盘前退出或推送失败 | `stratumctl pending resend <REQ-ID>` 按同一幂等键与父版本重发，或 `stratumctl pending discard <REQ-ID>` / `stratumctl version discard <KB-ID> <版本>` 放弃 |
 | `DATA_FAILED_PERMANENT`（`admin status` / `admin failed`） | 控制层耗尽重试预算，不再自动重试 | `stratumctl admin failed` 查看原因，确认后 `stratumctl admin abandon <KB-ID> <版本>` 放弃 |
-| `stratum_index_build_circuit_open > 0`（存储节点 `/metrics`） | 节点本地索引构建熔断（不影响已落盘数据） | 排查 embed/vecstore 后执行 `stratumctl version rebuild <KB-ID> <版本> [--target-node-id <节点ID>]` |
+| `stratum_index_build_circuit_open > 0`（存储节点 `/metrics`） | 节点本地索引构建熔断（不影响已落盘数据） | 排查 embed/vecstore 后，将告警存储节点 ID 传给 `--target-node-id` 执行 `stratumctl version rebuild <KB-ID> <版本> --target-node-id <告警节点ID>` |
 
 ### 生成/调整节点配置：`gen-config.py`
 

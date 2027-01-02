@@ -272,10 +272,26 @@ func (a *app) cmdVersionAwait(args []string) error {
 	defer totalCancel()
 	deadline, _ := totalCtx.Deadline()
 
+	printAwaitResp := func(resp *pb.AwaitVersionResponse) error {
+		if resp == nil {
+			return nil
+		}
+		if a.opts.output == "json" {
+			return a.printProtoJSON(resp)
+		}
+		_, err := fmt.Fprintf(a.stdout, "version=%d stage=%s data_missing=%v\n",
+			verID, resp.GetStage(), resp.GetDataMissing())
+		return err
+	}
+
+	var lastResp *pb.AwaitVersionResponse
 	for {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return fmt.Errorf("timed out waiting for %s/%d", kbID, verID)
+			if err := printAwaitResp(lastResp); err != nil {
+				return err
+			}
+			return fmt.Errorf("timed out waiting for %s/%d (stage=%s)", kbID, verID, lastResp.GetStage())
 		}
 		rpcTimeout := a.opts.timeout
 		if remaining < rpcTimeout {
@@ -292,22 +308,19 @@ func (a *app) cmdVersionAwait(args []string) error {
 		cancel()
 		if err != nil {
 			if errors.Is(totalCtx.Err(), context.DeadlineExceeded) {
+				if outErr := printAwaitResp(lastResp); outErr != nil {
+					return outErr
+				}
 				return fmt.Errorf("timed out waiting for %s/%d: %w", kbID, verID, err)
 			}
 			return err
 		}
+		lastResp = resp
 		decision := client.Decide(resp, false)
 		timedOut := !time.Now().Before(deadline)
 		if decision != client.DecisionWait || timedOut {
-			if a.opts.output == "json" {
-				if err := a.printProtoJSON(resp); err != nil {
-					return err
-				}
-			} else {
-				if _, err := fmt.Fprintf(a.stdout, "version=%d stage=%s data_missing=%v\n",
-					verID, resp.GetStage(), resp.GetDataMissing()); err != nil {
-					return err
-				}
+			if err := printAwaitResp(resp); err != nil {
+				return err
 			}
 			if decision == client.DecisionDone {
 				return nil
@@ -327,7 +340,10 @@ func (a *app) cmdVersionAwait(args []string) error {
 		case <-timer.C:
 		case <-totalCtx.Done():
 			timer.Stop()
-			return fmt.Errorf("timed out waiting for %s/%d (stage=%s)", kbID, verID, resp.GetStage())
+			if err := printAwaitResp(lastResp); err != nil {
+				return err
+			}
+			return fmt.Errorf("timed out waiting for %s/%d (stage=%s)", kbID, verID, lastResp.GetStage())
 		}
 	}
 }
@@ -539,8 +555,11 @@ func (a *app) runPending(args []string) error {
 		}
 		return a.printTable([]string{"REQUEST_ID", "KB_ID", "VERSION", "CHANGES", "SETTLED", "SUBMITTED_AT"}, rows)
 	case "status":
-		if len(args) != 2 {
-			return errors.New("usage: stratumctl pending status <request-id>")
+		if len(args) < 2 {
+			return errors.New("usage: stratumctl pending status <request-id> [--force]")
+		}
+		if err := a.requirePendingTarget("pending status", args[1], args[2:]); err != nil {
+			return err
 		}
 		c, err := a.dial()
 		if err != nil {
@@ -568,13 +587,7 @@ func (a *app) runPending(args []string) error {
 		if len(args) < 2 {
 			return errors.New("usage: stratumctl pending resend <request-id> [--force]")
 		}
-		fs := flag.NewFlagSet("pending resend", flag.ContinueOnError)
-		fs.SetOutput(a.stderr)
-		force := fs.Bool("force", false, "allow resending to a different service station address than originally recorded")
-		if err := fs.Parse(args[2:]); err != nil {
-			return err
-		}
-		if err := a.checkPendingTarget(args[1], *force); err != nil {
+		if err := a.requirePendingTarget("pending resend", args[1], args[2:]); err != nil {
 			return err
 		}
 		c, err := a.dial()
@@ -597,13 +610,7 @@ func (a *app) runPending(args []string) error {
 		if len(args) < 2 {
 			return errors.New("usage: stratumctl pending discard <request-id> [--force]")
 		}
-		fs := flag.NewFlagSet("pending discard", flag.ContinueOnError)
-		fs.SetOutput(a.stderr)
-		force := fs.Bool("force", false, "allow discarding against a different service station address than originally recorded")
-		if err := fs.Parse(args[2:]); err != nil {
-			return err
-		}
-		if err := a.checkPendingTarget(args[1], *force); err != nil {
+		if err := a.requirePendingTarget("pending discard", args[1], args[2:]); err != nil {
 			return err
 		}
 		c, err := a.dial()
@@ -643,8 +650,20 @@ func (a *app) runPending(args []string) error {
 	}
 }
 
-func (a *app) checkPendingTarget(id string, force bool) error {
-	if force {
+// requirePendingTarget is the single guard shared by pending status, resend,
+// and discard so every station-targeting pending command enforces TargetAddr
+// consistently unless --force is explicitly passed.
+func (a *app) requirePendingTarget(cmdName, id string, flagArgs []string) error {
+	fs := flag.NewFlagSet(cmdName, flag.ContinueOnError)
+	fs.SetOutput(a.stderr)
+	force := fs.Bool("force", false, "allow operating against a different service station address than originally recorded")
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("%s: unexpected extra arguments %v", cmdName, fs.Args())
+	}
+	if *force {
 		return nil
 	}
 	store, err := client.NewStore(a.opts.stateDir)

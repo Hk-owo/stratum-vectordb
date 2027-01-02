@@ -331,6 +331,9 @@ func (a *app) cmdStorageNode(args []string) error {
 	if *nodeID <= 0 || strings.TrimSpace(*action) == "" {
 		return errors.New("storage node requires --node-id and --action")
 	}
+	if strings.TrimSpace(*action) == "address" && strings.TrimSpace(*address) == "" {
+		return errors.New("storage node --action address requires non-empty --address")
+	}
 	c, err := a.dial()
 	if err != nil {
 		return err
@@ -371,6 +374,9 @@ func (a *app) cmdStorageMigrate(args []string) error {
 	}
 	if *opID == "" || *kbID == "" || *fromNode <= 0 || *toNode <= 0 || *expectedEpoch == 0 {
 		return errors.New("storage migrate requires --operation-id, --kb, --expected-epoch (>0), --from, and --to (run '-o json storage dir' to get placement_epoch)")
+	}
+	if *fromNode == *toNode {
+		return fmt.Errorf("storage migrate requires distinct --from and --to node IDs (got %d)", *fromNode)
 	}
 	c, err := a.dial()
 	if err != nil {
