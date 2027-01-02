@@ -173,8 +173,10 @@ func (a *app) cmdVersionCreate(args []string) error {
 	return err
 }
 
-// resolveDefaultParent picks the latest non-deleting version in the KB chain
-// (matching the Web console's chain-tail rule), or 0 when the KB has no versions.
+// resolveDefaultParent locates the true chain tail (highest version_id) and
+// validates that it is neither deleting nor non-durable before accepting a new
+// write, matching the Web console's chain-tail contract instead of falling back
+// to an older ancestor that already has a child.
 func (a *app) resolveDefaultParent(c *client.Client, kbID string) (int64, error) {
 	ctx, cancel := a.rpcContext()
 	defer cancel()
@@ -184,13 +186,24 @@ func (a *app) resolveDefaultParent(c *client.Client, kbID string) (int64, error)
 	if err != nil {
 		return 0, fmt.Errorf("resolve default parent version for %s: %w", kbID, err)
 	}
-	var tail int64
+	var tail *pb.VersionInfo
 	for _, v := range resp.GetVersions() {
-		if !v.GetDeleting() && v.GetVersionId() > tail {
-			tail = v.GetVersionId()
+		if tail == nil || v.GetVersionId() > tail.GetVersionId() {
+			tail = v
 		}
 	}
-	return tail, nil
+	if tail == nil {
+		return 0, nil
+	}
+	if tail.GetDeleting() {
+		return 0, fmt.Errorf("chain tail version %d of %s is currently deleting; wait for deletion to finish before creating a new version",
+			tail.GetVersionId(), kbID)
+	}
+	if tail.GetDataStatus() != pb.DataStatus_DATA_STATUS_DURABLE {
+		return 0, fmt.Errorf("chain tail version %d of %s is not durable yet (status=%s); wait for it to settle or resolve it before creating a new version",
+			tail.GetVersionId(), kbID, tail.GetDataStatus().String())
+	}
+	return tail.GetVersionId(), nil
 }
 
 func (a *app) readChanges(filePath, addID, updateID, deleteID, content string) ([]client.Change, error) {
@@ -255,17 +268,32 @@ func (a *app) cmdVersionAwait(args []string) error {
 	}
 	defer c.Close()
 
-	deadline := time.Now().Add(*waitTimeout)
+	totalCtx, totalCancel := context.WithTimeout(context.Background(), *waitTimeout)
+	defer totalCancel()
+	deadline, _ := totalCtx.Deadline()
+
 	for {
-		ctx, cancel := a.rpcContext()
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("timed out waiting for %s/%d", kbID, verID)
+		}
+		rpcTimeout := a.opts.timeout
+		if remaining < rpcTimeout {
+			rpcTimeout = remaining
+		}
+		waitMs := min(int64(5000), max(int64(1), remaining.Milliseconds()))
+		ctx, cancel := context.WithTimeout(totalCtx, rpcTimeout)
 		resp, err := c.KBClient().AwaitVersion(c.AuthContext(ctx), &pb.AwaitVersionRequest{
 			KnowledgeBaseId: kbID,
 			VersionId:       verID,
 			Target:          pb.AwaitTarget_AWAIT_TARGET_DATA_DURABLE,
-			WaitTimeoutMs:   5000,
+			WaitTimeoutMs:   waitMs,
 		})
 		cancel()
 		if err != nil {
+			if errors.Is(totalCtx.Err(), context.DeadlineExceeded) {
+				return fmt.Errorf("timed out waiting for %s/%d: %w", kbID, verID, err)
+			}
 			return err
 		}
 		decision := client.Decide(resp, false)
@@ -294,7 +322,13 @@ func (a *app) cmdVersionAwait(args []string) error {
 		if interval <= 0 {
 			interval = 200 * time.Millisecond
 		}
-		time.Sleep(interval)
+		timer := time.NewTimer(interval)
+		select {
+		case <-timer.C:
+		case <-totalCtx.Done():
+			timer.Stop()
+			return fmt.Errorf("timed out waiting for %s/%d (stage=%s)", kbID, verID, resp.GetStage())
+		}
 	}
 }
 
@@ -531,8 +565,17 @@ func (a *app) runPending(args []string) error {
 			args[1], decision, resp.GetStage(), resp.GetDataMissing())
 		return err
 	case "resend":
-		if len(args) != 2 {
-			return errors.New("usage: stratumctl pending resend <request-id>")
+		if len(args) < 2 {
+			return errors.New("usage: stratumctl pending resend <request-id> [--force]")
+		}
+		fs := flag.NewFlagSet("pending resend", flag.ContinueOnError)
+		fs.SetOutput(a.stderr)
+		force := fs.Bool("force", false, "allow resending to a different service station address than originally recorded")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		if err := a.checkPendingTarget(args[1], *force); err != nil {
+			return err
 		}
 		c, err := a.dial()
 		if err != nil {
@@ -551,8 +594,17 @@ func (a *app) runPending(args []string) error {
 		_, err = fmt.Fprintf(a.stdout, "resent request_id=%s version=%d\n", rec.ID, rec.VersionID)
 		return err
 	case "discard":
-		if len(args) != 2 {
-			return errors.New("usage: stratumctl pending discard <request-id>")
+		if len(args) < 2 {
+			return errors.New("usage: stratumctl pending discard <request-id> [--force]")
+		}
+		fs := flag.NewFlagSet("pending discard", flag.ContinueOnError)
+		fs.SetOutput(a.stderr)
+		force := fs.Bool("force", false, "allow discarding against a different service station address than originally recorded")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		if err := a.checkPendingTarget(args[1], *force); err != nil {
+			return err
 		}
 		c, err := a.dial()
 		if err != nil {
@@ -589,6 +641,25 @@ func (a *app) runPending(args []string) error {
 	default:
 		return fmt.Errorf("unknown pending subcommand %q", args[0])
 	}
+}
+
+func (a *app) checkPendingTarget(id string, force bool) error {
+	if force {
+		return nil
+	}
+	store, err := client.NewStore(a.opts.stateDir)
+	if err != nil {
+		return err
+	}
+	rec, ok, err := store.Get(id)
+	if err != nil || !ok || rec.TargetAddr == "" {
+		return err
+	}
+	if rec.TargetAddr != a.opts.addr {
+		return fmt.Errorf("pending record %s was submitted to %q, but current --addr is %q (pass --force if pointing at another station of the same cluster)",
+			id, rec.TargetAddr, a.opts.addr)
+	}
+	return nil
 }
 
 func parseDeleteMode(s string) (pb.VersionDeleteMode, error) {

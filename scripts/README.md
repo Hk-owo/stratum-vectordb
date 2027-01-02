@@ -202,15 +202,23 @@ READY，需要 READY 的用例会红。两层拓扑不受影响，CI 也因此�
 
 ## 六、运维 CLI（`stratumctl`）与配置生成（`ops/gen-config.py`）
 
-日常业务与集群运维已收口到统一 Go CLI `cmd/stratumctl`（`make build-cli` 构建至 `run/bin/stratumctl`），直连服务站（`stratum-router`）gRPC，不再依赖旧 `scripts/ops/*.sh` 脚本。默认连 `127.0.0.1:7009`，可用 `--addr` / `STRATUM_ADDR` / `~/.stratum/config.yaml` 指向目标服务站，`-o json` 输出机器可读 JSON。
+日常业务与集群运维已收口到统一 Go CLI `cmd/stratumctl`（`make build-cli` 构建至 `./run/bin/stratumctl`，不会自动加入 `PATH`；下文示例可用 `./run/bin/stratumctl` 直接执行，或 `export PATH="$PWD/run/bin:$PATH"`）。CLI 直连服务站（`stratum-router`）gRPC，默认地址 `127.0.0.1:7009`，可用 `--addr` / `STRATUM_ADDR` / `~/.stratum/config.yaml` 指向目标服务站，`-o json` 输出机器可读 JSON。
+
+> **凭据说明**：按快速开始运行 `scripts/gateway.sh` 时，服务站默认启用凭据表。本地默认环境请通过全局参数 `--token-file run/console-token`（或 `stratumctl config set token_file "$PWD/run/console-token"`）传入凭据；使用自定义凭据表时，请配置对应租户的 `--token` / `--token-file` 或环境变量 `STRATUM_TOKEN` / `STRATUM_TOKEN_FILE`。
 
 ### 停止本地进程与容器
 
 | 场景 | 用什么 |
 |---|---|
 | 控制台还能用，想干净停掉它管的东西 | `scripts/gateway.sh stop`（走 `/ops/stop`，再停控制台与服务站） |
-| 控制台已挂 / 宿主进程残留 | `pkill -TERM -f 'run/bin/(stratum|stratum-router|stratum-gateway|vecstore_server|mock-embed)'` |
+| 控制台已挂 / 宿主进程残留 | 按当前项目绝对路径精确向服务进程发送 `SIGTERM`（见下方命令，避免误杀其他检出或 `stratumctl`） |
 | 容器形态的节点 | `scripts/cluster.sh down`（或 `--topology two-tier down`） |
+
+控制台离线时停止本仓库宿主进程（假设以绝对路径启动，且 `$PWD` 不含正则元字符）：
+
+```bash
+pkill -TERM -f "^$PWD/run/bin/(stratum|stratum-router|stratum-gateway|vecstore_server|mock-embed)( |$)"
+```
 
 ### 运行时操作（`stratumctl`）
 
@@ -262,15 +270,15 @@ stratumctl query kb-xxx --text "…" --top-k 5
 
 **版本链语义**：不写 `--parent` 时，CLI 自动取链尾最新的非删除版本作为父版本（与 Web 控制台一致），确保连续写入保留已有文档基线；如需基于特定版本创建，可显式传 `--parent <版本>`。
 
-### 卡住的版本怎么处置
+### 卡住的版本与索引故障怎么处置
 
-`stratumctl admin status` / `stratumctl version await` 会把需要人工处置的状态报出来并返回非 0 退出码：
+`stratumctl admin status` / `stratumctl version await` 会把**数据侧**需要人工处置的状态报出来并返回非 0 退出码；注意两者**不报告节点本地的索引构建失败**（`admin status` 不聚合各节点本地熔断，`version await` 只等待数据落盘），数据已落盘但索引构建失败时需通过各存储节点 `/metrics` 的 `stratum_index_build_circuit_open` 指标告警：
 
-| 信号 | 含义 | 处置 |
+| 信号 / 来源 | 含义 | 处置 |
 |---|---|---|
-| `data_missing`（PENDING 且无副本持有数据） | 写入方在数据落盘前退出或推送失败 | `stratumctl pending resend <REQ-ID>` 按同一幂等键与父版本重发，或 `stratumctl pending discard <REQ-ID>` / `stratumctl version discard <KB-ID> <版本>` 放弃 |
-| `DATA_FAILED_PERMANENT` | 控制层耗尽重试预算，不再自动重试 | `stratumctl admin failed` 查看原因，确认后 `stratumctl admin abandon <KB-ID> <版本>` 放弃 |
-| 索引构建失败 | 索引侧失败（不影响已落盘数据） | `stratumctl version rebuild <KB-ID> <版本>` |
+| `data_missing`（`admin status` / `version await`） | 写入方在数据落盘前退出或推送失败 | `stratumctl pending resend <REQ-ID>` 按同一幂等键与父版本重发，或 `stratumctl pending discard <REQ-ID>` / `stratumctl version discard <KB-ID> <版本>` 放弃 |
+| `DATA_FAILED_PERMANENT`（`admin status` / `admin failed`） | 控制层耗尽重试预算，不再自动重试 | `stratumctl admin failed` 查看原因，确认后 `stratumctl admin abandon <KB-ID> <版本>` 放弃 |
+| `stratum_index_build_circuit_open > 0`（存储节点 `/metrics`） | 节点本地索引构建熔断（不影响已落盘数据） | 排查 embed/vecstore 后执行 `stratumctl version rebuild <KB-ID> <版本> [--target-node-id <节点ID>]` |
 
 ### 生成/调整节点配置：`gen-config.py`
 

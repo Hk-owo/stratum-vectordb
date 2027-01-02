@@ -473,4 +473,15 @@ func TestClient_SubmitWithParentAndResendPreservesParent(t *testing.T) {
 	if _, err := c.SubmitWithParent(ctx, "kb-1", -1, []Change{{Op: "ADD", DocID: "d2", Content: "x"}}); err == nil {
 		t.Fatalf("expected negative parent_version_id to fail")
 	}
+
+	// Settled/discarded records must be refused before sending another RPC.
+	if err := c.Discard(ctx, rec.ID); err != nil {
+		t.Fatalf("Discard: %v", err)
+	}
+	if _, err := c.Resend(ctx, rec.ID); err == nil {
+		t.Fatalf("expected Resend on settled/discarded record to fail")
+	}
+	if len(cluster.versionCalls) != 2 {
+		t.Fatalf("Resend on settled record must not send RPC, got %d calls", len(cluster.versionCalls))
+	}
 }

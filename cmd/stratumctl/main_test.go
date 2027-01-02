@@ -14,10 +14,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	pb "stratum/api/proto/stratum"
 	"stratum/client"
@@ -57,7 +60,6 @@ func newFakeStation() *fakeStation {
 		versions: []*pb.VersionInfo{
 			{VersionId: 1, ParentVersionId: 0, DataStatus: pb.DataStatus_DATA_STATUS_DURABLE, CreatedAt: 1700000001},
 			{VersionId: 3, ParentVersionId: 1, DataStatus: pb.DataStatus_DATA_STATUS_DURABLE, CreatedAt: 1700000003},
-			{VersionId: 4, ParentVersionId: 3, Deleting: true, DataStatus: pb.DataStatus_DATA_STATUS_DURABLE, CreatedAt: 1700000004},
 		},
 		prunedIDs: []int64{1},
 	}
@@ -158,11 +160,17 @@ func (f *fakeStation) CreateVersion(ctx context.Context, req *pb.CreateVersionRe
 		if existing, ok := f.createdByKey[key]; ok {
 			return &pb.CreateVersionResponse{VersionId: existing, ClientRequestId: key}, nil
 		}
-		f.nextVer++
-		f.createdByKey[key] = f.nextVer
-		return &pb.CreateVersionResponse{VersionId: f.nextVer, ClientRequestId: key}, nil
+	}
+	// Enforce linear chain constraint: parent cannot already have a child (even if deleting).
+	for _, v := range f.versions {
+		if req.GetParentVersionId() > 0 && v.GetParentVersionId() == req.GetParentVersionId() {
+			return nil, status.Errorf(codes.FailedPrecondition, "parent %d already has child %d", req.GetParentVersionId(), v.GetVersionId())
+		}
 	}
 	f.nextVer++
+	if key := req.GetClientRequestId(); key != "" {
+		f.createdByKey[key] = f.nextVer
+	}
 	return &pb.CreateVersionResponse{VersionId: f.nextVer, ClientRequestId: req.GetClientRequestId()}, nil
 }
 
@@ -192,10 +200,21 @@ func (f *fakeStation) DeleteVersion(ctx context.Context, req *pb.DeleteVersionRe
 	return &pb.DeleteVersionResponse{Success: true, DeletedVersionIds: []int64{req.GetVersionId()}}, nil
 }
 
-func (f *fakeStation) DiscardVersion(ctx context.Context, _ *pb.DiscardVersionRequest) (*pb.DiscardVersionResponse, error) {
+func (f *fakeStation) DiscardVersion(ctx context.Context, req *pb.DiscardVersionRequest) (*pb.DiscardVersionResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.captureAuth(ctx)
+	// Match real state machine: only non-deleting PENDING versions may be discarded.
+	for _, v := range f.versions {
+		if v.GetVersionId() == req.GetVersionId() {
+			if v.GetDeleting() || v.GetDataStatus() != pb.DataStatus_DATA_STATUS_PENDING {
+				return nil, status.Errorf(codes.FailedPrecondition, "version_not_pending: version %d status=%s deleting=%v",
+					v.GetVersionId(), v.GetDataStatus(), v.GetDeleting())
+			}
+			return &pb.DiscardVersionResponse{Discarded: true}, nil
+		}
+	}
+	// Newly created pending version not yet promoted to durable.
 	return &pb.DiscardVersionResponse{Discarded: true}, nil
 }
 
@@ -304,10 +323,13 @@ func (f *fakeStation) ManageNode(ctx context.Context, _ *pb.ManageStorageNodeReq
 	return &pb.StorageAdminResult{}, nil
 }
 
-func (f *fakeStation) MigrateKB(ctx context.Context, _ *pb.MigrateStorageKBRequest) (*pb.StorageAdminResult, error) {
+func (f *fakeStation) MigrateKB(ctx context.Context, req *pb.MigrateStorageKBRequest) (*pb.StorageAdminResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.captureAuth(ctx)
+	if req.GetExpectedEpoch() == 0 {
+		return nil, status.Error(codes.InvalidArgument, "expected_epoch must be > 0")
+	}
 	return &pb.StorageAdminResult{}, nil
 }
 
@@ -490,9 +512,23 @@ func TestCLI_KBAndVersionLifecycle(t *testing.T) {
 	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "version", "rebuild", "kb-1", "3"); err != nil {
 		t.Fatalf("version rebuild failed: %v", err)
 	}
-	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "version", "discard", "kb-1", "3"); err != nil {
-		t.Fatalf("version discard failed: %v", err)
+	// Discarding a durable version must fail; discarding a PENDING version succeeds.
+	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "version", "discard", "kb-1", "3"); err == nil {
+		t.Fatalf("expected version discard on durable version 3 to fail")
 	}
+	station.versions = append(station.versions, &pb.VersionInfo{
+		VersionId: 5, ParentVersionId: 3, DataStatus: pb.DataStatus_DATA_STATUS_PENDING,
+	})
+	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "version", "discard", "kb-1", "5"); err != nil {
+		t.Fatalf("version discard on PENDING version 5 failed: %v", err)
+	}
+	// Deleting chain tail must cause default-parent version create to fail before creating a pending record.
+	station.versions[len(station.versions)-1].Deleting = true
+	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "version", "create", "kb-1", "--add", "d-blocked", "--content", "x"); err == nil {
+		t.Fatalf("expected version create to fail when chain tail is deleting")
+	}
+	station.versions = station.versions[:2]
+
 	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "version", "delete", "kb-1", "3", "--mode", "single"); err != nil {
 		t.Fatalf("version delete failed: %v", err)
 	}
@@ -639,8 +675,11 @@ func TestCLI_AdminAndStorageExitCodes(t *testing.T) {
 	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "storage", "node", "--node-id", "11", "--action", "resume"); err != nil {
 		t.Fatalf("storage node failed: %v", err)
 	}
-	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "storage", "migrate", "--operation-id", "op-1", "--kb", "kb-1", "--from", "11", "--to", "12"); err != nil {
-		t.Fatalf("storage migrate failed: %v", err)
+	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "storage", "migrate", "--operation-id", "op-1", "--kb", "kb-1", "--from", "11", "--to", "12"); err == nil {
+		t.Fatalf("storage migrate without --expected-epoch must fail")
+	}
+	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "storage", "migrate", "--operation-id", "op-1", "--kb", "kb-1", "--expected-epoch", "2", "--from", "11", "--to", "12"); err != nil {
+		t.Fatalf("storage migrate with --expected-epoch failed: %v", err)
 	}
 	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "storage", "cancel-migration", "op-1"); err != nil {
 		t.Fatalf("storage cancel-migration failed: %v", err)
@@ -671,7 +710,7 @@ func TestCLI_PendingWorkflowAndVectorFile(t *testing.T) {
 		t.Fatalf("parse submit record json: %v (out=%q)", err, out)
 	}
 
-	// pending list / status / resend / forget / discard
+	// pending list / status / resend / cross-station guard / discard / settled resend guard
 	if out, _, err = runCLI(t, "--state-dir", stateDir, "--addr", addr, "pending", "list"); err != nil || !strings.Contains(out, rec.ID) {
 		t.Fatalf("pending list failed: out=%q err=%v", out, err)
 	}
@@ -681,11 +720,22 @@ func TestCLI_PendingWorkflowAndVectorFile(t *testing.T) {
 	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "pending", "resend", rec.ID); err != nil {
 		t.Fatalf("pending resend failed: %v", err)
 	}
-	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "pending", "forget", rec.ID); err != nil {
-		t.Fatalf("pending forget failed: %v", err)
+	// Cross-station resend/discard must be refused without --force.
+	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", "127.0.0.1:9999", "pending", "resend", rec.ID); err == nil {
+		t.Fatalf("expected cross-station pending resend without --force to fail")
 	}
+	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", "127.0.0.1:9999", "pending", "discard", rec.ID); err == nil {
+		t.Fatalf("expected cross-station pending discard without --force to fail")
+	}
+	// Discard the still-pending newly allocated version, then confirm resend is refused once settled.
 	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "pending", "discard", rec.ID); err != nil {
 		t.Fatalf("pending discard failed: %v", err)
+	}
+	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "pending", "resend", rec.ID); err == nil {
+		t.Fatalf("expected pending resend on already-discarded record to fail")
+	}
+	if _, _, err := runCLI(t, "--state-dir", stateDir, "--addr", addr, "pending", "forget", rec.ID); err != nil {
+		t.Fatalf("pending forget failed: %v", err)
 	}
 
 	// query --vector-file
@@ -695,5 +745,98 @@ func TestCLI_PendingWorkflowAndVectorFile(t *testing.T) {
 	}
 	if out, _, err = runCLI(t, "--state-dir", stateDir, "--addr", addr, "query", "kb-1", "--vector-file", vecPath, "--threshold", "0.2", "--aggregation", "MAX"); err != nil || !strings.Contains(out, "doc-1") {
 		t.Fatalf("query --vector-file failed: out=%q err=%v", out, err)
+	}
+}
+
+func TestCLI_FlagOverridesConfigAndAwaitTimeout(t *testing.T) {
+	addr, station := startFakeStation(t)
+	stateDir := t.TempDir()
+
+	// 1. config set all supported keys + table output + invalid keys/values.
+	for _, kv := range [][2]string{
+		{"addr", addr},
+		{"output", "table"},
+		{"allow_insecure_token", "true"},
+		{"cache_disabled", "false"},
+		{"cache_max_entries", "32"},
+	} {
+		if _, _, err := runCLI(t, "--state-dir", stateDir, "config", "set", kv[0], kv[1]); err != nil {
+			t.Fatalf("config set %s=%s failed: %v", kv[0], kv[1], err)
+		}
+	}
+	if out, _, err := runCLI(t, "--state-dir", stateDir, "config", "show"); err != nil || !strings.Contains(out, "allow_insecure_token") {
+		t.Fatalf("config show table failed: out=%q err=%v", out, err)
+	}
+	for _, bad := range [][]string{
+		{"config", "set", "unknown_key", "1"},
+		{"config", "set", "output", "xml"},
+		{"config", "set", "allow_insecure_token", "notabool"},
+		{"config", "set", "cache_disabled", "notabool"},
+		{"config", "set", "cache_max_entries", "-5"},
+		{"config", "unknown"},
+		{"help"},
+	} {
+		_, _, err := runCLI(t, append([]string{"--state-dir", stateDir}, bad...)...)
+		if bad[0] == "help" && err != nil {
+			t.Fatalf("help should succeed, got %v", err)
+		}
+		if bad[0] != "help" && err == nil {
+			t.Fatalf("expected error for %v", bad)
+		}
+	}
+
+	// 2. Explicit --allow-insecure-token=false MUST override both config=true and env=true.
+	t.Setenv("STRATUM_ALLOW_INSECURE_TOKEN", "true")
+	out, _, err := runCLI(t, "--state-dir", stateDir, "--allow-insecure-token=false", "-o", "json", "config", "show")
+	if err != nil || !strings.Contains(out, `"allow_insecure_token": false`) {
+		t.Fatalf("expected --allow-insecure-token=false to override env/config: out=%q err=%v", out, err)
+	}
+
+	// 3. version await --timeout bounds total polling duration cleanly.
+	station.awaitStage = "DATA_PENDING"
+	start := time.Now()
+	_, _, err = runCLI(t, "--state-dir", stateDir, "--addr", addr, "version", "await", "kb-1", "3", "--timeout", "120ms")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("expected version await to time out")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("version await exceeded total timeout bound: %v", elapsed)
+	}
+
+	// 4. Exercise JSON output paths across kb/version/admin/storage/cache.
+	station.awaitStage = "DATA_DURABLE"
+	for _, cmd := range [][]string{
+		{"kb", "list"},
+		{"kb", "get", "kb-1"},
+		{"kb", "create", "--name", "jkb", "--index-type", "FLAT", "--similarity", "INNER_PRODUCT", "--quantizer", "FP16"},
+		{"kb", "set-max-versions", "kb-1", "5"},
+		{"kb", "degradation"},
+		{"kb", "delete", "kb-1"},
+		{"version", "list", "kb-1"},
+		{"version", "await", "kb-1", "3"},
+		{"version", "rollback", "kb-1", "3"},
+		{"version", "warmup", "kb-1", "3"},
+		{"version", "rebuild", "kb-1", "3"},
+		{"version", "delete", "kb-1", "3", "--mode", "ancestors"},
+		{"admin", "health"},
+		{"admin", "status"},
+		{"admin", "cluster"},
+		{"admin", "failed"},
+		{"admin", "abandon", "kb-1", "9"},
+		{"admin", "gc"},
+		{"storage", "dir"},
+		{"storage", "register", "--nodes", "11=127.0.0.1:17100"},
+		{"storage", "node", "--node-id", "11", "--action", "resume"},
+		{"storage", "migrate", "--operation-id", "op-j", "--kb", "kb-1", "--expected-epoch", "2", "--from", "11", "--to", "12"},
+		{"storage", "cancel-migration", "op-j"},
+		{"storage", "drain", "--operation-id", "op-d", "--node-id", "11", "--targets", "12"},
+		{"cache", "stats"},
+		{"cache", "clear", "--kb", "kb-1"},
+	} {
+		args := append([]string{"--state-dir", stateDir, "--addr", addr, "-o", "json"}, cmd...)
+		if _, _, err := runCLI(t, args...); err != nil {
+			t.Fatalf("json command %v failed: %v", cmd, err)
+		}
 	}
 }

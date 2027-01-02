@@ -362,15 +362,15 @@ func (a *app) cmdStorageMigrate(args []string) error {
 	fs.SetOutput(a.stderr)
 	opID := fs.String("operation-id", "", "operation ID (required)")
 	kbID := fs.String("kb", "", "knowledge base ID (required)")
-	expectedEpoch := fs.Uint64("expected-epoch", 0, "expected placement epoch")
+	expectedEpoch := fs.Uint64("expected-epoch", 0, "expected placement epoch (required; run '-o json storage dir' to inspect)")
 	fromNode := fs.Int64("from", 0, "source node ID (required)")
 	toNode := fs.Int64("to", 0, "destination node ID (required)")
 	fault := fs.Bool("fault", false, "fault migration mode")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *opID == "" || *kbID == "" || *fromNode <= 0 || *toNode <= 0 {
-		return errors.New("storage migrate requires --operation-id, --kb, --from, --to")
+	if *opID == "" || *kbID == "" || *fromNode <= 0 || *toNode <= 0 || *expectedEpoch == 0 {
+		return errors.New("storage migrate requires --operation-id, --kb, --expected-epoch (>0), --from, and --to (run '-o json storage dir' to get placement_epoch)")
 	}
 	c, err := a.dial()
 	if err != nil {

@@ -124,8 +124,25 @@ func (a *app) run(args []string) error {
 		timeout = defaultTimeout
 	}
 
-	noCache := *noCacheFlag || cfg.CacheDisabled
-	allowInsecure := *allowInsecureFlag || cfg.AllowInsecureToken || strings.EqualFold(os.Getenv("STRATUM_ALLOW_INSECURE_TOKEN"), "true")
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+
+	noCache := cfg.CacheDisabled
+	if visited["no-cache"] {
+		noCache = *noCacheFlag
+	}
+
+	allowInsecure := cfg.AllowInsecureToken
+	if envVal, ok := os.LookupEnv("STRATUM_ALLOW_INSECURE_TOKEN"); ok && strings.TrimSpace(envVal) != "" {
+		b, parseErr := strconv.ParseBool(strings.TrimSpace(envVal))
+		if parseErr != nil {
+			return fmt.Errorf("invalid STRATUM_ALLOW_INSECURE_TOKEN %q: %w", envVal, parseErr)
+		}
+		allowInsecure = b
+	}
+	if visited["allow-insecure-token"] {
+		allowInsecure = *allowInsecureFlag
+	}
 
 	// Token file reading is intentionally deferred to dial() so local recovery
 	// commands (config set/show, cache clear, pending list) are never blocked by

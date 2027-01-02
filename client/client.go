@@ -21,6 +21,7 @@ import (
 // that only the caller can make (docs/参考/client-integration-guide.md §1).
 type Client struct {
 	conn  *grpc.ClientConn
+	addr  string
 	kb    pb.KnowledgeBaseServiceClient
 	query pb.QueryServiceClient
 	admin pb.AdminServiceClient
@@ -108,6 +109,7 @@ func Dial(addr, stateDir string, opts ...DialOption) (*Client, error) {
 	}
 	return &Client{
 		conn:  conn,
+		addr:  strings.TrimSpace(addr),
 		kb:    pb.NewKnowledgeBaseServiceClient(conn),
 		query: pb.NewQueryServiceClient(conn),
 		admin: pb.NewAdminServiceClient(conn),
@@ -231,6 +233,7 @@ func (c *Client) SubmitWithParent(ctx context.Context, kbID string, parentVersio
 	record := PendingWrite{
 		ID:              key,
 		KnowledgeBaseID: kbID,
+		TargetAddr:      c.addr,
 		ParentVersionID: parentVersionID,
 		ClientRequestID: key,
 		Changes:         changes,
@@ -286,6 +289,9 @@ func (c *Client) Resend(ctx context.Context, id string) (PendingWrite, error) {
 	}
 	if !ok {
 		return PendingWrite{}, fmt.Errorf("client: no pending write %s", id)
+	}
+	if w.Settled {
+		return w, fmt.Errorf("client: %s is already settled (discarded or completed) and cannot be re-sent", id)
 	}
 	if len(w.Changes) == 0 {
 		// Not an error the caller can retry through: without the changes there is
