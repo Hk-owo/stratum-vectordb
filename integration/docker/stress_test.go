@@ -138,8 +138,8 @@ func queryVectorPool(n, dim int) [][]float32 {
 }
 
 // waitHealthOK polls AdminService.HealthCheck directly on addr until it
-// responds cleanly. Unlike serveFrom/Query, HealthCheck does not touch or
-// warm any index artifact, keeping subsequent cold-load timings honest.
+// reports HEALTH_STATUS_HEALTHY. Unlike serveFrom/Query, HealthCheck does not
+// touch or warm any index artifact, keeping subsequent cold-load timings honest.
 func waitHealthOK(ctx context.Context, addr string, timeout time.Duration) error {
 	_, _, admin, conn, err := dialNode(addr)
 	if err != nil {
@@ -148,15 +148,21 @@ func waitHealthOK(ctx context.Context, addr string, timeout time.Duration) error
 	defer conn.Close()
 
 	deadline := time.Now().Add(timeout)
+	var lastErr error
 	for {
 		callCtx, cancel := context.WithTimeout(asStation(ctx), 3*time.Second)
-		_, err := admin.HealthCheck(callCtx, &pb.HealthCheckRequest{})
+		resp, err := admin.HealthCheck(callCtx, &pb.HealthCheckRequest{})
 		cancel()
-		if err == nil {
+		if err == nil && resp.GetStatus() == pb.HealthStatus_HEALTH_STATUS_HEALTHY {
 			return nil
 		}
+		if err != nil {
+			lastErr = err
+		} else {
+			lastErr = fmt.Errorf("health status=%s", resp.GetStatus())
+		}
 		if time.Now().After(deadline) {
-			return err
+			return lastErr
 		}
 		select {
 		case <-ctx.Done():
