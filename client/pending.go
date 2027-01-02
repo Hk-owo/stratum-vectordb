@@ -119,11 +119,6 @@ func (s *Store) saveAll(records []PendingWrite) error {
 		return fmt.Errorf("client: create temp state file: %w", err)
 	}
 	tmpPath := tmp.Name()
-	if err := tmp.Chmod(0o644); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("client: chmod %s: %w", tmpPath, err)
-	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
