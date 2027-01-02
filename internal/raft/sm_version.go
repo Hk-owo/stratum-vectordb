@@ -103,6 +103,12 @@ func (sm *stateMachine) applyMarkDataDurable(cmd command) applyResult {
 // verdict for a version whose data write spent its retry budget or hit a fatal
 // error. Idempotent on replay.
 func (sm *stateMachine) applyMarkVersionFailedPermanent(cmd command) applyResult {
+	// Historical Raft logs written before index state moved off Raft may contain
+	// index-side MarkVersionFailedPermanent entries (failure_side == 1). Never
+	// interpret them as data-side permanent failures.
+	if cmd.LegacyFailureSide == legacyFailureSideIndex {
+		return applyResult{}
+	}
 	v, ok := sm.versions[cmd.VersionID]
 	if !ok {
 		return applyResult{Err: stratumerrors.ErrVersionNotFound}

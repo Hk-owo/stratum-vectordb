@@ -58,8 +58,8 @@ else
   echo "$raw" | jq -r '
     .failed_permanent_versions[]? |
     "  KB: \(.kb_id)  版本: \(.version_id)  失败 \(.failure_count // 0) 次  原因: \(.reason // "")"'
-  echo "  处置：用同一幂等键重发（kb-version-create.sh --client-request-id）；"
-  echo "        或放弃该版本（kb-discard-version.sh）"
+  echo '  处置：调用 AdminService.ForceAbandonVersion（或在控制台点击「放弃」）清理该失败版本，'
+  echo '        如需重写请作为新写入提交（勿复用旧幂等键）。'
 fi
 
 echo

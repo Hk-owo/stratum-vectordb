@@ -396,8 +396,9 @@ func TestRunCrashRecovery_VersionWriteRetrySucceeds(t *testing.T) {
 
 // reconcileRaftNode serves a fixed KB and version list for reconcile tests.
 type reconcileRaftNode struct {
-	kbs      []types.KnowledgeBaseMeta
-	versions map[string][]types.VersionMeta
+	kbs           []types.KnowledgeBaseMeta
+	versions      map[string][]types.VersionMeta
+	durableMarked []int64
 }
 
 func (r *reconcileRaftNode) ListKnowledgeBases(_ context.Context) ([]types.KnowledgeBaseMeta, error) {
@@ -449,7 +450,8 @@ func (r *reconcileRaftNode) IsLeader() bool                                     
 func (r *reconcileRaftNode) ProposeCreateVersion(_ context.Context, kbID string, parentVersionID int64, opts ...raft.ProposeOption) (int64, error) {
 	return 0, nil
 }
-func (r *reconcileRaftNode) ProposeMarkVersionDataDurable(_ context.Context, _ int64) error {
+func (r *reconcileRaftNode) ProposeMarkVersionDataDurable(_ context.Context, versionID int64) error {
+	r.durableMarked = append(r.durableMarked, versionID)
 	return nil
 }
 
@@ -574,6 +576,62 @@ func TestReconcileIndexStatus_ReadsTheCursorBackBeforeAnythingElse(t *testing.T)
 	if len(durable) != 0 {
 		t.Errorf("durable set = %v, want empty (no artifacts are on disk)", durable)
 	}
+}
+
+// TestReportEpoch_ChecksQuorumForPendingOnlyKBWithRecoveredCursor verifies that
+// when a KB's only version is still DATA_PENDING (so ReconcileIndexes returns an
+// empty durable slice), reportEpoch still checks quorum durability for every KB
+// with a recovered local data cursor and reports the safe version to ReportEpoch.
+func TestReportEpoch_ChecksQuorumForPendingOnlyKBWithRecoveredCursor(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+
+	const kbID = "kb-pending-only"
+	rn := &reconcileRaftNode{
+		kbs: []types.KnowledgeBaseMeta{{KBID: kbID, ActiveVersionID: 0}},
+		versions: map[string][]types.VersionMeta{
+			kbID: {
+				{VersionID: 1, KBID: kbID, DataStatus: types.DataStatusPending},
+			},
+		},
+	}
+	im := &reconcileIndexMgr{exists: map[int64]bool{1: true}, triggered: map[int64]bool{}}
+
+	w := wal.NewMockWAL()
+	if err := w.WriteCursor(ctx, kbID, 1); err != nil {
+		t.Fatalf("WriteCursor: %v", err)
+	}
+
+	// Two-node quorum (local=1, peer=1) so SafeDurableVersion returns safe=1.
+	dp := plane.NewLocalDataPlane(plane.LocalDataPlaneConfig{
+		IndexManager:    im,
+		CursorWAL:       w,
+		ResolveReplicas: func(context.Context) ([]string, error) { return []string{"peer-2:9000"}, nil },
+		ReplicaCount:    2,
+		CursorQuerier: staticCursorQuerierStub{
+			versions: map[string]int64{"peer-2:9000": 1},
+		},
+	})
+	cp := plane.NewLocalControlPlane(rn)
+
+	durable := reconcileIndexStatus(ctx, logger, dp, cp, rn, 0)
+	if len(durable) != 0 {
+		t.Fatalf("ReconcileIndexes returned %v for PENDING-only KB, want empty", durable)
+	}
+
+	skipped := reportEpoch(ctx, logger, dp, cp, durable)
+	if skipped != 0 {
+		t.Fatalf("reportEpoch skipped = %d, want 0", skipped)
+	}
+	if len(rn.durableMarked) != 1 || rn.durableMarked[0] != 1 {
+		t.Fatalf("ReportEpoch marked data durable = %v, want [1]", rn.durableMarked)
+	}
+}
+
+type staticCursorQuerierStub struct{ versions map[string]int64 }
+
+func (s staticCursorQuerierStub) LocalVersionOf(_ context.Context, peerAddr, _ string) (int64, error) {
+	return s.versions[peerAddr], nil
 }
 
 // reconcileIndexMgr implements index.IndexManager for reconcile tests.

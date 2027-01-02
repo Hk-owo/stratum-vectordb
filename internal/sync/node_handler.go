@@ -244,11 +244,21 @@ func (h *NodeHandler) IndexPresence(ctx context.Context, req *pb.IndexPresenceRe
 		return nil, status.Error(codes.InvalidArgument, "sync: IndexPresence: empty knowledge base id")
 	}
 	if h.receiver != nil && h.receiver.serving != nil {
+		if mc, ok := h.receiver.serving.(interface {
+			InMaintenance(string, int64) bool
+		}); ok && mc.InMaintenance(kbID, versionID) {
+			return &pb.IndexPresenceResponse{Present: false, NodeId: nodeID}, nil
+		}
 		exists, err := h.receiver.serving.IndexExists(ctx, kbID, versionID)
 		if err != nil {
 			return nil, fmt.Errorf("sync: IndexPresence(%s v%d): %w", kbID, versionID, err)
 		}
 		return &pb.IndexPresenceResponse{Present: exists, NodeId: nodeID}, nil
+	}
+	if mc, ok := h.indexReader.(interface {
+		InMaintenance(string, int64) bool
+	}); ok && mc.InMaintenance(kbID, versionID) {
+		return &pb.IndexPresenceResponse{Present: false, NodeId: nodeID}, nil
 	}
 	if ex, ok := h.indexReader.(interface {
 		IndexExists(context.Context, string, int64) (bool, error)

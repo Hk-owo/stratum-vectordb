@@ -559,7 +559,7 @@ func (impl *RaftNodeImpl) handleEntryMsg(msg kvraft.ApplyMsg) {
 		}
 	}
 
-	if err == nil && result.Err == nil && cmd.Type == cmdMarkVersionFailedPermanent {
+	if err == nil && result.Err == nil && cmd.Type == cmdMarkVersionFailedPermanent && cmd.LegacyFailureSide != legacyFailureSideIndex {
 		if fn := impl.onVersionFailedPermanent; fn != nil {
 			impl.callbackWG.Add(1)
 			go func() {

@@ -47,3 +47,12 @@ func (im *IndexManagerImpl) ResumeKnowledgeBase(kb string) {
 	}
 	im.mu.Unlock()
 }
+
+// InMaintenance reports whether (kbID, versionID) is currently taken out of
+// service for rolling compaction/rebuild, so peers probing IndexPresence do
+// not count this replica as actively serving.
+func (im *IndexManagerImpl) InMaintenance(kbID string, versionID int64) bool {
+	im.mu.Lock()
+	defer im.mu.Unlock()
+	return im.maintenance[indexKey{kbID, versionID}]
+}

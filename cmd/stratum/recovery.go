@@ -283,20 +283,30 @@ func reportEpoch(ctx context.Context, logger *zap.Logger, dp *plane.LocalDataPla
 	cursors := make(map[string]int64)
 	queried := make(map[string]bool)
 	skippedCount := 0
-	for _, ref := range durable {
-		if queried[ref.KBID] {
-			continue
+	checkKB := func(kbID string) {
+		if queried[kbID] {
+			return
 		}
-		queried[ref.KBID] = true
-		safe, ok, err := dp.SafeDurableVersion(ctx, ref.KBID)
+		queried[kbID] = true
+		safe, ok, err := dp.SafeDurableVersion(ctx, kbID)
 		switch {
 		case err != nil:
 			logger.Warn("index reconcile: no quorum for a durable claim; leaving this knowledge base out of the payload",
-				zap.String("kb_id", ref.KBID), zap.Error(err))
+				zap.String("kb_id", kbID), zap.Error(err))
 			skippedCount++
 		case ok:
-			cursors[ref.KBID] = safe
+			cursors[kbID] = safe
 		}
+	}
+	// Check every KB with a recovered local data cursor — including KBs whose
+	// only version is still DATA_PENDING and was therefore excluded from durable.
+	for kbID, localVer := range dp.DataVersionsSnapshot() {
+		if localVer > 0 {
+			checkKB(kbID)
+		}
+	}
+	for _, ref := range durable {
+		checkKB(ref.KBID)
 	}
 
 	if err := cp.ReportEpoch(ctx, 0, cursors); err != nil {

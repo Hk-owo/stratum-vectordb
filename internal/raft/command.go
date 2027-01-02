@@ -114,9 +114,19 @@ type command struct {
 	FailureReason string `json:"failure_reason,omitempty"`
 	FailureCount  int32  `json:"failure_count,omitempty"`
 
+	// LegacyFailureSide decodes the removed "failure_side" field from pre-refactor
+	// MarkVersionFailedPermanent Raft log entries (1 = index-side failure). New
+	// proposals never populate it; replay ignores index-side entries so historical
+	// logs cannot mark valid data DATA_FAILED_PERMANENT or trigger physical reclaim.
+	LegacyFailureSide int32 `json:"failure_side,omitempty"`
+
 	// cmdRollback
 	TargetVersionID int64 `json:"target_version_id,omitempty"`
 }
+
+// legacyFailureSideIndex is the historical numeric value of FailureSideIndex in
+// pre-refactor MarkVersionFailedPermanent Raft log entries.
+const legacyFailureSideIndex int32 = 1
 
 func encodeCommand(c command) ([]byte, error) {
 	data, err := json.Marshal(c)

@@ -13,8 +13,9 @@ import (
 )
 
 type presenceStubIndexReader struct {
-	exists bool
-	err    error
+	exists      bool
+	maintenance bool
+	err         error
 }
 
 func (s presenceStubIndexReader) ReadIndexFiles(string, int64) ([]byte, []byte, error) {
@@ -23,6 +24,10 @@ func (s presenceStubIndexReader) ReadIndexFiles(string, int64) ([]byte, []byte, 
 
 func (s presenceStubIndexReader) IndexExists(context.Context, string, int64) (bool, error) {
 	return s.exists, s.err
+}
+
+func (s presenceStubIndexReader) InMaintenance(string, int64) bool {
+	return s.maintenance
 }
 
 func TestNodeHandler_IndexPresence_IndexReaderOnlyWithoutReceiver(t *testing.T) {
@@ -76,5 +81,22 @@ func TestPresenceChecker_HasIndex_RoundTripOverGRPC(t *testing.T) {
 	}
 	if !present || nodeID != 12 {
 		t.Fatalf("HasIndex = (present=%v, nodeID=%d), want (true, 12)", present, nodeID)
+	}
+}
+
+func TestNodeHandler_IndexPresence_FalseDuringMaintenance(t *testing.T) {
+	h := NewNodeHandler(nil, nil, WithNodeIndexReader(presenceStubIndexReader{
+		exists:      true,
+		maintenance: true,
+	}))
+	resp, err := h.IndexPresence(context.Background(), &pb.IndexPresenceRequest{
+		KnowledgeBaseId: "kb-1",
+		VersionId:       3,
+	})
+	if err != nil {
+		t.Fatalf("IndexPresence: %v", err)
+	}
+	if resp.GetPresent() {
+		t.Fatal("Present = true while version is in maintenance, want false")
 	}
 }
