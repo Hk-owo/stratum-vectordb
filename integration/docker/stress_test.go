@@ -27,7 +27,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
 	pb "stratum/api/proto/stratum"
@@ -652,9 +654,26 @@ func TestT4_QueryLatency(t *testing.T) {
 
 // --- T4-6: §8.6(d) collection under real dead weight ------------------------
 
+// replicaHasIndex asks one storage node's DataSyncService.IndexPresence whether
+// it holds a built/installed index artifact for (kbID, versionID).
+func replicaHasIndex(ctx context.Context, addr, kbID string, version int64) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	resp, err := pb.NewDataSyncServiceClient(conn).IndexPresence(probeCtx, &pb.IndexPresenceRequest{
+		KnowledgeBaseId: kbID,
+		VersionId:       version,
+	})
+	return err == nil && resp.GetPresent()
+}
+
 // A direct query can answer by scanning while the index warms in the background.
-// Wait for the same readiness reports that the collector counts, and ask missing
-// replicas directly instead of relying on the background standby sweep.
+// Trigger background warming via queryDirect, then require IndexPresence to
+// confirm the replica actually holds a local index artifact before counting it.
 func awaitGCIndexes(t *testing.T, ctx context.Context, addr, kbID string, version int64, members []int64, want int) {
 	t.Helper()
 	_ = addr
@@ -669,8 +688,11 @@ func awaitGCIndexes(t *testing.T, ctx context.Context, addr, kbID string, versio
 			if slices.Contains(ready, id) {
 				continue
 			}
-			// A cold replica may return index_not_ready while scheduling the build.
-			if _, err := queryDirect(ctx, storageAddrOf(t, id), kbID, version); err == nil {
+			sAddr := storageAddrOf(t, id)
+			// Warm via queryDirect (may answer by scan while scheduling build),
+			// then verify the artifact is actually present on this replica.
+			_, _ = queryDirect(ctx, sAddr, kbID, version)
+			if replicaHasIndex(ctx, sAddr, kbID, version) {
 				ready = append(ready, id)
 			}
 		}
@@ -858,12 +880,20 @@ func TestT4_MultiVersionEviction(t *testing.T) {
 	}
 	t.Logf("built %d versions: %v", len(ids), ids)
 
-	// Every version must be servable on the replica under test before rotation
-	// starts, otherwise a failure would be blamed on rotation when it is really a
-	// missing artifact.
+	// Every version must have a real on-disk index artifact on the replica under
+	// test before rotation starts (not merely a brute-force scan), so rotation
+	// genuinely exercises LRU eviction and reload.
 	target := storageAddrs[0]
 	for _, id := range ids {
 		awaitServable(t, ctx, target, kbID, id, indexBuildTimeout())
+		deadline := time.Now().Add(indexBuildTimeout())
+		for !replicaHasIndex(ctx, target, kbID, id) {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for index artifact of %s v%d on %s before eviction rotation", kbID, id, target)
+			}
+			_, _ = serveFrom(ctx, target, kbID, id)
+			time.Sleep(500 * time.Millisecond)
+		}
 	}
 
 	// Rotate: ask for each version in turn, several times around, and require every

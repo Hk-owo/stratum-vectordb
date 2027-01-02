@@ -164,3 +164,98 @@ func TestBuildCircuit_DiscardSuppressesInFlightBuildPublication(t *testing.T) {
 		t.Fatal("discarded version resurrected into loaded")
 	}
 }
+
+func TestBuildCircuit_SupersededSuccessfulBuildDropsOrphanedVecstoreIndex(t *testing.T) {
+	vc := newMockVectorIndexClient()
+
+	block := make(chan struct{})
+	started := make(chan struct{})
+	ds := newDocSource()
+	ds.addDoc(1, "doc-1", []string{"chunk-a"}, map[string][]float32{"chunk-a": {0.1, 0.2}})
+
+	im := newTestManager(t, vc, ds, IndexManagerConfig{
+		LRUCapacity:     4,
+		LoadWaitTimeout: 5 * time.Second,
+		IndexDataDir:    t.TempDir(),
+		VecstoreAddr:    "unused",
+	})
+	done := make(chan struct{}, 1)
+	im.onBuildDone = func(string, int64) { done <- struct{}{} }
+	origList := im.listDocIDs
+	im.listDocIDs = func(ctx context.Context, kbID string, versionID int64) ([]string, error) {
+		close(started)
+		<-block
+		return origList(ctx, kbID, versionID)
+	}
+
+	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
+		t.Fatalf("TriggerBuild: %v", err)
+	}
+	<-started
+
+	// Install succeeds while the earlier build is in flight, advancing buildGen.
+	if err := im.InstallIndex(context.Background(), "kb-1", 1, []byte("idx"), []byte("sidecar")); err != nil {
+		t.Fatalf("InstallIndex: %v", err)
+	}
+
+	// Release the stale build so it succeeds in vecstore.
+	close(block)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("superseded build did not finish")
+	}
+
+	if im.IsLoaded("kb-1", 1) {
+		t.Fatal("superseded build should not register into im.loaded")
+	}
+	vc.mu.Lock()
+	dropped := append([]indexKey(nil), vc.dropped...)
+	vc.mu.Unlock()
+	foundDrop := false
+	for _, k := range dropped {
+		if k == (indexKey{"kb-1", 1}) {
+			foundDrop = true
+			break
+		}
+	}
+	if !foundDrop {
+		t.Fatalf("superseded build did not call Drop in vecstore; dropped=%v", dropped)
+	}
+}
+
+func TestBuildCircuit_TransientBackoffAndEvictByKB(t *testing.T) {
+	if got := buildCircuitBackoff(1, false); got != defaultTransientBackoffBase {
+		t.Fatalf("count=1 backoff = %v, want %v", got, defaultTransientBackoffBase)
+	}
+	if got := buildCircuitBackoff(2, false); got != 2*defaultTransientBackoffBase {
+		t.Fatalf("count=2 backoff = %v, want %v", got, 2*defaultTransientBackoffBase)
+	}
+	if got := buildCircuitBackoff(10, false); got != defaultTransientBackoffMax {
+		t.Fatalf("count=10 backoff = %v, want capped %v", got, defaultTransientBackoffMax)
+	}
+	if got := buildCircuitBackoff(1, true); got != defaultDeterministicBackoff {
+		t.Fatalf("deterministic backoff = %v, want %v", got, defaultDeterministicBackoff)
+	}
+
+	vc := newMockVectorIndexClient()
+	im := newTestManager(t, vc, newDocSource(), IndexManagerConfig{
+		LRUCapacity:     4,
+		LoadWaitTimeout: 5 * time.Second,
+		VecstoreAddr:    "unused",
+	})
+	im.mu.Lock()
+	im.recordBuildFailureLocked(indexKey{"kb-a", 1}, "boom-1", false, time.Now())
+	im.recordBuildFailureLocked(indexKey{"kb-b", 2}, "boom-2", false, time.Now())
+	im.mu.Unlock()
+
+	if err := im.EvictByKB(context.Background(), "kb-a"); err != nil {
+		t.Fatalf("EvictByKB: %v", err)
+	}
+	if _, open := im.BuildCircuitOpen("kb-a", 1); open {
+		t.Fatal("EvictByKB did not clear circuit for kb-a")
+	}
+	if _, open := im.BuildCircuitOpen("kb-b", 2); !open {
+		t.Fatal("EvictByKB should not clear circuit for kb-b")
+	}
+}

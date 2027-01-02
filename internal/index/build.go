@@ -194,9 +194,10 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 		deleted := im.deletedVersions[key] || im.deletedKBs[kbID]
 		superseded := im.buildGen[key] != startGen
 		if deleted || superseded {
+			_, stillLoaded := im.loaded[key]
 			im.cond.Broadcast()
 			im.mu.Unlock()
-			if deleted && buildOK && im.vectorIndexClient != nil {
+			if buildOK && (deleted || !stillLoaded) && im.vectorIndexClient != nil {
 				dropCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				_, _ = im.vectorIndexClient.Drop(dropCtx, &vecstorepb.DropIndexRequest{
 					KbId:      kbID,
