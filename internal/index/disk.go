@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	vecstorepb "stratum/api/proto/vecstore"
+	stratumerrors "stratum/internal/errors"
 	"stratum/internal/fsutil"
 	"strconv"
 	"strings"
@@ -41,7 +42,7 @@ func (im *IndexManagerImpl) saveToDisk(ctx context.Context, kbID string, version
 	deleted := im.deletedVersions[key] || im.deletedKBs[kbID]
 	im.mu.Unlock()
 	if deleted {
-		return 0, nil
+		return 0, fmt.Errorf("index: save %s/%d: %w", kbID, versionID, stratumerrors.ErrVersionNotFound)
 	}
 
 	path := im.indexPath(kbID, versionID)

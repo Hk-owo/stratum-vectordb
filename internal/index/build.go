@@ -196,30 +196,28 @@ func (im *IndexManagerImpl) doBuild(req buildRequest) {
 		if deleted || superseded {
 			im.cond.Broadcast()
 			im.mu.Unlock()
-			if buildOK {
-				if deleted {
-					if im.vectorIndexClient != nil {
-						dropCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						_, _ = im.vectorIndexClient.Drop(dropCtx, &vecstorepb.DropIndexRequest{
-							KbId:      kbID,
-							VersionId: versionID,
-						})
-						cancel()
-					}
-					if im.cfg.IndexDataDir != "" {
-						_ = im.withInstallShard(kbID, versionID, func() error {
-							_, err := removeIndexFiles(im.indexPath(kbID, versionID))
-							return err
-						})
-					}
-				} else {
-					// Superseded (e.g. InstallIndex replaced the artifact while this
-					// local build was in flight), not deleted: use dropEvicted so we
-					// re-check im.loaded[key] before and after Drop and reload from
-					// disk if a concurrent query loaded the installed artifact while
-					// Drop was in flight.
-					im.dropEvicted([]indexKey{key})
+			if deleted {
+				if im.vectorIndexClient != nil {
+					dropCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_, _ = im.vectorIndexClient.Drop(dropCtx, &vecstorepb.DropIndexRequest{
+						KbId:      kbID,
+						VersionId: versionID,
+					})
+					cancel()
 				}
+				if im.cfg.IndexDataDir != "" {
+					_ = im.withInstallShard(kbID, versionID, func() error {
+						_, err := removeIndexFiles(im.indexPath(kbID, versionID))
+						return err
+					})
+				}
+			} else if buildOK {
+				// Superseded (e.g. InstallIndex replaced the artifact while this
+				// local build was in flight), not deleted: use dropEvicted so we
+				// re-check im.loaded[key] before and after Drop and reload from
+				// disk if a concurrent query loaded the installed artifact while
+				// Drop was in flight.
+				im.dropEvicted([]indexKey{key})
 			}
 			return
 		}

@@ -344,10 +344,12 @@ func TestMigrated_Milvus_DiscardDuringInFlightSucceedingBuildLeavesZeroDiskArtif
 		ds := newDocSource()
 		ds.addDoc(1, "doc-1", []string{"chunk-a"}, map[string][]float32{"chunk-a": {0.1, 0.2}})
 
+		viewSink := &recordingViewSink{}
 		im := newTestManager(t, vc, ds, IndexManagerConfig{
 			LRUCapacity:     4,
 			LoadWaitTimeout: 5 * time.Second,
 			IndexDataDir:    t.TempDir(),
+			VersionView:     viewSink,
 			VecstoreAddr:    "unused",
 		})
 		done := make(chan struct{}, 1)
@@ -379,16 +381,28 @@ func TestMigrated_Milvus_DiscardDuringInFlightSucceedingBuildLeavesZeroDiskArtif
 			t.Fatalf("saveToDisk called Save RPC %d times after Discard, want 0", got)
 		}
 		assertNoDiskArtifacts(t, im, "kb-1", 1)
+		viewSink.mu.Lock()
+		warmCount := len(viewSink.warms)
+		viewSink.mu.Unlock()
+		if warmCount != 0 {
+			t.Fatalf("VersionView.Warm called %d times after Discard, want 0", warmCount)
+		}
 		if im.IsLoaded("kb-1", 1) {
 			t.Fatal("discarded version resurrected into im.loaded")
 		}
 		if len(im.FailedBuilds()) != 0 {
 			t.Fatalf("discarded version appeared in FailedBuilds: %+v", im.FailedBuilds())
 		}
-		// Discard called Drop once, and doBuild's deleted&&buildOK branch must also
-		// drop the vecstore object created by the late Build RPC.
+		// Discard called Drop once, and doBuild's deleted branch must also drop the
+		// vecstore object created by the late Build RPC even when saveToDisk fails
+		// with ErrVersionNotFound.
 		if drops := vc.droppedKeys(); len(drops) < 2 {
 			t.Fatalf("vecstore Drop calls = %d (%v), want >= 2 (Discard + late build cleanup)", len(drops), drops)
+		}
+		// Direct saveToDisk call on a discarded version must fail with ErrVersionNotFound
+		// so callers (build, rebuildGraphed) abort before warmVersionView/accountRewrite.
+		if _, err := im.saveToDisk(context.Background(), "kb-1", 1); !errors.Is(err, stratumerrors.ErrVersionNotFound) {
+			t.Fatalf("saveToDisk after Discard err = %v, want ErrVersionNotFound", err)
 		}
 	})
 
