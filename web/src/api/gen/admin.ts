@@ -341,6 +341,30 @@ export interface ForceAbandonVersionResponse {
   deleted_version_ids: string[];
 }
 
+/** TriggerGCRequest requests an on-demand tri-color GC cycle on this node. */
+export interface TriggerGCRequest {
+  /** Empty sweeps every knowledge base; non-empty targets a single knowledge base. */
+  knowledge_base_id: string;
+}
+
+/**
+ * TriggerGCResponse summarizes the completed GC cycle (for a single KB) or
+ * confirms completion of a full-node sweep.
+ */
+export interface TriggerGCResponse {
+  epoch: string;
+  live_versions: number;
+  marked_docs: number;
+  marked_chunks: number;
+  reclaimed_chunks: number;
+  resurrected_chunks: number;
+  reclaimed_derived_files: number;
+  reclaimed_doc_records: number;
+  mark_duration_us: string;
+  quiesce_duration_us: string;
+  sweep_duration_us: string;
+}
+
 export interface AdminService {
   HealthCheck(request: HealthCheckRequest): Promise<HealthCheckResponse>;
   GetSystemStatus(request: GetSystemStatusRequest): Promise<GetSystemStatusResponse>;
@@ -353,4 +377,9 @@ export interface AdminService {
    */
   ListFailedVersions(request: ListFailedVersionsRequest): Promise<ListFailedVersionsResponse>;
   ForceAbandonVersion(request: ForceAbandonVersionRequest): Promise<ForceAbandonVersionResponse>;
+  /**
+   * TriggerGC runs a synchronous tri-color GC cycle for one knowledge base
+   * (or sweeps all knowledge bases on this node when knowledge_base_id is empty).
+   */
+  TriggerGC(request: TriggerGCRequest): Promise<TriggerGCResponse>;
 }

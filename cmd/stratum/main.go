@@ -90,6 +90,7 @@ func main() {
 		writeCoord:          a.writeCoord,
 		deleteCoord:         a.deleteCoord,
 		deleteVersionCoord:  a.deleteVersionCoord,
+		gcImpl:              a.gcImpl,
 		indexMgr:            h.concreteIndexMgr,
 		cdm:                 h.concreteCDM,
 		vd:                  h.concreteVD,

@@ -150,11 +150,16 @@ func (im *IndexManagerImpl) compactCandidates(ctx context.Context, candidates []
 			continue
 		}
 
+		releaseBudget, budgetErr := im.cfg.MaintenanceBudget.Acquire(ctx)
+		if budgetErr != nil {
+			return
+		}
 		if removable {
 			err = im.collectRemovable(ctx, c.KBID, c.VersionID, dead)
 		} else {
 			err = im.rebuildGraphed(ctx, c.KBID, c.VersionID)
 		}
+		releaseBudget()
 		if err != nil {
 			im.logger.Warn("index: gc: collection failed; the artifact is unchanged",
 				zap.String("kb_id", c.KBID), zap.Int64("version_id", c.VersionID),

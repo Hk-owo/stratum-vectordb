@@ -243,6 +243,12 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 	defer releaseLease()
 	ctx = c
 
+	releaseBudget, budgetErr := g.cfg.MaintenanceBudget.Acquire(ctx)
+	if budgetErr != nil {
+		return stats, budgetErr
+	}
+	defer releaseBudget()
+
 	// Phase 0: Root Freeze & Barrier On.
 	// When reclaiming a specific deleted version (exceptVersionID > 0), wait
 	// for any overlapping background cycle to finish so we never silently skip
