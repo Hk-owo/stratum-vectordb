@@ -45,7 +45,7 @@ func dataMissingVersions(
 	}
 	var out []types.VersionMeta
 	for _, v := range versions {
-		if v.IndexStatus != types.IndexStatusPending || v.Deleting {
+		if v.DataStatus != types.DataStatusPending || v.Deleting {
 			continue
 		}
 		if nowUnix-v.CreatedAt < minAgeSec {

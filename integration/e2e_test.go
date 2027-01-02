@@ -463,11 +463,11 @@ func newRealNodeWithAddrsAndDirOpts(t *testing.T, nodeID int64, peers []raft.Pee
 			return others, nil
 		},
 	})
-	im.RegisterBuildCallback(func(kbID string, versionID int64, status types.IndexStatus) error {
+	im.RegisterBuildCallback(func(kbID string, versionID int64) error {
 		// A finished build does NOT push anything. Distribution is pull-only: a
 		// replica that needs the artifact asks this node for it (FetchIndexData),
 		// which is why nothing here has to reach anyone.
-		return rn.ProposeUpdateVersionStatus(context.Background(), versionID, status, 0)
+		return nil
 	})
 	wc := coordinator.NewWriteCoordinatorImpl(coordinator.WriteCoordinatorConfig{
 		MaxRetries:          2,
@@ -856,7 +856,7 @@ func describeLocalState(n *realNode, kbID string, versionID int64, queryDoc stri
 	if versions, err := n.raftNode.ListVersions(ctx, kbID); err == nil {
 		for _, v := range versions {
 			if v.VersionID == versionID {
-				status = fmt.Sprintf("index=%s data=%s digest=%q", v.IndexStatus, v.DataStatus, v.DocIDSetHash)
+				status = fmt.Sprintf("data=%s digest=%q", v.DataStatus, v.DocIDSetHash)
 				break
 			}
 		}
@@ -1023,7 +1023,7 @@ func (n *realNode) waitVersionReady(ctx context.Context, kbID string, versionID 
 			last = "version not in the list"
 			for _, v := range resp.Versions {
 				if v.VersionId == versionID {
-					last = v.IndexStatus.String() + "/" + v.DataStatus.String()
+					last = v.DataStatus.String()
 				}
 			}
 		} else {

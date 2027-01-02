@@ -253,9 +253,8 @@ func TestQueryService_UnavailableVersionDataIsNotAnEmptyResult(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProposeCreateVersion: %v", err)
 	}
-	_ = h.raftNode.ProposeMarkVersionDataDurable(ctx, vID)
-	if err := h.raftNode.ProposeUpdateVersionStatus(ctx, vID, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("READY: %v", err)
+	if err := h.raftNode.ProposeMarkVersionDataDurable(ctx, vID); err != nil {
+		t.Fatalf("DURABLE: %v", err)
 	}
 	// A committed digest that is NOT the empty set's: the version has documents, they
 	// just have not reached this node.
@@ -297,9 +296,8 @@ func TestQueryService_EmptyDocumentSetVersionAnswersWithNoResults(t *testing.T) 
 	if err != nil {
 		t.Fatalf("ProposeCreateVersion: %v", err)
 	}
-	_ = h.raftNode.ProposeMarkVersionDataDurable(ctx, vID)
-	if err := h.raftNode.ProposeUpdateVersionStatus(ctx, vID, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("READY: %v", err)
+	if err := h.raftNode.ProposeMarkVersionDataDurable(ctx, vID); err != nil {
+		t.Fatalf("DURABLE: %v", err)
 	}
 	if err := h.raftNode.ProposeUpdateVersionSummary(ctx, vID, types.EmptyDocIDSetHash); err != nil {
 		t.Fatalf("ProposeUpdateVersionSummary: %v", err)
@@ -375,7 +373,6 @@ func (h *querySvcHarness) setupQueryableKB(t *testing.T, docChunks map[string][]
 	})
 	vID, _ := h.raftNode.ProposeCreateVersion(ctx, kbID, 0)
 	_ = h.raftNode.ProposeMarkVersionDataDurable(ctx, vID)
-	h.raftNode.ProposeUpdateVersionStatus(ctx, vID, types.IndexStatusReady, 0)
 
 	// Write doc-chunk mappings and doc content.
 	for docID, chunkIDs := range docChunks {
@@ -436,7 +433,6 @@ func TestQueryService_VersionIsolation(t *testing.T) {
 	// Create a second version with a different document.
 	v2ID, _ := h.raftNode.ProposeCreateVersion(ctx, kbID, v1ID)
 	_ = h.raftNode.ProposeMarkVersionDataDurable(ctx, v2ID)
-	h.raftNode.ProposeUpdateVersionStatus(ctx, v2ID, types.IndexStatusReady, 0)
 	h.chunkMapper.Write(ctx, kbID, "chunk-2", "doc-b")
 	h.versionDocs.Write(ctx, kbID, v2ID, "doc-b")
 	h.versionDocs.Write(ctx, kbID, v2ID, "doc-b")
@@ -691,14 +687,23 @@ func TestQueryService_DataSideTerminalVerdictIsNotRetryable(t *testing.T) {
 	h := newQuerySvcHarness(t)
 	ctx := context.Background()
 
-	kbID, vID := h.setupDurableDataWithoutIndex(t, map[string][]string{
-		"doc-a": {"chunk-1"},
-	})
-	if err := h.raftNode.ProposeMarkVersionFailedPermanent(ctx, kbID, vID, types.FailureSideData, "retry budget exhausted", 3); err != nil {
+	kbID := "kb-test"
+	if err := h.raftNode.ProposeCreateKB(ctx, types.KnowledgeBaseMeta{
+		KBID: kbID, Name: "test",
+		ChunkWindowSize: 512, ChunkOverlapSize: 64,
+		EmbedConfig: types.EmbedConfig{ServiceAddr: "x", ModelID: "m1"},
+	}); err != nil {
+		t.Fatalf("ProposeCreateKB: %v", err)
+	}
+	vID, err := h.raftNode.ProposeCreateVersion(ctx, kbID, 0)
+	if err != nil {
+		t.Fatalf("ProposeCreateVersion: %v", err)
+	}
+	if err := h.raftNode.ProposeMarkVersionFailedPermanent(ctx, kbID, vID, "retry budget exhausted", 3); err != nil {
 		t.Fatalf("ProposeMarkVersionFailedPermanent: %v", err)
 	}
 
-	_, err := h.svc.Query(ctx, &pb.QueryRequest{
+	_, err = h.svc.Query(ctx, &pb.QueryRequest{
 		KnowledgeBaseId: kbID,
 		VersionId:       &vID,
 		Vector:          []float32{0.1, 0.2, 0.3, 0.4},
@@ -718,16 +723,40 @@ func TestQueryService_DataSideTerminalVerdictIsNotRetryable(t *testing.T) {
 	}
 }
 
-// An index-side failure is terminal too, and it now carries a wire name so a
-// caller can branch on it instead of matching on a message.
+// circuitOpenIndexManager stands in for a version whose local index build
+// circuit breaker is open and cannot be answered by a brute-force scan.
+type circuitOpenIndexManager struct {
+	*index.MockIndexManager
+	lastErr string
+}
+
+func (m *circuitOpenIndexManager) TrySearch(context.Context, string, int64, []float32, int) ([]types.SearchResult, bool, error) {
+	return nil, false, nil
+}
+
+func (m *circuitOpenIndexManager) BuildCircuitOpen(kbID string, versionID int64) (index.BuildFailureSnapshot, bool) {
+	return index.BuildFailureSnapshot{
+		KBID:          kbID,
+		VersionID:     versionID,
+		FailureCount:  3,
+		LastError:     m.lastErr,
+		Deterministic: true,
+	}, true
+}
+
+// An index-side failure (local build circuit breaker open) carries a wire name
+// so a caller can branch on it instead of matching on a message.
 func TestQueryService_IndexSideFailureCarriesItsWireName(t *testing.T) {
 	h := newQuerySvcHarness(t)
+	h.svc.indexManager = &circuitOpenIndexManager{
+		MockIndexManager: h.indexMgr,
+		lastErr:          "build crashed",
+	}
 	ctx := context.Background()
 
 	kbID, vID := h.setupDurableDataWithoutIndex(t, map[string][]string{
 		"doc-a": {"chunk-1"},
 	})
-	h.raftNode.ProposeUpdateVersionStatus(ctx, vID, types.IndexStatusFailed, 0)
 
 	_, err := h.svc.Query(ctx, &pb.QueryRequest{
 		KnowledgeBaseId: kbID,
@@ -736,7 +765,7 @@ func TestQueryService_IndexSideFailureCarriesItsWireName(t *testing.T) {
 		TopK:            10,
 	})
 	if err == nil {
-		t.Fatal("expected an error for a FAILED index")
+		t.Fatal("expected an error for an open index build circuit")
 	}
 	if reason := stratumerrors.ReasonOf(err); reason != "version_failed" {
 		t.Errorf("reason = %q, want version_failed", reason)
@@ -799,7 +828,7 @@ func TestQueryService_FailedVersionRejected(t *testing.T) {
 		EmbedConfig: types.EmbedConfig{ServiceAddr: "x", ModelID: "m1"},
 	})
 	vID, _ := h.raftNode.ProposeCreateVersion(ctx, kbID, 0)
-	h.raftNode.ProposeUpdateVersionStatus(ctx, vID, types.IndexStatusFailed, 0)
+	_ = h.raftNode.ProposeMarkVersionFailedPermanent(ctx, kbID, vID, "data lost", 3)
 
 	_, err := h.svc.Query(ctx, &pb.QueryRequest{
 		KnowledgeBaseId: kbID,

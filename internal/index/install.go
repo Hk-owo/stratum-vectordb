@@ -12,7 +12,6 @@ import (
 	"sync"
 
 	"stratum/internal/fsutil"
-	"stratum/internal/types"
 )
 
 const sidecarMagic = "stratum-index-1"
@@ -228,6 +227,8 @@ func (im *IndexManagerImpl) InstallIndex(ctx context.Context, kbID string, versi
 	// lock, the callback is a Raft proposal, and the sender of the push is waiting
 	// on this call's ack. invokeCallback covers its own retries.
 	im.mu.Lock()
+	im.clearBuildFailureLocked(key)
+	im.supersedeBuildLocked(key)
 	hasCallbacks := len(im.callbacks)+len(im.contextCallbacks) > 0
 	im.mu.Unlock()
 	if hasCallbacks {
@@ -241,7 +242,7 @@ func (im *IndexManagerImpl) InstallIndex(ctx context.Context, kbID string, versi
 		go func() {
 			defer leave()
 			for _, cb := range callbacks {
-				im.invokeCallback(cb, kbID, versionID, types.IndexStatusReady, callbackCtx)
+				im.invokeCallback(cb, kbID, versionID, callbackCtx)
 			}
 		}()
 	}

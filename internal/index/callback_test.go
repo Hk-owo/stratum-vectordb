@@ -8,7 +8,6 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	stratumerrors "stratum/internal/errors"
-	"stratum/internal/types"
 )
 
 // 版本已经不在了（被 DiscardVersion 放弃、或 DeleteVersion 删掉），而索引构建这时
@@ -25,10 +24,10 @@ func TestInvokeCallback_VersionGoneIsNotAFailure(t *testing.T) {
 	}
 
 	calls := 0
-	im.invokeCallback(func(string, int64, types.IndexStatus) error {
+	im.invokeCallback(func(string, int64) error {
 		calls++
 		return stratumerrors.ErrVersionNotFound
-	}, "kb-1", 7, types.IndexStatusReady)
+	}, "kb-1", 7)
 
 	if calls != 1 {
 		t.Errorf("版本已不存在时不该重试，callback 却被调了 %d 次", calls)
@@ -49,10 +48,10 @@ func TestInvokeCallback_OtherFailuresRetryAndReportTheCause(t *testing.T) {
 
 	boom := errors.New("control plane unreachable")
 	calls := 0
-	im.invokeCallback(func(string, int64, types.IndexStatus) error {
+	im.invokeCallback(func(string, int64) error {
 		calls++
 		return boom
-	}, "kb-1", 7, types.IndexStatusReady)
+	}, "kb-1", 7)
 
 	if calls != 3 { // 首次 + 2 次重试
 		t.Errorf("应重试到预算耗尽（3 次），实际 %d 次", calls)
@@ -76,10 +75,10 @@ func TestInvokeCallback_SuccessIsQuiet(t *testing.T) {
 	}
 
 	calls := 0
-	im.invokeCallback(func(string, int64, types.IndexStatus) error {
+	im.invokeCallback(func(string, int64) error {
 		calls++
 		return nil
-	}, "kb-1", 7, types.IndexStatusReady)
+	}, "kb-1", 7)
 
 	if calls != 1 {
 		t.Errorf("成功就不该重试，实际 %d 次", calls)

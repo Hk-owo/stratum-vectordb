@@ -2,12 +2,10 @@ import { useState, type FormEvent } from 'react'
 
 import { ApiError } from '../api/client'
 import { HealthStatus } from '../api/gen/admin'
-import { FailureSide } from '../api/gen/knowledgebase'
 import {
   useCancelMigration,
   useDrainStorageNode,
   useForceAbandonVersion,
-  useForceRetryVersion,
   useManageStorageNode,
   useMigrateKB,
   useStorageDirectory,
@@ -23,7 +21,6 @@ export function SystemStatus() {
   const status = useSystemStatus(pollMs > 0 ? pollMs : undefined)
   const storageDir = useStorageDirectory(true)
 
-  const retry = useForceRetryVersion()
   const abandon = useForceAbandonVersion()
   const manageNode = useManageStorageNode()
   const drainNode = useDrainStorageNode()
@@ -203,8 +200,7 @@ export function SystemStatus() {
       >
         {s.data_missing_versions.map((v) => (
           <li key={`${v.kb_id}-${v.version_id}`}>
-            <code>{v.kb_id}</code> <code>v{v.version_id}</code>{' '}
-            <span className="muted small">索引 {v.index_status}</span>
+            <code>{v.kb_id}</code> <code>v{v.version_id}</code>
           </li>
         ))}
       </Section>
@@ -213,27 +209,14 @@ export function SystemStatus() {
         title="永久失败（failed_permanent）"
         count={s.failed_permanent_versions.length}
         tone="bad"
-        hint="控制层已判死，不会再自动重试。索引侧可重试索引；数据侧没有可重试写入，只能放弃。"
+        hint="控制层已判死（数据未能落地），不会再自动重试，只能放弃。"
       >
         {s.failed_permanent_versions.map((v) => (
           <li key={`${v.kb_id}-${v.version_id}`}>
             <code>{v.kb_id}</code> <code>v{v.version_id}</code>{' '}
-            <span className={`chip ${v.side === FailureSide.FAILURE_SIDE_INDEX ? 'warn' : ''}`}>
-              {v.side === FailureSide.FAILURE_SIDE_INDEX ? '索引侧' : '数据侧'}
-            </span>{' '}
             <span className="muted small">
               尝试 {v.failure_count} 次 · {v.reason}
             </span>{' '}
-            {v.side === FailureSide.FAILURE_SIDE_INDEX && (
-              <button
-                type="button"
-                className="btn-sm"
-                disabled={retry.isPending}
-                onClick={() => retry.mutate({ kbId: v.kb_id, versionId: v.version_id })}
-              >
-                重试索引
-              </button>
-            )}{' '}
             <ConfirmButton
               label="放弃"
               confirmLabel="确认放弃"
@@ -243,7 +226,6 @@ export function SystemStatus() {
             />
           </li>
         ))}
-        {retry.isError && <p className="muted small">重试失败：{String(retry.error)}</p>}
         {abandon.isError && <p className="muted small">放弃失败：{String(abandon.error)}</p>}
       </Section>
 
@@ -273,15 +255,6 @@ export function SystemStatus() {
       </Section>
 
       <h3>观察与诊断</h3>
-
-      <Section title="卡住的版本（stuck）" count={s.stuck_versions.length} tone="">
-        {s.stuck_versions.map((v) => (
-          <li key={`${v.kb_id}-${v.version_id}`}>
-            <code>{v.kb_id}</code> <code>v{v.version_id}</code>{' '}
-            <span className="muted small">索引 {v.index_status}</span>
-          </li>
-        ))}
-      </Section>
 
       {(s.version_states?.length ?? 0) > 0 && (
         <Section title="节点非稳态构建（version_states）" count={s.version_states.length} tone="">

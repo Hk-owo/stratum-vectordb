@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { DataStatus, IndexStatus, type VersionInfo } from '../api/gen/knowledgebase'
+import { DataStatus, type VersionInfo } from '../api/gen/knowledgebase'
 import { chainTail, describeNotReady } from './chainTail'
 
 function version(over: Partial<VersionInfo> & { version_id: string }): VersionInfo {
@@ -9,11 +9,9 @@ function version(over: Partial<VersionInfo> & { version_id: string }): VersionIn
     knowledge_base_id: 'kb-1',
     parent_version_id: over.parent_version_id ?? '0',
     data_status: over.data_status ?? DataStatus.DATA_STATUS_DURABLE,
-    index_status: over.index_status ?? IndexStatus.INDEX_STATUS_PENDING,
     doc_id_set_hash: over.doc_id_set_hash ?? '',
     created_at: over.created_at ?? '0',
     deleting: over.deleting ?? false,
-    index_ready_nodes: [],
   } as VersionInfo
 }
 
@@ -22,10 +20,8 @@ describe('chainTail', () => {
     expect(chainTail([])).toEqual({ kind: 'none' })
   })
 
-  it('链尾的数据已落盘就可作父——索引状态完全不参与', () => {
-    // 这是这条规则的全部要点：索引由查询驱动、按 owner 集放置，写路径既不知道
-    // 也不该知道它建没建。
-    const tail = chainTail([version({ version_id: '7', index_status: IndexStatus.INDEX_STATUS_PENDING })])
+  it('链尾的数据已落盘就可作父', () => {
+    const tail = chainTail([version({ version_id: '7' })])
     expect(tail).toEqual({ kind: 'ok', versionId: '7' })
   })
 

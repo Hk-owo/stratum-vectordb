@@ -37,14 +37,13 @@ func (c *stubControl) ReportDataDurable(_ context.Context, kbID string, versionI
 	c.durables = append(c.durables, durableReport{kbID: kbID, versionID: versionID, digest: digest})
 	return c.durableErr
 }
-func (c *stubControl) ReportIndexReady(context.Context, string, int64) error { return nil }
-func (c *stubControl) ReportEpoch(context.Context, uint64, map[string]int64, map[string][]int64) error {
+func (c *stubControl) ReportEpoch(context.Context, uint64, map[string]int64) error {
 	return nil
 }
 
 func (c *stubControl) SetFailureBudget(_ context.Context, _ string, _ int) error { return nil }
 
-func (c *stubControl) ReportVersionFailure(_ context.Context, kbID string, versionID int64, side types.FailureSide, class types.FailureClass, detail string) (bool, error) {
+func (c *stubControl) ReportVersionFailure(_ context.Context, kbID string, versionID int64, class types.FailureClass, detail string) (bool, error) {
 	c.failures = append(c.failures, failureReport{kbID: kbID, versionID: versionID, reason: detail, class: class})
 	return c.terminal, nil
 }

@@ -513,25 +513,16 @@ func (s *QueryServiceImpl) Query(ctx context.Context, req *pb.QueryRequest) (*pb
 		return nil, stratumerrors.ToGRPCStatus(err)
 	}
 
-	// The data side's terminal verdict comes FIRST — before the PENDING branch and
-	// before the index checks — because the two halves of a version settle
-	// independently (§10.1b): a version whose data was declared lost is still
-	// PENDING on the index side, so a reader that only looked at IndexStatus would
-	// answer "still writing, ask again" for a write that is never coming. Every
-	// retryable answer is a reason for the station to try another replica and for
-	// the caller to keep polling, and none of that can ever help here.
 	if targetVersion.DataStatus == types.DataStatusFailedPermanent {
 		return nil, stratumerrors.ToGRPCStatus(fmt.Errorf(
 			"%w: %s: version %d's data was declared lost, so it will never be queryable (write it again under a new client_request_id)",
 			stratumerrors.ErrVersionDataFailed, kbID, versionID))
 	}
+	if targetVersion.DataStatus != types.DataStatusDurable {
+		return nil, stratumerrors.ToGRPCStatus(stratumerrors.ErrVersionPending)
+	}
 
 	// Search: get multi × topK chunk results for aggregation headroom.
-	//
-	// Sized here rather than immediately before the search because §8.6b's scan
-	// below spends the same budget: an answer from the chunks has to return the
-	// candidate set the index would have, or one version's answers differ in
-	// recall depending on whether its index happened to be built.
 	searchTopK := topK * 3
 	if searchTopK < 10 {
 		searchTopK = 10
@@ -540,98 +531,31 @@ func (s *QueryServiceImpl) Query(ctx context.Context, req *pb.QueryRequest) (*pb
 		searchTopK = 1000
 	}
 
-	// searchResults carries this request's candidate set. It no longer comes from
-	// exactly one call: a PENDING version can be answered by a scan (§8.6b), so
-	// resolved records that the set is already decided — possibly by an error the
-	// shared handling further down still has to classify.
+	// Unified read path (no control-plane IndexStatus): try whatever this node
+	// can serve immediately (resident index, disk artifact, or brute-force scan
+	// for small versions). If not immediately answerable, check the local build
+	// circuit breaker; if healthy, warm the index in the background and return a
+	// retryable ErrVersionPending so the router can try another replica.
 	var (
 		searchResults []types.SearchResult
 		searchErr     error
-		resolved      bool
 	)
-
-	if targetVersion.IndexStatus == types.IndexStatusPending {
-		// The PENDING gate reads the DATA side, which is the point of §8.6(b): a
-		// version is answerable when its data is there, not when an index nobody
-		// has asked for has been built. IndexStatus stays PENDING from creation
-		// until a build reports READY, so it covers two very different states —
-		// "the write has not landed" and "the data is durable, the index is a
-		// read-side product that does not exist yet" — and only the first one has
-		// to be refused.
-		//
-		// The plan, in order:
-		//
-		//   1. Data not durable → refuse, and do NOT warm. A build reads whatever
-		//      documents and chunks are here, and build() does not check the data
-		//      side, so warming now could produce an index over part of the write,
-		//      report it READY and persist it — after which IndexExists answers
-		//      "present" and nothing ever repairs it (a peer could even fetch it).
-		//      Nothing is lost by waiting: the first query after the data turns
-		//      durable takes step 2 and warms then.
-		//   2. TrySearch: the loaded index, the artifact on disk, or — at or below
-		//      BruteForceMaxChunks — a scan (§8.6b). It never waits for a build.
-		//      - A clean answer: serve it, and warm the index BEHIND it. The scan is
-		//        a bridge, not a replacement.
-		//      - A verdict (answered with an error: the version is deleted or in
-		//        maintenance, it has no chunks, or this replica lacks its vectors):
-		//        hand it to the shared classification below and do NOT warm. None
-		//        of those is cured by a build; most would make one wrong (a
-		//        tombstoned version marked BUILDING, a build that fails on vectors
-		//        this replica does not have yet, a peer round per query for an
-		//        empty version that will never have an artifact).
-		//   3. Not answerable now (too large to scan): warm, and refuse retryably.
-		//      The station moves on to the next candidate, which under owner
-		//      sharding is another owner that may already hold the index; by the
-		//      time it comes back here the warm-up has made progress.
-		//
-		// Why refusing still has to warm: THIS request is the "somebody is waiting
-		// for it" signal §8.6b's lazy build exists for. Refusing without asking for
-		// the build is what once made PENDING permanent (TestTwoTier's `version is
-		// PENDING` never cleared inside its 180 s window).
-		//
-		// Why the warm-up is never on the request: it applies the index's two-step
-		// rule (§4.2: this node's artifact, then a peer's, then building), and a
-		// peer install is a download plus a disk write plus a load into the vector
-		// store — seconds for a large version, against a millisecond scan.
-		//
-		// The refusal carries a named, retryable sentinel. A bare status.Error has no
-		// wire name, so the station's isRetryableErr reads it as terminal and never
-		// tries the replica whose index IS ready (measured: that left every storage
-		// node circuit-broken while a sibling was serving the version).
-		// ErrVersionPending rather than ErrIndexNotReady because it names the state.
-		if targetVersion.DataStatus != types.DataStatusDurable {
-			return nil, stratumerrors.ToGRPCStatus(stratumerrors.ErrVersionPending)
+	scanStart := time.Now()
+	scanned, answered, scanErr := s.indexManager.TrySearch(ctx, kbID, versionID, req.Vector, searchTopK)
+	stageSearch = time.Since(scanStart)
+	switch {
+	case scanErr != nil:
+		searchResults, searchErr = scanned, scanErr
+	case answered:
+		searchResults = scanned
+		s.warmIndexInBackground(kbID, versionID)
+	default:
+		if snap, open := s.indexManager.BuildCircuitOpen(kbID, versionID); open {
+			return nil, stratumerrors.ToGRPCStatus(fmt.Errorf("%w: %s: version %d index build circuit open: %s",
+				stratumerrors.ErrVersionFailed, kbID, versionID, snap.LastError))
 		}
-
-		scanStart := time.Now()
-		scanned, answered, scanErr := s.indexManager.TrySearch(ctx, kbID, versionID, req.Vector, searchTopK)
-		stageSearch = time.Since(scanStart)
-		switch {
-		case answered && scanErr == nil:
-			searchResults, resolved = scanned, true
-			s.warmIndexInBackground(kbID, versionID)
-		case answered:
-			searchResults, searchErr, resolved = scanned, scanErr, true
-		default:
-			s.warmIndexInBackground(kbID, versionID)
-			return nil, stratumerrors.ToGRPCStatus(stratumerrors.ErrVersionPending)
-		}
-	}
-	if targetVersion.IndexStatus.IsFailed() {
-		// Named, not a bare status.Error: the gRPC code was always
-		// FailedPrecondition, but without a wire name the station cannot classify
-		// it and a caller cannot branch on it — the same reason the PENDING branch
-		// above spells out its sentinel. FAILED and FAILED_PERMANENT travel as the
-		// same reason (both are "this version's index is not usable and no retry of
-		// THIS node helps"); the status in the message says which.
-		return nil, stratumerrors.ToGRPCStatus(fmt.Errorf("%w: %s: version %d's index is %s",
-			stratumerrors.ErrVersionFailed, kbID, versionID, targetVersion.IndexStatus))
-	}
-
-	if !resolved {
-		searchStart := time.Now()
-		searchResults, searchErr = s.indexManager.Search(ctx, kbID, versionID, req.Vector, searchTopK)
-		stageSearch = time.Since(searchStart)
+		s.warmIndexInBackground(kbID, versionID)
+		return nil, stratumerrors.ToGRPCStatus(stratumerrors.ErrVersionPending)
 	}
 	candidateCount = len(searchResults)
 	if searchErr != nil {

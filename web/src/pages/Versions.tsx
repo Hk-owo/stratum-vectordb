@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react'
 
 import {
   DataStatus,
-  IndexStatus,
   VersionDeleteMode,
   type VersionInfo,
 } from '../api/gen/knowledgebase'
@@ -23,7 +22,7 @@ import { resendPending } from '../pending/resend'
 import { loadPending, type PendingWrite } from '../pending/store'
 
 /**
- * 版本页：独立展示 DataStatus 与 IndexStatus、文档集摘要、就绪副本以及版本链路操作。
+ * 版本页：展示版本状态（DataStatus）、文档集摘要以及版本链路操作。
  */
 export function Versions({
   kbId,
@@ -183,9 +182,7 @@ export function Versions({
             <thead>
               <tr>
                 <th>版本</th>
-                <th>数据状态</th>
-                <th>索引状态</th>
-                <th>就绪副本</th>
+                <th>状态</th>
                 <th>文档集摘要</th>
                 <th>创建时间</th>
                 <th>操作</th>
@@ -214,22 +211,6 @@ export function Versions({
                       >
                         {shortStatus(v.data_status)}
                       </span>
-                    </td>
-                    <td>
-                      <span
-                        className={chipClass(
-                          v.index_status === IndexStatus.INDEX_STATUS_READY,
-                          v.index_status === IndexStatus.INDEX_STATUS_FAILED ||
-                            v.index_status === IndexStatus.INDEX_STATUS_FAILED_PERMANENT,
-                        )}
-                      >
-                        {shortStatus(v.index_status)}
-                      </span>
-                    </td>
-                    <td className="muted small">
-                      {v.index_ready_nodes.length === 0
-                        ? '—'
-                        : `${v.index_ready_nodes.length} 节点 (${v.index_ready_nodes.join(',')})`}
                     </td>
                     <td>
                       {v.doc_id_set_hash === '' ? (
@@ -289,13 +270,14 @@ export function Versions({
                           检索
                         </button>
                       )}
-                      {v.index_status === IndexStatus.INDEX_STATUS_FAILED && (
+                      {isDurable && !v.deleting && (
                         <button
                           type="button"
                           disabled={busy}
+                          title="清除本机索引熔断并重建索引"
                           onClick={() =>
                             rebuild.mutate(
-                              { knowledge_base_id: kbId, version_id: v.version_id },
+                              { knowledge_base_id: kbId, version_id: v.version_id, target_node_id: '0' },
                               {
                                 onSuccess: () =>
                                   setActionMsg(`已触发 v${v.version_id} 重建索引`),
@@ -414,7 +396,7 @@ export function Versions({
   )
 }
 
-function shortStatus(v: DataStatus | IndexStatus): string {
+function shortStatus(v: DataStatus): string {
   return v.replace(/^(DATA_STATUS_|INDEX_STATUS_)/, '')
 }
 

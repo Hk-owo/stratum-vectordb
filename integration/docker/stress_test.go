@@ -27,7 +27,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
 	pb "stratum/api/proto/stratum"
@@ -268,7 +270,7 @@ func writeVersion(t *testing.T, ctx context.Context, addr, kbID string, docs []d
 		}
 		parent = writeChanges(t, ctx, addr, kbID, parent, changes)
 		if end < len(docs) {
-			waitVersionStatus(t, ctx, addr, kbID, parent, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
+			awaitDataDurable(t, ctx, addr, kbID, parent, indexBuildTimeout())
 		}
 	}
 	return parent
@@ -542,7 +544,7 @@ func TestT4_QueryLatency(t *testing.T) {
 	t.Logf("leader is node %d (%s), KB %s, writing %d documents", leaderIdx, leaderAddr, kbID, docCount)
 
 	versionID := writeVersion(t, ctx, leaderAddr, kbID, genDataVolumeDocs(docCount, 1000))
-	waitVersionStatus(t, ctx, leaderAddr, kbID, versionID, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
+	waitVersionReady(t, ctx, leaderAddr, kbID, versionID, indexBuildTimeout())
 	t.Logf("version %d is READY", versionID)
 
 	// Every KB replica must serve the version before the cold measurement means
@@ -652,41 +654,51 @@ func TestT4_QueryLatency(t *testing.T) {
 
 // --- T4-6: §8.6(d) collection under real dead weight ------------------------
 
+// replicaHasIndex asks one storage node's DataSyncService.IndexPresence whether
+// it holds a built/installed index artifact for (kbID, versionID).
+func replicaHasIndex(ctx context.Context, addr, kbID string, version int64) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	resp, err := pb.NewDataSyncServiceClient(conn).IndexPresence(probeCtx, &pb.IndexPresenceRequest{
+		KnowledgeBaseId: kbID,
+		VersionId:       version,
+	})
+	return err == nil && resp.GetPresent()
+}
+
 // A direct query can answer by scanning while the index warms in the background.
-// Wait for the same readiness reports that the collector counts, and ask missing
-// replicas directly instead of relying on the background standby sweep.
+// Trigger background warming via queryDirect, then require IndexPresence to
+// confirm the replica actually holds a local index artifact before counting it.
 func awaitGCIndexes(t *testing.T, ctx context.Context, addr, kbID string, version int64, members []int64, want int) {
 	t.Helper()
+	_ = addr
 	if len(members) < want {
 		t.Fatalf("GC needs %d replicas for %s v%d, placement has %v", want, kbID, version, members)
 	}
-	kb, _, _, conn, err := dialNode(addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
 	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 	var ready []int64
 	for ctx.Err() == nil {
-		resp, err := awaitOnce(ctx, kb, kbID, version, 1000)
-		if err != nil {
-			t.Fatalf("read index readiness for %s v%d: %v", kbID, version, err)
-		}
-		ready = resp.GetVersion().GetIndexReadyNodes()
-		var missing []int64
 		for _, id := range members {
-			if !slices.Contains(ready, id) {
-				missing = append(missing, id)
+			if slices.Contains(ready, id) {
+				continue
+			}
+			sAddr := storageAddrOf(t, id)
+			// Warm via queryDirect (may answer by scan while scheduling build),
+			// then verify the artifact is actually present on this replica.
+			_, _ = queryDirect(ctx, sAddr, kbID, version)
+			if replicaHasIndex(ctx, sAddr, kbID, version) {
+				ready = append(ready, id)
 			}
 		}
-		if len(members)-len(missing) >= want {
+		if len(ready) >= want {
 			t.Logf("GC %s v%d index ready on %v", kbID, version, ready)
 			return
-		}
-		for _, id := range missing {
-			// A cold replica may return index_not_ready while scheduling the build.
-			_, _ = queryDirect(ctx, storageAddrOf(t, id), kbID, version)
 		}
 		time.Sleep(time.Second)
 	}
@@ -711,7 +723,7 @@ func TestT4_GCPressure(t *testing.T) {
 	docs := genUniqueDocs(docCount, 1000)
 
 	baseVersion := writeVersion(t, ctx, leaderAddr, kbID, docs)
-	waitVersionStatus(t, ctx, leaderAddr, kbID, baseVersion, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
+	waitVersionReady(t, ctx, leaderAddr, kbID, baseVersion, indexBuildTimeout())
 	// Different versions can land on different index owners. Request the
 	// parent on every eligible replica so the child builder can append to it
 	// and leave real tombstones for the collector.
@@ -758,7 +770,7 @@ func TestT4_GCPressure(t *testing.T) {
 		})
 	}
 	trimmed := writeChanges(t, ctx, leaderAddr, kbID, baseVersion, changes)
-	waitVersionStatus(t, ctx, leaderAddr, kbID, trimmed, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
+	waitVersionReady(t, ctx, leaderAddr, kbID, trimmed, indexBuildTimeout())
 	awaitOneReplicaArtifact(t, kbID, trimmed, 120*time.Second)
 	afterDelete := artifactBytesByNode(t, kbID, trimmed)
 	reuse := awaitVersionEvent(t, appendLogMessage, kbID, trimmed, reuseWait())
@@ -863,17 +875,25 @@ func TestT4_MultiVersionEviction(t *testing.T) {
 			})
 		}
 		parent = writeChanges(t, ctx, leaderAddr, kbID, parent, changes)
-		waitVersionStatus(t, ctx, leaderAddr, kbID, parent, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
+		waitVersionReady(t, ctx, leaderAddr, kbID, parent, indexBuildTimeout())
 		ids = append(ids, parent)
 	}
 	t.Logf("built %d versions: %v", len(ids), ids)
 
-	// Every version must be servable on the replica under test before rotation
-	// starts, otherwise a failure would be blamed on rotation when it is really a
-	// missing artifact.
+	// Every version must have a real on-disk index artifact on the replica under
+	// test before rotation starts (not merely a brute-force scan), so rotation
+	// genuinely exercises LRU eviction and reload.
 	target := storageAddrs[0]
 	for _, id := range ids {
 		awaitServable(t, ctx, target, kbID, id, indexBuildTimeout())
+		deadline := time.Now().Add(indexBuildTimeout())
+		for !replicaHasIndex(ctx, target, kbID, id) {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for index artifact of %s v%d on %s before eviction rotation", kbID, id, target)
+			}
+			_, _ = serveFrom(ctx, target, kbID, id)
+			time.Sleep(500 * time.Millisecond)
+		}
 	}
 
 	// Rotate: ask for each version in turn, several times around, and require every

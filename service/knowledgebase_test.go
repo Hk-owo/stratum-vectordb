@@ -224,10 +224,9 @@ func TestKnowledgeBaseService_RollbackVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create v1: %v", err)
 	}
-	// It is PENDING by default; mark it as READY to allow rollback.
-	_ = h.raftNode.ProposeMarkVersionDataDurable(context.Background(), v1)
-	if err := h.raftNode.ProposeUpdateVersionStatus(context.Background(), v1, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("v1 READY: %v", err)
+	// It is PENDING by default; mark its data durable to allow rollback.
+	if err := h.raftNode.ProposeMarkVersionDataDurable(context.Background(), v1); err != nil {
+		t.Fatalf("v1 DURABLE: %v", err)
 	}
 
 	if _, err := h.svc.RollbackVersion(context.Background(), &pb.RollbackVersionRequest{
@@ -465,21 +464,19 @@ func TestKnowledgeBaseService_DeleteVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create v1: %v", err)
 	}
-	_ = h.raftNode.ProposeMarkVersionDataDurable(ctx, v1)
-	if err := h.raftNode.ProposeUpdateVersionStatus(ctx, v1, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("v1 READY: %v", err)
+	if err := h.raftNode.ProposeMarkVersionDataDurable(ctx, v1); err != nil {
+		t.Fatalf("v1 DURABLE: %v", err)
 	}
 	if err := h.raftNode.ProposeRollback(ctx, createResp.KnowledgeBaseId, v1); err != nil {
 		t.Fatalf("activate v1: %v", err)
 	}
-	// v1 is active. Fork a second version and make it READY.
+	// v1 is active. Fork a second version and make it durable.
 	v2, err := h.raftNode.ProposeCreateVersion(ctx, createResp.KnowledgeBaseId, v1)
 	if err != nil {
 		t.Fatalf("create v2: %v", err)
 	}
-	_ = h.raftNode.ProposeMarkVersionDataDurable(ctx, v2)
-	if err := h.raftNode.ProposeUpdateVersionStatus(ctx, v2, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("v2 READY: %v", err)
+	if err := h.raftNode.ProposeMarkVersionDataDurable(ctx, v2); err != nil {
+		t.Fatalf("v2 DURABLE: %v", err)
 	}
 
 	// Deleting the active version is rejected.
@@ -547,29 +544,24 @@ func kbSvcTestHarnessWithChain(t *testing.T, h *kbSvcTestHarness) (string, int64
 	if err != nil {
 		t.Fatalf("create v1: %v", err)
 	}
-	// READY before anything forks off it: the state machine rejects a PENDING
-	// parent, so the chain can only grow once v1 has been built.
-	_ = h.raftNode.ProposeMarkVersionDataDurable(ctx, v1)
-	if err := h.raftNode.ProposeUpdateVersionStatus(ctx, v1, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("v1 READY: %v", err)
+	// Durable before anything forks off it: the state machine rejects a PENDING
+	// parent, so the chain can only grow once v1's data is durable.
+	if err := h.raftNode.ProposeMarkVersionDataDurable(ctx, v1); err != nil {
+		t.Fatalf("v1 DURABLE: %v", err)
 	}
 	v2, err := h.raftNode.ProposeCreateVersion(ctx, kbID, v1)
 	if err != nil {
 		t.Fatalf("create v2: %v", err)
 	}
-	for _, v := range []int64{v1, v2} {
-		_ = h.raftNode.ProposeMarkVersionDataDurable(ctx, v)
-		if err := h.raftNode.ProposeUpdateVersionStatus(ctx, v, types.IndexStatusReady, 0); err != nil {
-			t.Fatalf("v%d READY: %v", v, err)
-		}
+	if err := h.raftNode.ProposeMarkVersionDataDurable(ctx, v2); err != nil {
+		t.Fatalf("v2 DURABLE: %v", err)
 	}
 	v3, err := h.raftNode.ProposeCreateVersion(ctx, kbID, v2)
 	if err != nil {
 		t.Fatalf("create v3: %v", err)
 	}
-	_ = h.raftNode.ProposeMarkVersionDataDurable(ctx, v3)
-	if err := h.raftNode.ProposeUpdateVersionStatus(ctx, v3, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("v3 READY: %v", err)
+	if err := h.raftNode.ProposeMarkVersionDataDurable(ctx, v3); err != nil {
+		t.Fatalf("v3 DURABLE: %v", err)
 	}
 	return kbID, v1, v2, v3
 }

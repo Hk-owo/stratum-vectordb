@@ -16,11 +16,9 @@ func TestMigrationManifestStableAcrossOrderAndIndexOnlyChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	versions[0], versions[1] = versions[1], versions[0]
-	versions[0].IndexStatus = types.IndexStatusReady
-	versions[0].IndexReadyNodes = []int64{9}
 	second, err := BuildMigrationManifest("kb", 2, versions)
 	if err != nil || first.Hash() != second.Hash() {
-		t.Fatal("advisory index updates changed DATA requirements", err)
+		t.Fatal("reordering versions changed DATA manifest", err)
 	}
 	versions[0].DataStatus = types.DataStatusPending
 	if _, err := BuildMigrationManifest("kb", 2, versions); !errors.Is(err, serrors.ErrMigrationBusy) {

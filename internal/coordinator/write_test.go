@@ -451,6 +451,11 @@ func (im *testIndexManager) LoadedCount() int             { return 0 }
 func (im *testIndexManager) IndexExists(_ context.Context, kbID string, versionID int64) (bool, error) {
 	return false, nil
 }
+func (im *testIndexManager) BuildCircuitOpen(string, int64) (index.BuildFailureSnapshot, bool) {
+	return index.BuildFailureSnapshot{}, false
+}
+func (im *testIndexManager) ClearBuildFailure(string, int64)            {}
+func (im *testIndexManager) FailedBuilds() []index.BuildFailureSnapshot { return nil }
 
 func (im *testIndexManager) triggeredCount() int {
 	im.mu.Lock()
@@ -496,24 +501,14 @@ func (r *testRaftNode) ProposeCreateVersion(_ context.Context, kbID string, pare
 		ParentVersionID: parentVersionID,
 		KBID:            kbID,
 		CreatedAt:       time.Now().Unix(),
-		IndexStatus:     types.IndexStatusPending,
 	}
 	return v, nil
 }
 
-func (r *testRaftNode) ProposeMarkVersionFailedPermanent(_ context.Context, _ string, _ int64, _ types.FailureSide, _ string, _ int32) error {
+func (r *testRaftNode) ProposeMarkVersionFailedPermanent(_ context.Context, _ string, _ int64, _ string, _ int32) error {
 	return nil
 }
 
-// ProposeRetryVersion mirrors the revocation ForceRetryVersion drives (§10.1):
-// this stub is not exercised by it, so there is nothing to record.
-func (r *testRaftNode) ProposeRetryVersion(_ context.Context, _ string, _ int64, _ types.FailureSide) error {
-	return nil
-}
-
-func (r *testRaftNode) ProposeUpdateVersionStatus(_ context.Context, versionID int64, status types.IndexStatus, _ int64) error {
-	return nil
-}
 func (r *testRaftNode) ProposeMarkVersionDataDurable(_ context.Context, _ int64) error {
 	return nil
 }

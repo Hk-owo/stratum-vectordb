@@ -5,6 +5,10 @@ import (
 	"sort"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	pb "stratum/api/proto/stratum"
 	serrors "stratum/internal/errors"
 	"stratum/internal/storage"
 )
@@ -155,4 +159,57 @@ func forwardDirectoryNodes[T any](r *Router, ctx context.Context, fn func(int, c
 	}
 	defer release()
 	return forwardPeers(r, ctx, "", 0, nil, peers, fn, started)
+}
+
+func forwardTargetDirectoryNode[T any](r *Router, ctx context.Context, targetNodeID int64, kbID string, fn func(int, context.Context) (T, error), started time.Time) (T, error) {
+	var zero T
+	if r.routes == nil {
+		return zero, serrors.ToGRPCStatus(serrors.ErrPlacementUnknown)
+	}
+	lookup := func() (storage.Node, bool, uint64) {
+		r.routes.mu.RLock()
+		defer r.routes.mu.RUnlock()
+		if !r.routes.ready || r.routes.snapshot.directory == nil {
+			return storage.Node{}, false, r.routes.serial
+		}
+		n, ok := r.routes.snapshot.directory.Nodes[targetNodeID]
+		if !ok || n.State == storage.NodeRetired {
+			return storage.Node{}, false, r.routes.serial
+		}
+		return n, true, r.routes.serial
+	}
+	node, ok, serial := lookup()
+	if !ok {
+		r.routes.RefreshAfter(ctx, serial)
+		node, ok, _ = lookup()
+	}
+	if !ok {
+		return zero, status.Errorf(codes.NotFound, "router: target storage node %d not found in directory", targetNodeID)
+	}
+	peers, release, err := r.storagePool.acquire([]storage.Node{node})
+	if err != nil {
+		return zero, serrors.ToGRPCStatus(err)
+	}
+	defer release()
+	return forwardPeers(r, ctx, kbID, 0, nil, peers, fn, started)
+}
+
+func forwardTargetStaticNode[T any](r *Router, ctx context.Context, targetNodeID int64, fn func(int, context.Context) (T, error)) (T, error) {
+	var zero T
+	n := len(r.storageAddrs)
+	if n == 0 {
+		n = len(r.controlAddrs)
+	}
+	for i := 0; i < n; i++ {
+		if i >= len(r.admins) || r.admins[i] == nil {
+			continue
+		}
+		stCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		st, err := r.admins[i].GetClusterStatus(stCtx, &pb.GetClusterStatusRequest{})
+		cancel()
+		if err == nil && st.GetNodeId() == targetNodeID {
+			return fn(i, ctx)
+		}
+	}
+	return zero, status.Errorf(codes.NotFound, "router: target storage node %d not found", targetNodeID)
 }

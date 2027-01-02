@@ -67,8 +67,7 @@ func TestLocalDataPlane_CursorEvidence(t *testing.T) {
 		{"empty_root", []types.VersionMeta{empty(60), docs(61), docs(62)}, []int64{61, 62}, 0, 62},
 		{"empty_kb", []types.VersionMeta{empty(71), empty(72)}, nil, 0, 72},
 		{"missing_digest", []types.VersionMeta{empty(10), {VersionID: 11, DataStatus: types.DataStatusDurable}}, []int64{10}, 0, 10},
-		{"ready_without_data", []types.VersionMeta{{VersionID: 80, IndexStatus: types.IndexStatusReady}, {VersionID: 81, IndexStatus: types.IndexStatusReady}}, nil, 0, 0},
-		{"pending", []types.VersionMeta{{VersionID: 71, IndexStatus: types.IndexStatusPending}, {VersionID: 72, IndexStatus: types.IndexStatusPending}}, nil, 0, 0},
+		{"pending", []types.VersionMeta{{VersionID: 71, DataStatus: types.DataStatusPending}, {VersionID: 72, DataStatus: types.DataStatusPending}}, nil, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const kb = "kb"

@@ -70,8 +70,7 @@ func TestT4_UnconvergedReplicaDoesNotAnswerEmpty(t *testing.T) {
 	kbID := createKB(t, ctx, "stale-replica")
 	versionID := writeDocumentThroughControl(t, ctx, kbID, "doc-1",
 		"尚未收敛的副本必须说“我还不能服务这个版本”，而不是“这里没有匹配的文档”。")
-	waitVersionStatus(t, ctx, nodeAddrs[0], kbID, versionID,
-		pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
+	waitVersionReady(t, ctx, nodeAddrs[0], kbID, versionID, indexBuildTimeout())
 	startNode(t, storageServices[down])
 	t.Logf("kb=%s v=%d written while %s was down; it restarted and is catching up",
 		kbID, versionID, storageServices[down])

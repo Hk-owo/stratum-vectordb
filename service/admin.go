@@ -314,15 +314,10 @@ func (s *AdminServiceImpl) HealthCheck(ctx context.Context, req *pb.HealthCheckR
 func (s *AdminServiceImpl) GetSystemStatus(ctx context.Context, req *pb.GetSystemStatusRequest) (*pb.GetSystemStatusResponse, error) {
 	health, _ := s.HealthCheck(ctx, &pb.HealthCheckRequest{})
 
-	// Scan all KBs for stuck (FAILED) versions, Deleting versions, and
-	// delete-failed KBs.
-	var stuckVersions []*pb.StuckVersion
 	var deletingVersions []*pb.StuckVersion
 	var pendingVersions []types.VersionMeta
 	var failedPermanent []*pb.FailedVersion
 	var deleteFailed []string
-	// §7.5: why the reclaim watermark is not moving, per knowledge base. Collected in the
-	// same walk as the rest, because the question is asked of the same knowledge-base list.
 	var reclaimBlocked []*pb.ReclaimBlockedKB
 	reclaimJudgeable := false
 	if kbs, err := s.raftNode.ListKnowledgeBases(ctx); err == nil {
@@ -339,35 +334,14 @@ func (s *AdminServiceImpl) GetSystemStatus(ctx context.Context, req *pb.GetSyste
 					deletingVersions = append(deletingVersions, &pb.StuckVersion{
 						KbId:      v.KBID,
 						VersionId: v.VersionID,
-						// UpdatedAt carries the version's creation time as
-						// the best available proxy for "when did this
-						// deletion start".
 						UpdatedAt: v.CreatedAt,
 					})
 					continue
 				}
-				// 只认可重试的 FAILED（stuck = 卡在那儿等重试）。这里不能用
-				// IndexStatus.IsFailed()：本分支以 continue 结尾，把终态的
-				// FAILED_PERMANENT 一并收进来，就会让下面专门收集终态的
-				// failedPermanent 永远收不到东西。
-				if v.IndexStatus == types.IndexStatusFailed {
-					stuckVersions = append(stuckVersions, &pb.StuckVersion{
-						KbId:        v.KBID,
-						VersionId:   v.VersionID,
-						IndexStatus: pb.IndexStatus(v.IndexStatus),
-						// VersionMeta has no separate status-updated timestamp;
-						// use the creation time as the best available proxy.
-						UpdatedAt: v.CreatedAt,
-					})
-					continue
-				}
-				if v.IndexStatus == types.IndexStatusPending {
+				if v.DataStatus == types.DataStatusPending {
 					pendingVersions = append(pendingVersions, v)
 				}
 			}
-			// The terminal verdicts of this knowledge base, collected by the same
-			// function ListFailedVersions answers from — so the two cannot drift
-			// apart about what "waiting for a human" means.
 			failedPermanent = append(failedPermanent, failedVersionsOf(versions)...)
 
 			// §7.5: which replicas kept THIS knowledge base's reclaim watermark unavailable
@@ -417,31 +391,17 @@ func (s *AdminServiceImpl) GetSystemStatus(ctx context.Context, req *pb.GetSyste
 
 	return &pb.GetSystemStatusResponse{
 		Health:                  health,
-		StuckVersions:           stuckVersions,
 		DeleteFailedKbs:         deleteFailed,
 		DeletingVersions:        deletingVersions,
 		WalAlerts:               walAlerts,
 		ResourceUsage:           resourceUsage,
 		DataMissingVersions:     dataMissing,
 		FailedPermanentVersions: failedPermanent,
-		// §8.6(d): an active version whose dead weight cannot be collected because
-		// too few replicas would remain serving. Nothing else will clear it — the
-		// remedy is a larger replica count — so it belongs next to the other
-		// "needs a human" signals rather than in a log nobody tails.
-		GcBlockedVersions: s.gcBlockedVersions(),
-		// §7.5: the reclaim watermark is deliberately conservative, so a required replica
-		// that is merely away holds it still — which stops WAL reclamation for that
-		// knowledge base, and stops it silently. The remedy
-		// (dropping the node from storage.nodes) is an operator's decision, so the
-		// diagnosis belongs beside the other "needs a human" signals rather than only in a
-		// log line.
+		GcBlockedVersions:       s.gcBlockedVersions(),
 		Reclaim: &pb.ReclaimDiagnostics{
 			JudgementAvailable: reclaimJudgeable,
 			Blocked:            reclaimBlocked,
 		},
-		// This node's own state (docs/已实施/storage-node-state-machine-plan.md §6.1).
-		// It answers a different question from every field above: those name
-		// conditions that need a human, this one describes the node itself.
 		NodeState:     s.nodeStatePayload(),
 		VersionStates: s.versionStatePayload(),
 	}, nil
@@ -560,10 +520,9 @@ func (s *AdminServiceImpl) collectDataMissingVersions(ctx context.Context, versi
 	out := make([]*pb.StuckVersion, 0, len(missing))
 	for _, v := range missing {
 		out = append(out, &pb.StuckVersion{
-			KbId:        v.KBID,
-			VersionId:   v.VersionID,
-			IndexStatus: pb.IndexStatus(v.IndexStatus),
-			UpdatedAt:   v.CreatedAt,
+			KbId:      v.KBID,
+			VersionId: v.VersionID,
+			UpdatedAt: v.CreatedAt,
 		})
 	}
 	return out
@@ -610,21 +569,18 @@ func (s *AdminServiceImpl) RebuildIndex(ctx context.Context, req *pb.RebuildInde
 	if err := s.requireVersionInKB(ctx, kbID, versionID); err != nil {
 		return nil, stratumerrors.ToGRPCStatus(err)
 	}
-
-	// Set status to PENDING, then trigger build.
-	// nodeID 0: this is the control layer's verdict about the version, not a
-	// replica reporting that it serves it.
-	if err := s.raftNode.ProposeUpdateVersionStatus(ctx, versionID, 0, 0); err != nil { // 0 = IndexStatusPending
+	v, err := s.raftNode.GetVersion(ctx, kbID, versionID)
+	if err != nil {
 		return nil, stratumerrors.ToGRPCStatus(err)
 	}
+	if v.DataStatus != types.DataStatusDurable {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"version %d has no durable data yet (data_status=%s)", versionID, v.DataStatus)
+	}
 
-	// Register the request with the retention policy BEFORE triggering the build.
-	// An explicit rebuild is "this version is wanted here, now", and the version
-	// is normally outside the newest-N window — that is why someone had to
-	// rebuild it. The order matters: builds are asynchronous, and a small one can
-	// finish — running the post-build retention pass — before the registration
-	// would have executed, leaving the artifact unprotected at the exact moment
-	// it is freshest.
+	// Clear any local build circuit breaker and shield from retention before
+	// scheduling the async build.
+	s.indexManager.ClearBuildFailure(kbID, versionID)
 	s.indexManager.RecordInterest(kbID, versionID)
 
 	if err := s.indexManager.TriggerBuild(ctx, kbID, versionID); err != nil {
@@ -640,20 +596,16 @@ func (s *AdminServiceImpl) WarmupVersion(ctx context.Context, req *pb.WarmupVers
 	if err := s.requireVersionInKB(ctx, kbID, versionID); err != nil {
 		return nil, stratumerrors.ToGRPCStatus(err)
 	}
-
-	// Warmup rebuilds and re-homes the version's index in memory. Mark the
-	// version PENDING first so the console shows "warming up" and refuses
-	// rollback/parenting while the async build runs, then trigger the build
-	// exactly like RebuildIndex. Completion is reported via the registered
-	// BuildCompleteCallback, which flips the status back to READY/FAILED.
-	if err := s.raftNode.ProposeUpdateVersionStatus(ctx, versionID, types.IndexStatusPending, 0); err != nil { // nodeID 0: see RebuildIndex
+	v, err := s.raftNode.GetVersion(ctx, kbID, versionID)
+	if err != nil {
 		return nil, stratumerrors.ToGRPCStatus(err)
 	}
+	if v.DataStatus != types.DataStatusDurable {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"version %d has no durable data yet (data_status=%s)", versionID, v.DataStatus)
+	}
 
-	// Same as RebuildIndex — warming a version up is asking the node to keep it
-	// ready, so the retention policy must not drop the artifact afterwards — and
-	// for the same reason the registration goes first: the build it starts is
-	// asynchronous, so the shield has to be on disk before that build can finish.
+	s.indexManager.ClearBuildFailure(kbID, versionID)
 	s.indexManager.RecordInterest(kbID, versionID)
 
 	if err := s.indexManager.TriggerBuild(ctx, kbID, versionID); err != nil {
@@ -663,26 +615,12 @@ func (s *AdminServiceImpl) WarmupVersion(ctx context.Context, req *pb.WarmupVers
 	return &pb.WarmupVersionResponse{Success: true}, nil
 }
 
-// failedVersionsOf collects the versions the control layer declared
-// FAILED_PERMANENT on either side (docs/参考/历史/Stratum_设计文档v13.md §10.1, §10.1b).
-//
-// Either side's verdict counts: a version whose data will never arrive is just as
-// dead as one whose index never built, and leaving the data side out would hide
-// exactly the failures the storage layer reports most often (§10.1b). A version
-// already marked Deleting is excluded — it is on its way out and is reported as such
-// by deleting_versions, so listing it as "waiting for an operator" would ask someone
-// to act on something already being removed.
-//
-// One function for both callers (GetSystemStatus and ListFailedVersions), so the two
-// cannot drift apart about what "waiting for a human" means.
+// failedVersionsOf collects versions whose data was declared
+// DATA_FAILED_PERMANENT and are not already being deleted.
 func failedVersionsOf(versions []types.VersionMeta) []*pb.FailedVersion {
 	var out []*pb.FailedVersion
 	for _, v := range versions {
-		if v.Deleting {
-			continue
-		}
-		if v.IndexStatus != types.IndexStatusFailedPermanent &&
-			v.DataStatus != types.DataStatusFailedPermanent {
+		if v.Deleting || v.DataStatus != types.DataStatusFailedPermanent {
 			continue
 		}
 		out = append(out, &pb.FailedVersion{
@@ -690,25 +628,12 @@ func failedVersionsOf(versions []types.VersionMeta) []*pb.FailedVersion {
 			VersionId:    v.VersionID,
 			Reason:       v.FailureReason,
 			FailureCount: v.FailureCount,
-			// The side the verdict settled, recorded at apply time rather than
-			// inferred from the two statuses: a version can end up terminal on BOTH
-			// sides, and then only the stored side says which one the cause chain
-			// describes.
-			Side: pb.FailureSide(v.FailureSide),
 		})
 	}
 	return out
 }
 
-// ListFailedVersions implements AdminServiceServer: the queue of versions waiting
-// for a human (docs/参考/历史/Stratum_设计文档v13.md §10.1). Nothing retries them automatically, so
-// this list IS the work — an operator should not have to read it out of
-// GetSystemStatus's much larger payload.
-//
-// A read of the replicated metadata, which is why any node holding it can answer.
-// The knowledge base is optional because the two questions are different ones:
-// "this knowledge base has a version stuck" (kb_id set) and "is anything else
-// stuck?" (kb_id empty).
+// ListFailedVersions implements AdminServiceServer.
 func (s *AdminServiceImpl) ListFailedVersions(ctx context.Context, req *pb.ListFailedVersionsRequest) (*pb.ListFailedVersionsResponse, error) {
 	if kbID := req.GetKnowledgeBaseId(); kbID != "" {
 		versions, err := s.raftNode.ListVersions(ctx, kbID)
@@ -726,64 +651,11 @@ func (s *AdminServiceImpl) ListFailedVersions(ctx context.Context, req *pb.ListF
 	for _, kb := range kbs {
 		versions, err := s.raftNode.ListVersions(ctx, kb.KBID)
 		if err != nil {
-			// One unreadable knowledge base must not hide the others: this call is
-			// made when something is already wrong, and a partial answer beats an
-			// error that names nothing.
 			continue
 		}
 		out = append(out, failedVersionsOf(versions)...)
 	}
 	return &pb.ListFailedVersionsResponse{Versions: out}, nil
-}
-
-// ForceRetryVersion implements AdminServiceServer: an operator revoking the index
-// side's terminal verdict and asking for another build
-// (docs/参考/历史/Stratum_设计文档v13.md §10.1).
-//
-// The DATA side is not retried here, and that refusal is explicit rather than quiet:
-// its verdict says the version's data will never arrive, so a rebuild would have
-// nothing to build from. The operator's answer there is ForceAbandonVersion, and a
-// caller who asks anyway is told exactly that instead of getting a success that
-// means nothing.
-//
-// A version that is not index-terminal is refused by the state machine
-// (ErrVersionNotFailedPermanent), which is where that rule belongs: every replica
-// reaches the same verdict there, while a proposer that decided it could disagree
-// with the state it is writing into.
-func (s *AdminServiceImpl) ForceRetryVersion(ctx context.Context, req *pb.ForceRetryVersionRequest) (*pb.ForceRetryVersionResponse, error) {
-	kbID, versionID := req.GetKnowledgeBaseId(), req.GetVersionId()
-	if kbID == "" || versionID == 0 {
-		return nil, stratumerrors.ToGRPCStatus(fmt.Errorf("%w: knowledge_base_id and version_id are required", stratumerrors.ErrInvalidArgument))
-	}
-	if s.indexManager == nil {
-		return nil, status.Error(codes.Unimplemented, "this node holds no index, so it cannot rebuild a version")
-	}
-
-	// §F: one version, one read — see RaftNode.GetVersion.
-	v, err := s.raftNode.GetVersion(ctx, kbID, versionID)
-	if err != nil {
-		return nil, stratumerrors.ToGRPCStatus(err)
-	}
-	if v.DataStatus == types.DataStatusFailedPermanent {
-		return nil, status.Errorf(codes.FailedPrecondition,
-			"version %d's data side is FAILED_PERMANENT: its data will never arrive, so its index cannot be rebuilt — abandon the version instead (ForceAbandonVersion)", versionID)
-	}
-
-	if err := s.raftNode.ProposeRetryVersion(ctx, kbID, versionID, types.FailureSideIndex); err != nil {
-		return nil, stratumerrors.ToGRPCStatus(err)
-	}
-
-	// Register the request with the retention policy BEFORE triggering the build,
-	// exactly as RebuildIndex does and for the same reason: a version someone had to
-	// retry is normally outside the newest-N window — that is why a human was needed —
-	// and the build is asynchronous, so a small one could finish (running the
-	// post-build retention pass) before a later registration would have protected its
-	// artifact.
-	s.indexManager.RecordInterest(kbID, versionID)
-	if err := s.indexManager.TriggerBuild(ctx, kbID, versionID); err != nil {
-		return nil, stratumerrors.ToGRPCStatus(err)
-	}
-	return &pb.ForceRetryVersionResponse{Success: true, Side: pb.FailureSide(types.FailureSideIndex)}, nil
 }
 
 // ForceAbandonVersion implements AdminServiceServer: the other answer to a terminal
@@ -821,11 +693,10 @@ func (s *AdminServiceImpl) ForceAbandonVersion(ctx context.Context, req *pb.Forc
 	if err != nil {
 		return nil, stratumerrors.ToGRPCStatus(err)
 	}
-	if v.IndexStatus != types.IndexStatusFailedPermanent &&
-		v.DataStatus != types.DataStatusFailedPermanent {
+	if v.DataStatus != types.DataStatusFailedPermanent {
 		return nil, status.Errorf(codes.FailedPrecondition,
-			"version %d carries no FAILED_PERMANENT verdict (index=%s, data=%s): a healthy version is DeleteVersion's business",
-			versionID, v.IndexStatus, v.DataStatus)
+			"version %d carries no DATA_FAILED_PERMANENT verdict (data=%s): a healthy version is DeleteVersion's business",
+			versionID, v.DataStatus)
 	}
 
 	deleted, err := markVersionDeletingThenCleanUp(ctx, s.raftNode, s.deleteVersionCoord, s.logger,

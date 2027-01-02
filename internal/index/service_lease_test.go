@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"stratum/internal/storage"
-	"stratum/internal/types"
 )
 
 func TestServiceLeaseExpiredBuildDoesNotPublishFailedOrReady(t *testing.T) {
@@ -23,7 +22,7 @@ func TestServiceLeaseExpiredBuildDoesNotPublishFailedOrReady(t *testing.T) {
 	im := newIndexManagerWithData(t, WithServiceLease(gate))
 	defer im.Close()
 	var calls atomic.Int32
-	im.RegisterBuildCallback(func(string, int64, types.IndexStatus) error { calls.Add(1); return nil })
+	im.RegisterBuildCallback(func(string, int64) error { calls.Add(1); return nil })
 	im.listDocIDs = func(ctx context.Context, _ string, _ int64) ([]string, error) {
 		gate.Pause()
 		return nil, context.Canceled
@@ -60,7 +59,7 @@ func TestServiceLeaseContextCallbackCancelsInFlightReport(t *testing.T) {
 	im := newIndexManagerWithData(t, WithServiceLease(gate))
 	defer im.Close()
 	var calls atomic.Int32
-	im.RegisterBuildContextCallback(func(ctx context.Context, _ string, _ int64, _ types.IndexStatus) error {
+	im.RegisterBuildContextCallback(func(ctx context.Context, _ string, _ int64) error {
 		calls.Add(1)
 		gate.Pause()
 		select {
@@ -79,7 +78,7 @@ func TestServiceLeaseContextCallbackCancelsInFlightReport(t *testing.T) {
 	im.mu.Lock()
 	callbacks := im.callbacksLocked(ctx)
 	im.mu.Unlock()
-	im.invokeCallback(callbacks[0], "kb", 1, types.IndexStatusReady, ctx)
+	im.invokeCallback(callbacks[0], "kb", 1, ctx)
 	if calls.Load() != 1 {
 		t.Fatal("expired report retried", calls.Load())
 	}

@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	stratumerrors "stratum/internal/errors"
-	"stratum/internal/types"
 )
 
 // GetVersion exists so the await path can read ONE version instead of the whole
@@ -22,7 +21,7 @@ func TestGetVersion_AgreesWithListVersions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProposeCreateVersion(v1): %v", err)
 	}
-	mustUpdateStatus(t, r, v1, types.IndexStatusReady)
+	mustMarkDurable(t, r, v1)
 	v2, err := r.ProposeCreateVersion(ctx, "kb1", v1)
 	if err != nil {
 		t.Fatalf("ProposeCreateVersion(v2): %v", err)
@@ -46,7 +45,6 @@ func TestGetVersion_AgreesWithListVersions(t *testing.T) {
 		// caller see different states for one version".
 		if got.VersionID != want.VersionID ||
 			got.ParentVersionID != want.ParentVersionID ||
-			got.IndexStatus != want.IndexStatus ||
 			got.DataStatus != want.DataStatus ||
 			got.DocIDSetHash != want.DocIDSetHash ||
 			got.Deleting != want.Deleting {

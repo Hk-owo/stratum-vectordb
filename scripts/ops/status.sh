@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # status.sh — Stratum 系统状态总览。
 #
-# 汇总 AdminService.GetSystemStatus 的输出，把需要人处置的东西都列出来：
+# 汇总 AdminService.GetSystemStatus 的集群级输出，把需要人处置的东西都列出来：
 #   - 健康（三态）
-#   - 卡住的版本：index_status 为 FAILED，可用 kb-rebuild.sh 重建
-#   - 永久失败的版本：控制层判了 FAILED_PERMANENT（§10.1），没有东西会自动重试，
-#     只能由人重试或放弃（kb-rebuild.sh / kb-discard-version.sh）
+#   - 永久失败的版本：控制层判了 DATA_FAILED_PERMANENT（§10.1），没有东西会自动重试，
+#     只能由人用同一幂等键重发或放弃（kb-discard-version.sh）
+#   - 注：索引构建熔断为存储节点本地内存状态，监控请逐节点采集 /metrics 的
+#     stratum_index_build_circuit_open，定向重建用 kb-rebuild.sh --target-node-id <节点ID>
 #   - 数据缺失的版本：PENDING 且没有任何候选副本持有它的数据（§7.12）——自己
 #     好不了，只有写入方用同一个幂等键重发才能救（kb-version-create.sh
 #     --client-request-id）
@@ -48,31 +49,17 @@ health_details=$(echo "$raw" | jq -r '.health.details // empty')
 echo "== 健康状态: $(proto_enum_short "$health_status")"
 [[ -n "$health_details" ]] && echo "   详情: $health_details"
 
-# status_enum 把 proto 全名削短，只用于显示（PROTO 名太长，满屏都是前缀）。
-# jq 里写死了这份映射，因为 jq 调不到 lib.sh 的 proto_enum_short。
-STATUS_FILTER='def short: sub("^(INDEX|DATA|KB|HEALTH)_STATUS_"; "") | sub("^FAILURE_SIDE_"; "");'
-
 echo
-echo "== 卡住的版本（索引构建失败，可用 kb-rebuild.sh 重建）"
-stuck=$(echo "$raw" | jq -r '[.stuck_versions[]?] | length')
-if [[ "$stuck" -eq 0 ]]; then
-  echo "  无"
-else
-  echo "$raw" | jq -r "$STATUS_FILTER"'
-    .stuck_versions[]? | "  KB: \(.kb_id)  版本: \(.version_id)  索引状态: \(.index_status|short)  更新时间: \(.updated_at)"'
-fi
-
-echo
-echo "== 永久失败的版本（§10.1：控制层已判定，没有东西会自动重试）"
+echo "== 永久失败的版本（§10.1：控制层已判定 DATA_FAILED_PERMANENT，不会自动重试）"
 permanent=$(echo "$raw" | jq -r '[.failed_permanent_versions[]?] | length')
 if [[ "$permanent" -eq 0 ]]; then
   echo "  无"
 else
-  echo "$raw" | jq -r "$STATUS_FILTER"'
+  echo "$raw" | jq -r '
     .failed_permanent_versions[]? |
-    "  KB: \(.kb_id)  版本: \(.version_id)  侧: \(.side|short)  失败 \(.failure_count) 次  原因: \(.reason)"'
-  echo "  处置：数据侧 → 用同一幂等键重发（kb-version-create.sh --client-request-id）；"
-  echo "        索引侧 → kb-rebuild.sh <KB> <版本>；都不想要 → kb-discard-version.sh"
+    "  KB: \(.kb_id)  版本: \(.version_id)  失败 \(.failure_count // 0) 次  原因: \(.reason // "")"'
+  echo '  处置：调用 AdminService.ForceAbandonVersion（或在控制台点击「放弃」）清理该失败版本，'
+  echo '        如需重写请作为新写入提交（勿复用旧幂等键）。'
 fi
 
 echo
@@ -81,8 +68,8 @@ data_missing=$(echo "$raw" | jq -r '[.data_missing_versions[]?] | length')
 if [[ "$data_missing" -eq 0 ]]; then
   echo "  无"
 else
-  echo "$raw" | jq -r "$STATUS_FILTER"'
-    .data_missing_versions[]? | "  KB: \(.kb_id)  版本: \(.version_id)  索引状态: \(.index_status|short)"'
+  echo "$raw" | jq -r '
+    .data_missing_versions[]? | "  KB: \(.kb_id)  版本: \(.version_id)  更新时间: \(.updated_at // 0)"'
 fi
 
 echo
@@ -91,8 +78,8 @@ deleting=$(echo "$raw" | jq -r '[.deleting_versions[]?] | length')
 if [[ "$deleting" -eq 0 ]]; then
   echo "  无"
 else
-  echo "$raw" | jq -r "$STATUS_FILTER"'
-    .deleting_versions[]? | "  KB: \(.kb_id)  版本: \(.version_id)  索引状态: \(.index_status|short)"'
+  echo "$raw" | jq -r '
+    .deleting_versions[]? | "  KB: \(.kb_id)  版本: \(.version_id)  更新时间: \(.updated_at // 0)"'
 fi
 
 echo
@@ -134,6 +121,6 @@ echo "$raw" | jq -r '
 
 # 有需要人处置的条目就给非零退出码，方便监控脚本感知。FAILED_PERMANENT 与
 # data_missing 也算：它们不会自愈，不报出来就等于没人知道。
-if [[ "$stuck" -gt 0 || "$deleted_failed" -gt 0 || "$permanent" -gt 0 || "$data_missing" -gt 0 ]]; then
+if [[ "$deleted_failed" -gt 0 || "$permanent" -gt 0 || "$data_missing" -gt 0 ]]; then
   exit 1
 fi

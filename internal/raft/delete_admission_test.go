@@ -20,16 +20,13 @@ func TestDeleteBlockedByPending_DecisionTable(t *testing.T) {
 		v    types.VersionMeta
 		want bool
 	}{
-		{"data still writing", types.VersionMeta{IndexStatus: types.IndexStatusPending, DataStatus: types.DataStatusPending}, true},
-		{"data durable, index building", types.VersionMeta{IndexStatus: types.IndexStatusPending, DataStatus: types.DataStatusDurable}, true},
+		{"data still writing", types.VersionMeta{DataStatus: types.DataStatusPending}, true},
+		{"data durable", types.VersionMeta{DataStatus: types.DataStatusDurable}, false},
 		{
 			// The case this rule exists for: the version will never finish
 			// writing, and §10.6 has already reclaimed what had landed.
-			"data terminal", types.VersionMeta{IndexStatus: types.IndexStatusPending, DataStatus: types.DataStatusFailedPermanent}, false,
+			"data terminal", types.VersionMeta{DataStatus: types.DataStatusFailedPermanent}, false,
 		},
-		{"index ready", types.VersionMeta{IndexStatus: types.IndexStatusReady, DataStatus: types.DataStatusDurable}, false},
-		{"index failed (retryable)", types.VersionMeta{IndexStatus: types.IndexStatusFailed, DataStatus: types.DataStatusDurable}, false},
-		{"index terminal", types.VersionMeta{IndexStatus: types.IndexStatusFailedPermanent, DataStatus: types.DataStatusPending}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -40,10 +37,7 @@ func TestDeleteBlockedByPending_DecisionTable(t *testing.T) {
 	}
 }
 
-// A version whose DATA side reached the terminal verdict must be deletable. Before
-// this, both exits refused it — DeleteVersion read IndexStatus (still PENDING, since
-// only one side is settled) and DiscardVersion demands a PENDING DATA side — so a
-// data-side verdict stranded the version in the chain with no API able to remove it.
+// A version whose DATA side reached the terminal verdict must be deletable.
 func TestStateMachine_Apply_MarkVersionDeleting_DataTerminalVersionIsDeletable(t *testing.T) {
 	sm, w := newTestSM(t)
 	ctx := proposeCtx(t)
@@ -51,23 +45,21 @@ func TestStateMachine_Apply_MarkVersionDeleting_DataTerminalVersionIsDeletable(t
 
 	// v1 is the active version, so the delete below cannot be refused for that.
 	v1 := sm.apply(ctx, command{Type: cmdCreateVersion, KBID: "kb-1"}, w, zap.NewNop())
-	markIndexReady(t, sm, w, v1.VersionID)
+	markDataDurable(t, sm, w, v1.VersionID)
 	sm.apply(ctx, command{Type: cmdRollback, KBID: "kb-1", TargetVersionID: v1.VersionID}, w, zap.NewNop())
 
-	// v2: the write never landed, so the control layer recorded the terminal verdict
-	// on the DATA side and its index side is untouched (still PENDING).
+	// v2: the write never landed, so the control layer recorded the terminal verdict.
 	v2 := sm.apply(ctx, command{Type: cmdCreateVersion, KBID: "kb-1", ParentVersionID: v1.VersionID}, w, zap.NewNop())
 	res := sm.apply(ctx, command{
 		Type: cmdMarkVersionFailedPermanent, KBID: "kb-1", VersionID: v2.VersionID,
-		FailureSide: types.FailureSideData, FailureReason: "replication fell short", FailureCount: 5,
+		FailureReason: "replication fell short", FailureCount: 5,
 	}, w, zap.NewNop())
 	if res.Err != nil {
 		t.Fatalf("MarkVersionFailedPermanent: %v", res.Err)
 	}
 	got := sm.versions[v2.VersionID]
-	if got.IndexStatus != types.IndexStatusPending || got.DataStatus != types.DataStatusFailedPermanent {
-		t.Fatalf("precondition: want a data-side verdict with the index side untouched, got index=%v data=%v",
-			got.IndexStatus, got.DataStatus)
+	if got.DataStatus != types.DataStatusFailedPermanent {
+		t.Fatalf("precondition: want DATA_FAILED_PERMANENT, got data=%v", got.DataStatus)
 	}
 
 	res = sm.apply(ctx, command{Type: cmdMarkVersionDeleting, KBID: "kb-1", VersionID: v2.VersionID, Mode: types.VersionDeleteSubtree}, w, zap.NewNop())
@@ -93,24 +85,24 @@ func TestStateMachine_Apply_MarkVersionDeleting_DataTerminalSurvivorIsAllowed(t 
 	ctx := proposeCtx(t)
 	sm.apply(ctx, command{Type: cmdCreateKB, KB: kbPtr(testKB("kb-1"))}, w, zap.NewNop())
 
-	// Chain A: root -> a1 (READY, to be deleted) -> a2 (data-side verdict).
+	// Chain A: root -> a1 (DURABLE, to be deleted) -> a2 (data-side verdict).
 	rootA := sm.apply(ctx, command{Type: cmdCreateVersion, KBID: "kb-1"}, w, zap.NewNop())
-	markIndexReady(t, sm, w, rootA.VersionID)
+	markDataDurable(t, sm, w, rootA.VersionID)
 	a1 := sm.apply(ctx, command{Type: cmdCreateVersion, KBID: "kb-1", ParentVersionID: rootA.VersionID}, w, zap.NewNop())
-	markIndexReady(t, sm, w, a1.VersionID)
+	markDataDurable(t, sm, w, a1.VersionID)
 	a2 := sm.apply(ctx, command{Type: cmdCreateVersion, KBID: "kb-1", ParentVersionID: a1.VersionID}, w, zap.NewNop())
 	if res := sm.apply(ctx, command{
 		Type: cmdMarkVersionFailedPermanent, KBID: "kb-1", VersionID: a2.VersionID,
-		FailureSide: types.FailureSideData, FailureReason: "replication fell short", FailureCount: 5,
+		FailureReason: "replication fell short", FailureCount: 5,
 	}, w, zap.NewNop()); res.Err != nil {
 		t.Fatalf("MarkVersionFailedPermanent(a2): %v", res.Err)
 	}
 
 	// Chain B is the control: same shape, but the survivor is still writing.
 	rootB := sm.apply(ctx, command{Type: cmdCreateVersion, KBID: "kb-1"}, w, zap.NewNop())
-	markIndexReady(t, sm, w, rootB.VersionID)
+	markDataDurable(t, sm, w, rootB.VersionID)
 	b1 := sm.apply(ctx, command{Type: cmdCreateVersion, KBID: "kb-1", ParentVersionID: rootB.VersionID}, w, zap.NewNop())
-	markIndexReady(t, sm, w, b1.VersionID)
+	markDataDurable(t, sm, w, b1.VersionID)
 	sm.apply(ctx, command{Type: cmdCreateVersion, KBID: "kb-1", ParentVersionID: b1.VersionID}, w, zap.NewNop())
 
 	// Chain B: the survivor may still be writing, so the splice is refused.
@@ -145,7 +137,7 @@ func TestStateMachine_Apply_CreateVersion_RefusesADataTerminalParent(t *testing.
 	v1 := sm.apply(ctx, command{Type: cmdCreateVersion, KBID: "kb-1"}, w, zap.NewNop())
 	sm.apply(ctx, command{
 		Type: cmdMarkVersionFailedPermanent, KBID: "kb-1", VersionID: v1.VersionID,
-		FailureSide: types.FailureSideData, FailureReason: "replication fell short", FailureCount: 5,
+		FailureReason: "replication fell short", FailureCount: 5,
 	}, w, zap.NewNop())
 
 	res := sm.apply(ctx, command{Type: cmdCreateVersion, KBID: "kb-1", ParentVersionID: v1.VersionID}, w, zap.NewNop())

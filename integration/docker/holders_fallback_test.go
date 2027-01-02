@@ -206,7 +206,7 @@ func TestT4_HoldersFallbackPullsTheVersionItMissed(t *testing.T) {
 	// known to work before the interesting part.
 	seed := genUniqueDocs(2, 600)
 	v1 := writeChanges(t, ctx, station, kbID, 0, lagAddChange(seed[0]))
-	waitVersionStatus(t, ctx, station, kbID, v1, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
+	waitVersionReady(t, ctx, station, kbID, v1, indexBuildTimeout())
 	if got := awaitDataStatus(t, ctx, station, kbID, v1, pb.DataStatus_DATA_STATUS_DURABLE, 90*time.Second); got != pb.DataStatus_DATA_STATUS_DURABLE {
 		t.Skipf("baseline v%d never reached DATA_STATUS_DURABLE (last: %s): this cluster is not "+
 			"forming a quorum for writes, so nothing here can be measured", v1, got)
@@ -223,7 +223,7 @@ func TestT4_HoldersFallbackPullsTheVersionItMissed(t *testing.T) {
 	defer startNode(t, behindSvc)
 
 	v2 := writeChanges(t, ctx, station, kbID, v1, lagAddChange(seed[1]))
-	waitVersionStatus(t, ctx, station, kbID, v2, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
+	waitVersionReady(t, ctx, station, kbID, v2, indexBuildTimeout())
 	status := awaitDataStatus(t, ctx, station, kbID, v2, pb.DataStatus_DATA_STATUS_DURABLE, 90*time.Second)
 	t.Logf("v%d: index READY, data %s (written while %s was down)", v2, status, behindSvc)
 	if status != pb.DataStatus_DATA_STATUS_DURABLE {

@@ -56,11 +56,10 @@ func (c *takeoverControl) reports() []durableReport {
 
 func (c *takeoverControl) SetFailureBudget(context.Context, string, int) error { return nil }
 
-func (c *takeoverControl) ReportIndexReady(context.Context, string, int64) error { return nil }
-func (c *takeoverControl) ReportEpoch(context.Context, uint64, map[string]int64, map[string][]int64) error {
+func (c *takeoverControl) ReportEpoch(context.Context, uint64, map[string]int64) error {
 	return nil
 }
-func (c *takeoverControl) ReportVersionFailure(context.Context, string, int64, types.FailureSide, types.FailureClass, string) (bool, error) {
+func (c *takeoverControl) ReportVersionFailure(context.Context, string, int64, types.FailureClass, string) (bool, error) {
 	return false, nil
 }
 

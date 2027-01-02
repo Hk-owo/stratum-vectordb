@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"fmt"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -225,4 +226,48 @@ func (h *NodeHandler) FetchIndexData(req *pb.FetchIndexDataRequest, stream pb.Da
 		return status.Errorf(codes.NotFound, "sync: FetchIndexData(%s v%d): empty artifact", kbID, versionID)
 	}
 	return sendIndexArtifact(stream.Send, kbID, versionID, indexData, sidecarData)
+}
+
+// IndexPresence reports whether this storage node currently holds a serviceable
+// index artifact for (kbID, versionID). Used by rolling compaction to verify
+// enough peer replicas remain serving without storing index state in Raft.
+func (h *NodeHandler) IndexPresence(ctx context.Context, req *pb.IndexPresenceRequest) (*pb.IndexPresenceResponse, error) {
+	var nodeID int64
+	if h.receiver != nil {
+		if _, err := h.receiver.bindPlacement(ctx, req.GetKnowledgeBaseId()); err != nil {
+			return nil, serrors.ToGRPCStatus(err)
+		}
+		nodeID = h.receiver.nodeID
+	}
+	kbID, versionID := req.GetKnowledgeBaseId(), req.GetVersionId()
+	if kbID == "" {
+		return nil, status.Error(codes.InvalidArgument, "sync: IndexPresence: empty knowledge base id")
+	}
+	if h.receiver != nil && h.receiver.serving != nil {
+		if mc, ok := h.receiver.serving.(interface {
+			InMaintenance(string, int64) bool
+		}); ok && mc.InMaintenance(kbID, versionID) {
+			return &pb.IndexPresenceResponse{Present: false, NodeId: nodeID}, nil
+		}
+		exists, err := h.receiver.serving.IndexExists(ctx, kbID, versionID)
+		if err != nil {
+			return nil, fmt.Errorf("sync: IndexPresence(%s v%d): %w", kbID, versionID, err)
+		}
+		return &pb.IndexPresenceResponse{Present: exists, NodeId: nodeID}, nil
+	}
+	if mc, ok := h.indexReader.(interface {
+		InMaintenance(string, int64) bool
+	}); ok && mc.InMaintenance(kbID, versionID) {
+		return &pb.IndexPresenceResponse{Present: false, NodeId: nodeID}, nil
+	}
+	if ex, ok := h.indexReader.(interface {
+		IndexExists(context.Context, string, int64) (bool, error)
+	}); ok {
+		exists, err := ex.IndexExists(ctx, kbID, versionID)
+		if err != nil {
+			return nil, fmt.Errorf("sync: IndexPresence(%s v%d): %w", kbID, versionID, err)
+		}
+		return &pb.IndexPresenceResponse{Present: exists, NodeId: nodeID}, nil
+	}
+	return &pb.IndexPresenceResponse{Present: false, NodeId: nodeID}, nil
 }

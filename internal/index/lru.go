@@ -356,6 +356,10 @@ func (im *IndexManagerImpl) reloadAfterDrop(ctx context.Context, key indexKey) {
 		return
 	}
 	im.mu.Lock()
+	if im.deletedVersions[key] || im.deletedKBs[key.kbID] {
+		im.mu.Unlock()
+		return
+	}
 	original := im.loaded[key]
 	im.mu.Unlock()
 	if _, err := im.loadSnapshot(ctx, key); err != nil {
@@ -428,6 +432,7 @@ func (im *IndexManagerImpl) EvictByKB(ctx context.Context, kbID string) error {
 			}
 		}
 	}
+	im.clearBuildFailuresByKBLocked(kbID)
 	im.mu.Unlock()
 	// The vecstore keeps its own object per resident index, so pruning only this
 	// node's view left the whole knowledge base resident in the vecstore process

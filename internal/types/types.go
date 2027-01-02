@@ -12,59 +12,9 @@ func CanonicalSimilarity(s string) string {
 	return strings.TrimPrefix(s, "SIMILARITY_")
 }
 
-// IndexStatus represents the build status of a version's vector index.
-type IndexStatus int
-
-const (
-	// IndexStatusPending means the index has not been built and reported READY.
-	// It covers BOTH halves of a write — "the storage-layer write is still in
-	// progress" and "the data is durable, the index is a read-side product nobody
-	// has built yet" — so it is not by itself "not queryable": queryability is
-	// the DATA side's question (DataStatus). A PENDING version whose data has
-	// landed is answered by §8.6b's scan until a build catches up.
-	IndexStatusPending IndexStatus = iota
-	// IndexStatusReady means the index build completed; the version is queryable.
-	IndexStatusReady
-	// IndexStatusFailed means the index build failed. RollbackVersion refuses
-	// to switch to a FAILED version; RebuildIndex can re-trigger the build.
-	IndexStatusFailed
-	// IndexStatusFailedPermanent is the control layer's verdict that a
-	// version has spent its retry budget (or hit an unrecoverable error) and
-	// will not be retried automatically again. Unlike FAILED, nothing
-	// re-triggers it: an operator must retry or abandon it
-	// (docs/参考/历史/Stratum_设计文档v13.md §10.1).
-	IndexStatusFailedPermanent
-)
-
-// String returns a human-readable name for the status, primarily for logging.
-func (s IndexStatus) String() string {
-	switch s {
-	case IndexStatusPending:
-		return "PENDING"
-	case IndexStatusReady:
-		return "READY"
-	case IndexStatusFailed:
-		return "FAILED"
-	case IndexStatusFailedPermanent:
-		return "FAILED_PERMANENT"
-	default:
-		return "UNKNOWN"
-	}
-}
-
-// IsFailed reports whether the index reached a failed verdict — transient
-// (IndexStatusFailed) or terminal (IndexStatusFailedPermanent). Both mean the
-// version has no usable index, so the read path and the operator-facing checks
-// must refuse it; the only difference is whether the control layer may still
-// retry.
-func (s IndexStatus) IsFailed() bool {
-	return s == IndexStatusFailed || s == IndexStatusFailedPermanent
-}
-
 // FailureClass is the storage layer's classification of a failed attempt to
-// make a version durable. It decides how the control layer treats the failure
-// (docs/参考/历史/Stratum_设计文档v13.md §10.1): the storage layer names the kind, the control
-// layer owns the verdict.
+// make a version durable. It decides how the control layer treats the failure:
+// the storage layer names the kind, the control layer owns the verdict.
 type FailureClass int
 
 const (
@@ -92,48 +42,9 @@ func (c FailureClass) String() string {
 	}
 }
 
-// FailureSide names which half of a version's Saga a failure belongs to.
-//
-// A version carries two independent states — its data (DataStatus) and its
-// index (IndexStatus) — so "this version failed" is not a complete statement.
-// The retry budget, the failure counter, and the terminal verdict all apply to
-// one side at a time: a version whose index build keeps failing must not spend
-// the budget its data write needs, and vice versa
-// (docs/参考/历史/Stratum_设计文档v13.md §10.1, §10.1b).
-type FailureSide int
-
-const (
-	// FailureSideData is the default: the version's data never became durable.
-	//
-	// It is the zero value on purpose. Before the two sides were separated,
-	// every failure report came from the data write path, so a command written
-	// by an older build — which carries no side at all — replays as the data
-	// side, which is exactly what it was.
-	FailureSideData FailureSide = iota
-	// FailureSideIndex means the version's index never became serviceable.
-	FailureSideIndex
-)
-
-// String returns a human-readable name, primarily for logging.
-func (s FailureSide) String() string {
-	switch s {
-	case FailureSideData:
-		return "data"
-	case FailureSideIndex:
-		return "index"
-	default:
-		return "UNKNOWN"
-	}
-}
-
-// DataStatus is the storage-layer state of a version's DATA, kept independent
-// of its index state (docs/参考/历史/Stratum_设计文档v13.md §10.1b).
-//
-// The two are tracked apart because they fail apart: a version whose data is
-// durable may still have no working index, and a failed index build says
-// nothing about whether the data landed. Before this existed the two shared
-// one field, and the data side's terminal verdict was recorded as an INDEX
-// state — the inverse of what that field means.
+// DataStatus is the authoritative lifecycle state of a version's data in the
+// control plane. Index build state is a local storage-node concern and is not
+// tracked in Raft.
 type DataStatus int
 
 const (
@@ -393,66 +304,22 @@ type VersionMeta struct {
 	ParentVersionID int64
 	KBID            string
 	CreatedAt       int64 // Unix timestamp; leader's local clock at apply time.
-	// Not required to be strictly monotonic across nodes.
-	IndexStatus IndexStatus
 
-	// DataStatus is this version's DATA-side state, kept independent of
-	// IndexStatus (docs/参考/历史/Stratum_设计文档v13.md §10.1b). The two are tracked apart
-	// because they fail apart: a version whose data is durable may still have
-	// no working index, and a failed index build says nothing about whether the
-	// data landed. Before this field existed, the data side's terminal verdict
-	// was recorded in IndexStatus.
+	// DataStatus is the version's authoritative lifecycle state in Raft.
 	DataStatus DataStatus
-
-	// IndexReadyNodes records WHICH nodes have reported this version's index
-	// built and serviceable (ReportIndexReady), sorted and deduplicated.
-	//
-	// IndexStatus alone answers "is this version serviceable somewhere"; this
-	// field answers the different question §8.6(d)'s rolling cleanup has to ask
-	// before it takes one replica out of service to reclaim an artifact: "if I
-	// step out for a moment, how many are still serving?" — which needs the
-	// identities, not a count, because the asking node has to exclude itself.
-	//
-	// Replicas report it themselves; the control layer is the single authority
-	// that aggregates them (§1.2), so nothing here is a soft observation.
-	IndexReadyNodes []int64
 
 	// DocIDSetHash is the SHA-256 digest of this version's full document-ID
 	// set (sorted docIDs, '\n'-separated — see sync.ComputeDocIDSetHash).
-	// The leader computes and commits it (via ProposeUpdateVersionSummary)
-	// only after its own storage writes have finished, so it doubles as a
-	// "storage writes complete" marker. Followers recompute the digest from
-	// their locally pulled VersionDocList and retry the DataSync pull until
-	// the two match, which closes the "follower pulled before the leader's
-	// writes landed" race without moving data into the Raft log. Empty
-	// string means no digest has been committed yet (initial/empty version,
-	// or a missed propose) — followers then skip verification.
 	DocIDSetHash string
 
-	// FailureReason records why a version reached FAILED_PERMANENT: the
-	// storage layer's classification plus a detail string, so an operator can
-	// tell "the data is unavailable everywhere" from "every attempt timed
-	// out". Set together with IndexStatusFailedPermanent; empty otherwise.
+	// FailureReason records why a version reached DATA_FAILED_PERMANENT.
 	FailureReason string
 
-	// FailureCount is how many attempts failed before that verdict, so the
-	// cause stays auditable after the fact.
+	// FailureCount is how many data-write attempts failed before that verdict.
 	FailureCount int32
 
-	// FailureSide is WHICH half of the version that verdict settled
-	// (docs/参考/历史/Stratum_设计文档v13.md §10.1b). The two sides carry independent states and
-	// therefore independent verdicts, so "the version failed" is not a complete
-	// statement without it — and the reason chain above belongs to whichever side
-	// this names.
-	FailureSide FailureSide
-
 	// Deleting marks the version as being removed asynchronously (the
-	// DeleteVersion flow). Set by cmdMarkVersionDeleting; while true the
-	// version cannot be used as a parent for CreateVersion, cannot be
-	// queried, and is skipped by normal reads. The version's metadata is
-	// removed entirely by cmdRemoveVersionMeta once the background cleanup
-	// finishes. Versions marked Deleting that never reach RemoveVersionMeta
-	// (e.g. a crashed cleanup) are surfaced via GetSystemStatus.
+	// DeleteVersion flow).
 	Deleting bool
 }
 

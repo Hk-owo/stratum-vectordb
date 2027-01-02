@@ -535,7 +535,7 @@ func TestSyncActiveArtifactToDisk_Rank1PullsRank2SkipsPendingSkips(t *testing.T)
 		},
 	}
 
-	makePlane := func(selfAddr string, status types.IndexStatus) (*LocalDataPlane, *stubIndexFetcher, *stubIndexInstaller, *syncActiveIndexStore) {
+	makePlane := func(selfAddr string, status types.DataStatus) (*LocalDataPlane, *stubIndexFetcher, *stubIndexInstaller, *syncActiveIndexStore) {
 		fetcher := &stubIndexFetcher{fetchable: map[string][]byte{rank0Addr: []byte("index-payload")}}
 		installer := &stubIndexInstaller{}
 		idx := &syncActiveIndexStore{}
@@ -549,7 +549,7 @@ func TestSyncActiveArtifactToDisk_Rank1PullsRank2SkipsPendingSkips(t *testing.T)
 			IndexInstaller: installer,
 			ActiveMeta: &stubActiveMeta{
 				kb:      types.KnowledgeBaseMeta{KBID: kbID, ActiveVersionID: versionID},
-				version: types.VersionMeta{KBID: kbID, VersionID: versionID, IndexStatus: status},
+				version: types.VersionMeta{KBID: kbID, VersionID: versionID, DataStatus: status},
 			},
 			ResolveReplicas: func(context.Context) ([]string, error) {
 				var peers []string
@@ -566,8 +566,8 @@ func TestSyncActiveArtifactToDisk_Rank1PullsRank2SkipsPendingSkips(t *testing.T)
 		return dp, fetcher, installer, idx
 	}
 
-	// 1. rank-1 pulls READY active artifact from rank-0 onto disk without building.
-	dp1, f1, inst1, idx1 := makePlane(rank1Addr, types.IndexStatusReady)
+	// 1. rank-1 pulls durable active artifact from rank-0 onto disk without building.
+	dp1, f1, inst1, idx1 := makePlane(rank1Addr, types.DataStatusDurable)
 	if err := dp1.SyncActiveArtifactToDisk(context.Background(), kbID); err != nil {
 		t.Fatalf("rank-1 SyncActiveArtifactToDisk: %v", err)
 	}
@@ -579,7 +579,7 @@ func TestSyncActiveArtifactToDisk_Rank1PullsRank2SkipsPendingSkips(t *testing.T)
 	}
 
 	// 2. rank-2 skips pulling (disk k=2).
-	dp2, f2, inst2, _ := makePlane(rank2Addr, types.IndexStatusReady)
+	dp2, f2, inst2, _ := makePlane(rank2Addr, types.DataStatusDurable)
 	if err := dp2.SyncActiveArtifactToDisk(context.Background(), kbID); err != nil {
 		t.Fatalf("rank-2 SyncActiveArtifactToDisk: %v", err)
 	}
@@ -588,7 +588,7 @@ func TestSyncActiveArtifactToDisk_Rank1PullsRank2SkipsPendingSkips(t *testing.T)
 	}
 
 	// 3. PENDING version is skipped on rank-1.
-	dpPending, fPending, instPending, _ := makePlane(rank1Addr, types.IndexStatusPending)
+	dpPending, fPending, instPending, _ := makePlane(rank1Addr, types.DataStatusPending)
 	if err := dpPending.SyncActiveArtifactToDisk(context.Background(), kbID); err != nil {
 		t.Fatalf("pending SyncActiveArtifactToDisk: %v", err)
 	}
@@ -712,7 +712,7 @@ func TestSyncActiveArtifactToDisk_Rank2BackfillAndRecoveryGC(t *testing.T) {
 		CursorQuerier:  querier,
 		ActiveMeta: &stubActiveMeta{
 			kb:      types.KnowledgeBaseMeta{KBID: kbID, ActiveVersionID: versionID},
-			version: types.VersionMeta{KBID: kbID, VersionID: versionID, IndexStatus: types.IndexStatusReady},
+			version: types.VersionMeta{KBID: kbID, VersionID: versionID, DataStatus: types.DataStatusDurable},
 		},
 		ResolveReplicas: func(context.Context) ([]string, error) {
 			var peers []string

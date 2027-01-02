@@ -11,7 +11,6 @@ import (
 
 	"go.uber.org/zap"
 
-	"stratum/internal/types"
 	"stratum/testutil"
 )
 
@@ -189,7 +188,7 @@ func TestIndexManager_BuildCallbackRetrySuccess(t *testing.T) {
 	im := newTestManager(t, vc, ds, cfg)
 
 	var callCount atomic.Int32
-	im.RegisterBuildCallback(func(kbID string, versionID int64, status types.IndexStatus) error {
+	im.RegisterBuildCallback(func(kbID string, versionID int64) error {
 		n := callCount.Add(1)
 		if n == 1 {
 			return errors.New("temporary Raft propose failure")

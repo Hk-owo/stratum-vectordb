@@ -31,10 +31,6 @@ func TestStateMachine_MarkDataDurablePromotesPending(t *testing.T) {
 	if got.DataStatus != types.DataStatusDurable {
 		t.Errorf("data status = %v, want DATA_DURABLE", got.DataStatus)
 	}
-	// The index side answers a different question and must not have moved.
-	if got.IndexStatus != types.IndexStatusPending {
-		t.Errorf("index status = %v, want it untouched", got.IndexStatus)
-	}
 }
 
 // A terminal data verdict wins over a later promotion: the reconcile snapshot is
@@ -47,7 +43,7 @@ func TestStateMachine_MarkDataDurableDoesNotUndoATerminalVerdict(t *testing.T) {
 	v := sm.apply(ctx, command{Type: cmdCreateVersion, KBID: "kb-1"}, w, zap.NewNop())
 	sm.apply(ctx, command{
 		Type: cmdMarkVersionFailedPermanent, KBID: "kb-1", VersionID: v.VersionID,
-		FailureSide: types.FailureSideData, FailureReason: "gone", FailureCount: 5,
+		FailureReason: "gone", FailureCount: 5,
 	}, w, zap.NewNop())
 
 	if res := sm.apply(ctx, command{Type: cmdMarkDataDurable, VersionID: v.VersionID}, w, zap.NewNop()); res.Err != nil {
@@ -111,35 +107,6 @@ func TestStateMachine_DataDurableSurvivesSnapshot(t *testing.T) {
 	}
 }
 
-// A digest that arrives AFTER the version's index reached READY must still be
-// committed. Index readiness is not a data-side verdict, and it is not even about
-// this node: IndexStatus lives in the replicated metadata, so ANY replica
-// finishing its build flips it — for a small knowledge base milliseconds after
-// fan-out handed the documents over, while the writer's digest is still
-// travelling through Raft.
-//
-// Treating that as "settled, drop the digest" therefore threw away the one
-// confirmation that makes the data durable, on a perfectly healthy version.
-// Measured on a 3-node cluster: fan-out never failed and every proposal was
-// accepted, yet not one version reached DATA_DURABLE.
-func TestStateMachine_DigestArrivingAfterIndexReadyStillCommits(t *testing.T) {
-	sm, w := newTestSM(t)
-	ctx := proposeCtx(t)
-	sm.apply(ctx, command{Type: cmdCreateKB, KB: kbPtr(testKB("kb-1"))}, w, zap.NewNop())
-	v := sm.apply(ctx, command{Type: cmdCreateVersion, KBID: "kb-1"}, w, zap.NewNop())
-	markIndexReady(t, sm, w, v.VersionID)
-
-	sm.apply(ctx, command{Type: cmdUpdateVersionSummary, VersionID: v.VersionID, DocIDSetHash: "digest-after-ready"}, w, zap.NewNop())
-
-	got := sm.versions[v.VersionID]
-	if got.DocIDSetHash != "digest-after-ready" {
-		t.Errorf("digest = %q, want it committed even though the index is READY", got.DocIDSetHash)
-	}
-	if got.DataStatus != types.DataStatusDurable {
-		t.Errorf("data status = %v, want DATA_DURABLE — the digest is the data side's evidence", got.DataStatus)
-	}
-}
-
 // The DATA side's terminal verdict still settles the version: a digest arriving
 // after DATA_FAILED_PERMANENT must not quietly make it durable again.
 func TestStateMachine_DigestAfterDataFailedPermanentIsDropped(t *testing.T) {
@@ -149,7 +116,7 @@ func TestStateMachine_DigestAfterDataFailedPermanentIsDropped(t *testing.T) {
 	v := sm.apply(ctx, command{Type: cmdCreateVersion, KBID: "kb-1"}, w, zap.NewNop())
 	sm.apply(ctx, command{
 		Type: cmdMarkVersionFailedPermanent, KBID: "kb-1", VersionID: v.VersionID,
-		FailureSide: types.FailureSideData, FailureReason: "test",
+		FailureReason: "test",
 	}, w, zap.NewNop())
 
 	sm.apply(ctx, command{Type: cmdUpdateVersionSummary, VersionID: v.VersionID, DocIDSetHash: "late"}, w, zap.NewNop())
@@ -181,7 +148,7 @@ func TestStateMachine_RefusesDataTerminalAfterDurable(t *testing.T) {
 
 	res := sm.apply(ctx, command{
 		Type: cmdMarkVersionFailedPermanent, KBID: "kb-1", VersionID: v.VersionID,
-		FailureSide: types.FailureSideData, FailureReason: "replication failed", FailureCount: 5,
+		FailureReason: "replication failed", FailureCount: 5,
 	}, w, zap.NewNop())
 	if !errors.Is(res.Err, stratumerrors.ErrVersionDataSettled) {
 		t.Fatalf("err = %v, want ErrVersionDataSettled: a durable version must not be retired", res.Err)
@@ -194,17 +161,5 @@ func TestStateMachine_RefusesDataTerminalAfterDurable(t *testing.T) {
 	if got.FailureReason != "" || got.FailureCount != 0 {
 		t.Errorf("failure bookkeeping = (%q, %d), want none: the refused verdict must not be recorded",
 			got.FailureReason, got.FailureCount)
-	}
-	// The index side is a different claim and may still fail: this refusal is
-	// about the data, not about retiring the version wholesale.
-	idx := sm.apply(ctx, command{
-		Type: cmdMarkVersionFailedPermanent, KBID: "kb-1", VersionID: v.VersionID,
-		FailureSide: types.FailureSideIndex, FailureReason: "build keeps failing", FailureCount: 5,
-	}, w, zap.NewNop())
-	if idx.Err != nil {
-		t.Fatalf("index-side verdict: %v", idx.Err)
-	}
-	if got := sm.versions[v.VersionID]; got.IndexStatus != types.IndexStatusFailedPermanent {
-		t.Errorf("index status = %v, want INDEX_FAILED_PERMANENT", got.IndexStatus)
 	}
 }

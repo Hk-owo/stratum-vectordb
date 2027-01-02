@@ -96,12 +96,11 @@ while :; do
   [[ "$JSON_OUT" -eq 1 ]] && echo "$resp" | jq .
   stage=$(echo "$resp" | jq -r '.stage')
   missing=$(echo "$resp" | jq -r '.data_missing // false')
-  idx=$(echo "$resp" | jq -r '.version.index_status // "" ')
   dat=$(echo "$resp" | jq -r '.version.data_status // "" ')
   retry=$(echo "$resp" | jq -r '.retry_after_ms // empty')
 
   if reached "$stage"; then
-    echo "版本 $VERSION 已达到 $(echo "$TARGET_PROTO" | sed 's/AWAIT_TARGET_//')（stage=$stage，索引=$(proto_enum_short "$idx")，数据=$(proto_enum_short "$dat")）"
+    echo "版本 $VERSION 已达到 $(echo "$TARGET_PROTO" | sed 's/AWAIT_TARGET_//')（stage=$stage，数据=$(proto_enum_short "$dat")）"
     exit 0
   fi
 

@@ -117,6 +117,21 @@ service DataSyncService {
   // itself. Asking for it turns that permanent gap into one round trip, and it
   // leaves exactly one闸门 to reason about instead of two half-gates.
   rpc FetchIndexData(FetchIndexDataRequest) returns (stream IndexChunk);
+
+  // IndexPresence answers whether this storage node currently holds a
+  // serviceable index artifact (loaded in memory or on disk) for (kbID, versionID).
+  // Used by rolling index compaction to verify enough peer replicas remain serving
+  // without storing index state in Raft.
+  rpc IndexPresence(IndexPresenceRequest) returns (IndexPresenceResponse);
+}
+
+message IndexPresenceRequest {
+  string knowledge_base_id = 1;
+  int64 version_id = 2;
+}
+message IndexPresenceResponse {
+  bool present = 1;
+  int64 node_id = 2;
 }
 
 message FenceKBReplicaRequest {

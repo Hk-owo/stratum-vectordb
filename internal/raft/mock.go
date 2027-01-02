@@ -237,7 +237,7 @@ func (r *MockRaftNode) ProposeCreateVersion(ctx context.Context, kbID string, pa
 		ParentVersionID: parentVersionID,
 		KBID:            kbID,
 		CreatedAt:       time.Now().Unix(),
-		IndexStatus:     types.IndexStatusPending,
+		DataStatus:      types.DataStatusPending,
 	}
 	r.versionsByKB[kbID] = append(r.versionsByKB[kbID], versionID)
 	if clientRequestID != "" {
@@ -248,74 +248,23 @@ func (r *MockRaftNode) ProposeCreateVersion(ctx context.Context, kbID string, pa
 }
 
 // ProposeMarkVersionFailedPermanent mirrors the real state machine's terminal
-// verdict, for the side the verdict names (docs/参考/历史/Stratum_设计文档v13.md §10.1/§10.1b).
-func (r *MockRaftNode) ProposeMarkVersionFailedPermanent(_ context.Context, kbID string, versionID int64, side types.FailureSide, reason string, count int32) error {
+// DATA_FAILED_PERMANENT verdict.
+func (r *MockRaftNode) ProposeMarkVersionFailedPermanent(_ context.Context, kbID string, versionID int64, reason string, count int32) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	v, ok := r.versions[versionID]
 	if !ok || v.KBID != kbID {
 		return stratumerrors.ErrVersionNotFound
 	}
-	if m, active := r.directory.ActiveMigration(kbID); active && m.BlocksDataWrites() && side != types.FailureSideIndex && v.DataStatus != types.DataStatusFailedPermanent {
+	if m, active := r.directory.ActiveMigration(kbID); active && m.BlocksDataWrites() && v.DataStatus != types.DataStatusFailedPermanent {
 		return stratumerrors.ErrMigrationInProgress
 	}
-	switch side {
-	case types.FailureSideIndex:
-		v.IndexStatus = types.IndexStatusFailedPermanent
-	default:
-		v.DataStatus = types.DataStatusFailedPermanent
+	if v.DataStatus == types.DataStatusDurable {
+		return stratumerrors.ErrVersionDataSettled
 	}
+	v.DataStatus = types.DataStatusFailedPermanent
 	v.FailureReason = reason
 	v.FailureCount = count
-	v.FailureSide = side
-	r.versions[versionID] = v
-	return nil
-}
-
-// ProposeRetryVersion mirrors the real state machine's revocation of one side's
-// terminal verdict (docs/参考/历史/Stratum_设计文档v13.md §10.1), refusals included: only a terminal
-// index side is accepted, and a data-side verdict is never retryable — so a test
-// driving the mock sees the behaviour it would get from a real cluster.
-func (r *MockRaftNode) ProposeRetryVersion(_ context.Context, kbID string, versionID int64, side types.FailureSide) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.migrationBlocksLocked(newRetryVersionCommand(kbID, versionID, side)) {
-		return stratumerrors.ErrMigrationInProgress
-	}
-	v, ok := r.versions[versionID]
-	if !ok || v.KBID != kbID {
-		return stratumerrors.ErrVersionNotFound
-	}
-	if v.Deleting {
-		return stratumerrors.ErrVersionDeleting
-	}
-	if side != types.FailureSideIndex || v.IndexStatus != types.IndexStatusFailedPermanent {
-		return stratumerrors.ErrVersionNotFailedPermanent
-	}
-	v.IndexStatus = types.IndexStatusPending
-	if v.DataStatus != types.DataStatusFailedPermanent {
-		v.FailureReason = ""
-		v.FailureCount = 0
-		v.FailureSide = types.FailureSideData
-	}
-	r.versions[versionID] = v
-	return nil
-}
-
-func (r *MockRaftNode) ProposeUpdateVersionStatus(_ context.Context, versionID int64, status types.IndexStatus, nodeID int64) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if _, blocked := r.directory.ServiceBlocks[nodeID]; nodeID > 0 && blocked {
-		return stratumerrors.ErrStorageServicePaused
-	}
-	v, ok := r.versions[versionID]
-	if !ok {
-		return stratumerrors.ErrVersionNotFound
-	}
-	v.IndexStatus = status
-	if nodeID != 0 && status == types.IndexStatusReady {
-		v.IndexReadyNodes = withIndexReadyNode(v.IndexReadyNodes, nodeID)
-	}
 	r.versions[versionID] = v
 	return nil
 }

@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react'
 
 import { ApiError } from '../api/client'
-import { DataStatus, IndexStatus } from '../api/gen/knowledgebase'
+import { DataStatus } from '../api/gen/knowledgebase'
 import { AggregationMethod, type QueryResult } from '../api/gen/query'
 import { useKnowledgeBase, useQueryText, useVersions } from '../api/queries'
 import { KbMetaStrip } from '../components/KbMetaStrip'
@@ -176,12 +176,10 @@ export function Search({
             <option value="">激活版本（默认）</option>
             {versionList.map((v) => {
               const isAct = v.version_id === kb.data?.knowledge_base?.active_version_id
-              const idxTag =
-                v.index_status === IndexStatus.INDEX_STATUS_READY ? '索引就绪' : '按需构建'
               return (
                 <option key={v.version_id} value={v.version_id}>
                   v{v.version_id}
-                  {isAct ? ' · 当前激活' : ''}（{idxTag}）
+                  {isAct ? ' · 当前激活' : ''}
                 </option>
               )
             })}

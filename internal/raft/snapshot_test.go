@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"stratum/internal/kvraft"
-	"stratum/internal/types"
 	"stratum/internal/wal"
 	"stratum/testutil"
 )
@@ -166,12 +165,12 @@ func TestRaftNodeImpl_InstalledSnapshotTriggersVersionSync(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProposeCreateVersion v1: %v", err)
 	}
-	mustUpdateStatus(t, impl, v1, types.IndexStatusReady)
+	mustMarkDurable(t, impl, v1)
 	v2, err := impl.ProposeCreateVersion(ctx, "kb1", v1)
 	if err != nil {
 		t.Fatalf("ProposeCreateVersion v2: %v", err)
 	}
-	mustUpdateStatus(t, impl, v2, types.IndexStatusReady)
+	mustMarkDurable(t, impl, v2)
 	v3, err := impl.ProposeCreateVersion(ctx, "kb1", v2)
 	if err != nil {
 		t.Fatalf("ProposeCreateVersion v3: %v", err)

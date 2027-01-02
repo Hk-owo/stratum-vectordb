@@ -138,6 +138,16 @@ func TestAdmin_GetClusterStatus_NoLeader(t *testing.T) {
 	}
 }
 
+// failedBuildsIndexMgr wraps MockIndexManager to report local index build failures.
+type failedBuildsIndexMgr struct {
+	*index.MockIndexManager
+	failed []index.BuildFailureSnapshot
+}
+
+func (m *failedBuildsIndexMgr) FailedBuilds() []index.BuildFailureSnapshot {
+	return m.failed
+}
+
 func TestAdmin_GetSystemStatus_StuckAndFailed(t *testing.T) {
 	h := newAdminHarness()
 	ctx := context.Background()
@@ -151,7 +161,7 @@ func TestAdmin_GetSystemStatus_StuckAndFailed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// kb-stuck: a version marked FAILED (index build failed).
+	// kb-stuck: a version with a local index build failure.
 	if err := h.raftNode.ProposeCreateKB(ctx, kbMeta("kb-stuck", types.KBStatusActive)); err != nil {
 		t.Fatal(err)
 	}
@@ -159,8 +169,14 @@ func TestAdmin_GetSystemStatus_StuckAndFailed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.raftNode.ProposeUpdateVersionStatus(ctx, stuckV, types.IndexStatusFailed, 0); err != nil {
-		t.Fatal(err)
+	h.svc.indexManager = &failedBuildsIndexMgr{
+		MockIndexManager: h.indexMgr,
+		failed: []index.BuildFailureSnapshot{{
+			KBID:         "kb-stuck",
+			VersionID:    stuckV,
+			FailureCount: 2,
+			LastError:    "vecstore unavailable",
+		}},
 	}
 
 	// kb-dead: delete failed.
@@ -180,12 +196,10 @@ func TestAdmin_GetSystemStatus_StuckAndFailed(t *testing.T) {
 		t.Fatal("expected health in system status")
 	}
 
-	// Stuck versions: exactly the FAILED one.
-	if len(resp.StuckVersions) != 1 || resp.StuckVersions[0].KbId != "kb-stuck" || resp.StuckVersions[0].VersionId != stuckV {
-		t.Errorf("stuck versions = %+v, want [kb-stuck v%d FAILED]", resp.StuckVersions, stuckV)
-	}
-	if resp.StuckVersions[0].IndexStatus != pb.IndexStatus_INDEX_STATUS_FAILED {
-		t.Errorf("stuck index status = %v, want FAILED", resp.StuckVersions[0].IndexStatus)
+	// Node-local index build failures are exported per storage node via /metrics
+	// rather than mixed into single-node-forwarded GetSystemStatus.
+	if snaps := h.svc.indexManager.FailedBuilds(); len(snaps) != 1 || snaps[0].KBID != "kb-stuck" || snaps[0].VersionID != stuckV {
+		t.Errorf("FailedBuilds = %+v, want [kb-stuck v%d]", snaps, stuckV)
 	}
 
 	// Delete-failed KBs.
@@ -209,15 +223,15 @@ func TestAdmin_GetSystemStatus_StuckAndFailed(t *testing.T) {
 		t.Errorf("expected a delete-mark WAL alert, got %+v", resp.WalAlerts)
 	}
 
-	// A healthy version must not be reported as stuck.
+	// A healthy version must not be reported as failed.
 	_ = goodV
 }
 
-// Both entry points must validate the KB/version pair before changing
-// status or registering retention interest.
+// Both entry points must validate the KB/version pair and durable data before
+// registering retention interest or triggering a build.
 func TestAdmin_IndexRequests(t *testing.T) {
 	for _, op := range []string{"rebuild", "warmup"} {
-		for _, scenario := range []string{"success", "missing", "foreign", "build_error"} {
+		for _, scenario := range []string{"success", "missing", "foreign", "not_durable", "build_error"} {
 			t.Run(op+"/"+scenario, func(t *testing.T) {
 				ctx := t.Context()
 				h := newAdminHarness()
@@ -236,20 +250,13 @@ func TestAdmin_IndexRequests(t *testing.T) {
 					return id
 				}
 				id := create("kb-a")
-				owner := "kb-a"
 				if scenario == "foreign" {
-					owner = "kb-b"
-					id = create(owner)
+					id = create("kb-b")
 				}
-				initial := types.IndexStatusFailed
-				if op == "warmup" || scenario == "foreign" {
+				if scenario != "not_durable" {
 					if err := h.raftNode.ProposeMarkVersionDataDurable(ctx, id); err != nil {
 						t.Fatal(err)
 					}
-					initial = types.IndexStatusReady
-				}
-				if err := h.raftNode.ProposeUpdateVersionStatus(ctx, id, initial, 0); err != nil {
-					t.Fatal(err)
 				}
 				requestID := id
 				if scenario == "missing" {
@@ -268,15 +275,9 @@ func TestAdmin_IndexRequests(t *testing.T) {
 				if (err == nil) != wantSuccess || success != wantSuccess {
 					t.Fatalf("success=%v err=%v", success, err)
 				}
-				wantStatus := types.IndexStatusPending
 				wantInterest := []int64{id}
-				if scenario == "missing" || scenario == "foreign" {
-					wantStatus = initial
+				if scenario == "missing" || scenario == "foreign" || scenario == "not_durable" {
 					wantInterest = nil
-				}
-				versions, err := h.raftNode.ListVersions(ctx, owner)
-				if err != nil || len(versions) != 1 || versions[0].VersionID != id || versions[0].IndexStatus != wantStatus {
-					t.Fatalf("%s versions=%v err=%v, want v%d %v", owner, versions, err, id, wantStatus)
 				}
 				if got := h.indexMgr.Interested(); !slices.Equal(got, wantInterest) {
 					t.Fatalf("interest=%v, want %v", got, wantInterest)
@@ -321,6 +322,9 @@ func TestAdmin_RebuildAndWarmupRegisterRetentionInterest(t *testing.T) {
 		}
 		v, err := h.raftNode.ProposeCreateVersion(ctx, kbID, 0)
 		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.raftNode.ProposeMarkVersionDataDurable(ctx, v); err != nil {
 			t.Fatal(err)
 		}
 		if i == 0 {

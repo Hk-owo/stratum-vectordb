@@ -13,7 +13,6 @@ import (
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 
-	"stratum/internal/types"
 	"stratum/testutil"
 )
 
@@ -34,11 +33,8 @@ func TestIndexManager_TriggerBuildThenSearch(t *testing.T) {
 
 	// Register a callback to verify build completion
 	var cbCalled atomic.Int32
-	im.RegisterBuildCallback(func(kbID string, versionID int64, status types.IndexStatus) error {
+	im.RegisterBuildCallback(func(kbID string, versionID int64) error {
 		cbCalled.Add(1)
-		if status != types.IndexStatusReady {
-			t.Errorf("expected READY, got %v", status)
-		}
 		return nil
 	})
 
@@ -79,16 +75,12 @@ func TestIndexManager_TriggerBuildFailure(t *testing.T) {
 	}
 	im := newTestManager(t, vc, ds, cfg)
 
+	buildDone := make(chan struct{}, 1)
+	im.onBuildDone = func(string, int64) { buildDone <- struct{}{} }
+
 	var cbCalled atomic.Int32
-	im.RegisterBuildCallback(func(kbID string, versionID int64, status types.IndexStatus) error {
+	im.RegisterBuildCallback(func(kbID string, versionID int64) error {
 		cbCalled.Add(1)
-		// 这个 mock 注入的是裸 error（不是 gRPC status），isTransientBuildErr 对
-		// 它返回 false——重试没有意义，所以上报的是终态的 FAILED_PERMANENT，而不是
-		// 会一直占着 PENDING 的 FAILED。断言 IsFailed() 保留用例本意（必须报告失败），
-		// 不把「失败报成哪种形态」写死在这里。
-		if !status.IsFailed() {
-			t.Errorf("expected a failed status (FAILED or FAILED_PERMANENT), got %v", status)
-		}
 		return nil
 	})
 
@@ -96,11 +88,16 @@ func TestIndexManager_TriggerBuildFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TriggerBuild should return immediately: %v", err)
 	}
-	if !testutil.Eventually(5*time.Second, func() bool { return cbCalled.Load() > 0 }) {
-		t.Fatal("build callback not received")
+	select {
+	case <-buildDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("build did not finish")
 	}
-	if cbCalled.Load() != 1 {
-		t.Fatalf("expected callback called once, got %d", cbCalled.Load())
+	if _, open := im.BuildCircuitOpen("kb-1", 1); !open {
+		t.Fatal("expected build failure circuit to open")
+	}
+	if cbCalled.Load() != 0 {
+		t.Fatalf("failed build must not invoke success callback, got %d", cbCalled.Load())
 	}
 }
 
@@ -127,11 +124,8 @@ func TestIndexManager_BuildBatchesChunks(t *testing.T) {
 	im := newTestManager(t, vc, ds, IndexManagerConfig{LRUCapacity: 4, LoadWaitTimeout: 5 * time.Second, VecstoreAddr: "unused"})
 
 	var cbCalled atomic.Int32
-	im.RegisterBuildCallback(func(kbID string, versionID int64, status types.IndexStatus) error {
+	im.RegisterBuildCallback(func(kbID string, versionID int64) error {
 		cbCalled.Add(1)
-		if status != types.IndexStatusReady {
-			t.Errorf("expected READY, got %v", status)
-		}
 		return nil
 	})
 
@@ -178,11 +172,8 @@ func TestIndexManager_BuildEmptyVersionDoesNotCallVecstore(t *testing.T) {
 	im := newTestManager(t, vc, ds, IndexManagerConfig{LRUCapacity: 4, LoadWaitTimeout: 5 * time.Second, VecstoreAddr: "unused"})
 
 	var cbCalled atomic.Int32
-	im.RegisterBuildCallback(func(kbID string, versionID int64, status types.IndexStatus) error {
+	im.RegisterBuildCallback(func(kbID string, versionID int64) error {
 		cbCalled.Add(1)
-		if status != types.IndexStatusReady {
-			t.Errorf("expected READY, got %v", status)
-		}
 		return nil
 	})
 
@@ -233,8 +224,11 @@ func TestIndexManager_BuildReportsDocumentsWithoutChunks(t *testing.T) {
 	im := newTestManager(t, vc, ds, IndexManagerConfig{LRUCapacity: 4, LoadWaitTimeout: 5 * time.Second, VecstoreAddr: "unused"})
 	im.logger = zap.New(core)
 
+	buildDone := make(chan struct{}, 1)
+	im.onBuildDone = func(string, int64) { buildDone <- struct{}{} }
+
 	var cbCalled atomic.Int32
-	im.RegisterBuildCallback(func(kbID string, versionID int64, status types.IndexStatus) error {
+	im.RegisterBuildCallback(func(kbID string, versionID int64) error {
 		cbCalled.Add(1)
 		return nil
 	})
@@ -242,11 +236,16 @@ func TestIndexManager_BuildReportsDocumentsWithoutChunks(t *testing.T) {
 	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
 		t.Fatalf("TriggerBuild failed: %v", err)
 	}
-	if !testutil.Eventually(5*time.Second, func() bool { return cbCalled.Load() > 0 }) {
-		t.Fatal("build callback not received")
+	select {
+	case <-buildDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("build did not finish")
 	}
-	if cbCalled.Load() != 1 {
-		t.Fatalf("expected the build callback once, got %d", cbCalled.Load())
+	if _, open := im.BuildCircuitOpen("kb-1", 1); !open {
+		t.Fatal("expected build failure circuit to open")
+	}
+	if cbCalled.Load() != 0 {
+		t.Fatalf("failed build must not invoke success callback, got %d", cbCalled.Load())
 	}
 
 	found := false
@@ -298,20 +297,28 @@ func TestIndexManager_DocumentsWithoutChunksIsNeverReportedReady(t *testing.T) {
 	im := newTestManager(t, vc, ds, IndexManagerConfig{LRUCapacity: 4, LoadWaitTimeout: 5 * time.Second, VecstoreAddr: "unused"})
 	im.logger = zap.NewNop()
 
-	var reported atomic.Value
-	im.RegisterBuildCallback(func(kbID string, versionID int64, status types.IndexStatus) error {
-		reported.Store(status)
+	buildDone := make(chan struct{}, 1)
+	im.onBuildDone = func(string, int64) { buildDone <- struct{}{} }
+
+	var cbCalled atomic.Int32
+	im.RegisterBuildCallback(func(kbID string, versionID int64) error {
+		cbCalled.Add(1)
 		return nil
 	})
 
 	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
 		t.Fatalf("TriggerBuild: %v", err)
 	}
-	if !testutil.Eventually(5*time.Second, func() bool { return reported.Load() != nil }) {
-		t.Fatal("the build never reported an outcome")
+	select {
+	case <-buildDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("build did not finish")
 	}
-	if got := reported.Load().(types.IndexStatus); got == types.IndexStatusReady {
-		t.Errorf("build reported %v for a version with documents and no chunks", got)
+	if _, open := im.BuildCircuitOpen("kb-1", 1); !open {
+		t.Fatal("expected build failure circuit to open")
+	}
+	if cbCalled.Load() != 0 {
+		t.Errorf("documents without chunks must not invoke success callback, got %d", cbCalled.Load())
 	}
 	if im.IsLoaded("kb-1", 1) {
 		t.Error("the version was inserted into `loaded`, which short-circuits the lazy rebuild path and makes it permanently unqueryable here")

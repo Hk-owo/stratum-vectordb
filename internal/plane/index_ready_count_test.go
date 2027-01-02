@@ -6,49 +6,41 @@ import (
 	"testing"
 
 	stratumerrors "stratum/internal/errors"
+	"stratum/internal/storage"
 	"stratum/internal/types"
 )
 
-// TestReportIndexReady_CarriesTheReporter pins the identity half of the §8.6(d)
-// addition: the report says WHO is serving, which is what makes a serving count
-// possible at all — "READY" alone cannot be subtracted from.
-func TestReportIndexReady_CarriesTheReporter(t *testing.T) {
-	meta := &stubMeta{}
-	cp := NewLocalControlPlane(meta, WithNodeID(4))
-
-	if err := cp.ReportIndexReady(context.Background(), "kb-1", 7); err != nil {
-		t.Fatalf("ReportIndexReady: %v", err)
-	}
-	if len(meta.statusCalls) != 1 {
-		t.Fatalf("status proposals = %+v, want exactly one", meta.statusCalls)
-	}
-	if got := meta.statusCalls[0].nodeID; got != 4 {
-		t.Fatalf("reported nodeID = %d, want 4 (the node this plane speaks for)", got)
-	}
-}
-
-// TestReportIndexReady_WithoutNodeIDRecordsNothing: an unwired node is the safe
-// direction — the report then records no replica, which under-states the serving
-// count, and under-stating can only make cleanup more cautious.
-func TestReportIndexReady_WithoutNodeIDRecordsNothing(t *testing.T) {
-	meta := &stubMeta{}
-	cp := NewLocalControlPlane(meta)
-
-	if err := cp.ReportIndexReady(context.Background(), "kb-1", 7); err != nil {
-		t.Fatalf("ReportIndexReady: %v", err)
-	}
-	if got := meta.statusCalls[0].nodeID; got != 0 {
-		t.Fatalf("reported nodeID = %d, want 0 for an unwired plane", got)
-	}
-}
-
 // TestIndexReadyReplicaCount_ExcludesTheAsker is the exact question §8.6(d)'s
-// rolling cleanup asks before it takes a replica out of service.
+// rolling cleanup asks before it takes a replica out of service: it probes the
+// KB's other replicas via WithIndexPresence and counts those holding an index.
 func TestIndexReadyReplicaCount_ExcludesTheAsker(t *testing.T) {
 	meta := &stubMeta{versions: map[string][]types.VersionMeta{
-		"kb-1": {{VersionID: 7, IndexReadyNodes: []int64{1, 2, 3}}},
+		"kb-1": {{VersionID: 7}},
 	}}
-	cp := NewLocalControlPlane(meta)
+	snap := storage.Snapshot{
+		Placement: storage.Placement{KBID: "kb-1", Epoch: 1, ReplicaIDs: []int64{1, 2, 3}, RequiredReplicas: 3},
+		Nodes: []storage.Node{
+			{ID: 1, Addr: "s1:7000", State: storage.NodeActive},
+			{ID: 2, Addr: "s2:7000", State: storage.NodeActive},
+			{ID: 3, Addr: "s3:7000", State: storage.NodeActive},
+		},
+	}
+	present := map[string]struct {
+		ok bool
+		id int64
+	}{
+		"s1:7000": {true, 1},
+		"s2:7000": {true, 2},
+		"s3:7000": {true, 3},
+	}
+	cp := NewLocalControlPlane(
+		meta,
+		WithKBPlacement(func(context.Context, string) (storage.Snapshot, error) { return snap, nil }),
+		WithIndexPresence(func(_ context.Context, addr, _ string, _ int64) (bool, int64, error) {
+			p := present[addr]
+			return p.ok, p.id, nil
+		}),
+	)
 
 	got, err := cp.IndexReadyReplicaCount(context.Background(), "kb-1", 7, 2)
 	if err != nil {
@@ -65,6 +57,59 @@ func TestIndexReadyReplicaCount_ExcludesTheAsker(t *testing.T) {
 	}
 	if got != 3 {
 		t.Fatalf("count = %d, want 3 when the asker is not among the servers", got)
+	}
+}
+
+func TestIndexReadyReplicaCount_RejectsAliasedOrMismatchedIdentity(t *testing.T) {
+	meta := &stubMeta{versions: map[string][]types.VersionMeta{
+		"kb-1": {{VersionID: 7}},
+	}}
+	snap := storage.Snapshot{
+		Placement: storage.Placement{KBID: "kb-1", Epoch: 1, ReplicaIDs: []int64{1, 2, 3}, RequiredReplicas: 3},
+		Nodes: []storage.Node{
+			{ID: 1, Addr: "s1:7000", State: storage.NodeActive},
+			{ID: 2, Addr: "s2-alias:7000", State: storage.NodeActive}, // misconfigured alias pointing to node 1
+			{ID: 3, Addr: "s3:7000", State: storage.NodeActive},
+		},
+	}
+	cp := NewLocalControlPlane(
+		meta,
+		WithKBPlacement(func(context.Context, string) (storage.Snapshot, error) { return snap, nil }),
+		WithIndexPresence(func(_ context.Context, addr, _ string, _ int64) (bool, int64, error) {
+			switch addr {
+			case "s1:7000", "s2-alias:7000":
+				return true, 1, nil // answers as node 1
+			case "s3:7000":
+				return true, 3, nil
+			default:
+				return false, 0, nil
+			}
+		}),
+	)
+
+	got, err := cp.IndexReadyReplicaCount(context.Background(), "kb-1", 7, 1)
+	if err != nil {
+		t.Fatalf("IndexReadyReplicaCount: %v", err)
+	}
+	if got != 1 {
+		t.Fatalf("count = %d, want 1 (s2-alias answered as asker node 1 and must not be counted)", got)
+	}
+}
+
+// TestIndexReadyReplicaCount_WithoutProberReturnsZero verifies that an unwired
+// prober safely under-reports 0 rather than failing.
+func TestIndexReadyReplicaCount_WithoutProberReturnsZero(t *testing.T) {
+	meta := &stubMeta{versions: map[string][]types.VersionMeta{
+		"kb-1": {{VersionID: 7}},
+	}}
+	cp := NewLocalControlPlane(meta)
+
+	got, err := cp.IndexReadyReplicaCount(context.Background(), "kb-1", 7, 1)
+	if err != nil {
+		t.Fatalf("IndexReadyReplicaCount: %v", err)
+	}
+	if got != 0 {
+		t.Fatalf("count = %d, want 0 when no prober is wired", got)
 	}
 }
 

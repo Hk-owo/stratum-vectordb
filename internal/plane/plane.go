@@ -94,38 +94,18 @@ type ControlPlane interface {
 	// already use to verify a data pull.
 	ReportDataDurable(ctx context.Context, kbID string, versionID int64, digest string) error
 
-	// ReportIndexReady reports that versionID's index is built and
-	// serviceable.
-	ReportIndexReady(ctx context.Context, kbID string, versionID int64) error
-
-	// ReportVersionFailure records a failed attempt at making versionID
-	// durable — where "durable" means whichever side the failure belongs to:
-	// its data (FailureSideData) or its index (FailureSideIndex). The control
-	// layer owns the terminal verdict (v13 §10.1): once that side's failure
-	// budget is spent it records the terminal state with the recorded cause —
-	// DataStatusFailedPermanent for the data side, IndexStatusFailedPermanent
-	// for the index side — and nothing retries it automatically again.
-	//
-	// The two sides count separately (v13 §10.1b): an index build that keeps
-	// failing must not spend the budget the data write needs.
-	//
-	// Returning terminal=true means the control layer has just recorded the
-	// terminal verdict for that side: when it is the DATA side, the caller
-	// should reclaim the version's physical data (docs/参考/历史/Stratum_设计文档v13.md §10.6).
-	ReportVersionFailure(ctx context.Context, kbID string, versionID int64, side types.FailureSide, class types.FailureClass, detail string) (terminal bool, err error)
+	// ReportVersionFailure records a failed attempt at making versionID's data
+	// durable. Once the retry budget is spent (or on FailureFatalGlobal), the
+	// control layer records DATA_FAILED_PERMANENT and returns terminal=true so
+	// the caller can reclaim local leftovers.
+	ReportVersionFailure(ctx context.Context, kbID string, versionID int64, class types.FailureClass, detail string) (terminal bool, err error)
 
 	// SetFailureBudget declares how many failed attempts kbID tolerates before
-	// its versions are declared FAILED_PERMANENT: the *decision* stays the
-	// control layer's (§10.1), but the number is per-KB policy. A non-positive
-	// value means "use the default". Nothing calls it yet — the per-KB number
-	// had arrived through the durability-policy declaration — so the process
-	// default is what governs.
+	// its versions are declared DATA_FAILED_PERMANENT. A non-positive value
+	// resets to the process default.
 	SetFailureBudget(ctx context.Context, kbID string, maxFailures int) error
 
-	// ReportEpoch reconciles control-layer state with storage-layer facts
-	// after a restart (v1 §5.3): the control layer records the new epoch,
-	// invalidates reports from older epochs, and demotes every version that
-	// is absent from durableVersions. The invariant it enforces is
-	// "control-layer state never runs ahead of storage-layer data".
-	ReportEpoch(ctx context.Context, epoch uint64, dataVersions map[string]int64, indexReadyVersions map[string][]int64) error
+	// ReportEpoch reconciles control-layer data durability state with
+	// storage-layer cursors after a restart.
+	ReportEpoch(ctx context.Context, epoch uint64, dataVersions map[string]int64) error
 }

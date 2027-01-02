@@ -133,7 +133,7 @@ func TestRaftNodeImpl_SingleNodeSurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProposeCreateVersion: %v", err)
 	}
-	mustUpdateStatus(t, impl1, v1, types.IndexStatusReady)
+	mustMarkDurable(t, impl1, v1)
 
 	impl1.Stop()
 
@@ -179,7 +179,7 @@ func TestRaftNodeImpl_SingleNodeSurvivesRestart(t *testing.T) {
 	}
 	found := false
 	for _, v := range versions {
-		if v.VersionID == v1 && v.IndexStatus == types.IndexStatusReady {
+		if v.VersionID == v1 && v.DataStatus == types.DataStatusDurable {
 			found = true
 		}
 	}
@@ -326,7 +326,7 @@ func TestRaftNodeImpl_StorageAndVersionHelpers(t *testing.T) {
 		t.Fatalf("ProposeDrainStorageNode: %v", err)
 	}
 
-	// ChainGeneration, VersionLiveness, ProposeRetryVersion, DeletingKBIDs.
+	// ChainGeneration, VersionLiveness, DeletingKBIDs.
 	term, seq0 := impl.ChainGeneration()
 	if term == 0 {
 		t.Fatal("expected non-zero term from ChainGeneration")
@@ -335,11 +335,8 @@ func TestRaftNodeImpl_StorageAndVersionHelpers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := impl.ProposeMarkVersionFailedPermanent(ctx, "kb-mig", v1, types.FailureSideIndex, "boom", 1); err != nil {
+	if err := impl.ProposeMarkVersionFailedPermanent(ctx, "kb-mig", v1, "boom", 1); err != nil {
 		t.Fatal(err)
-	}
-	if err := impl.ProposeRetryVersion(ctx, "kb-mig", v1, types.FailureSideIndex); err != nil {
-		t.Fatalf("ProposeRetryVersion: %v", err)
 	}
 	_, seq1 := impl.ChainGeneration()
 	if seq1 <= seq0 {

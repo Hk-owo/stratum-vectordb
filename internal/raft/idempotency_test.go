@@ -64,7 +64,7 @@ func TestStateMachine_Apply_CreateVersion_IdempotentRetryBeatsParentChecks(t *te
 	if root.Err != nil {
 		t.Fatalf("root create: %v", root.Err)
 	}
-	markIndexReady(t, sm, w, root.VersionID)
+	markDataDurable(t, sm, w, root.VersionID)
 
 	first := sm.apply(ctx, command{Type: cmdCreateVersion, KBID: "kb-1", ParentVersionID: root.VersionID, ClientRequestID: "req-1"}, w, zap.NewNop())
 	if first.Err != nil {

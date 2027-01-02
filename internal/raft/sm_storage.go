@@ -1,8 +1,6 @@
 package raft
 
 import (
-	"slices"
-
 	serrors "stratum/internal/errors"
 	"stratum/internal/storage"
 	"stratum/internal/types"
@@ -75,11 +73,9 @@ func (sm *stateMachine) migrationBlocksCommand(c command) bool {
 	kbID := c.KBID
 	switch c.Type {
 	case cmdMarkKBDeleting, cmdMarkKBDeleteFailed, cmdRemoveKBMeta, cmdRollback, cmdMarkVersionDeleting, cmdRemoveVersionMeta:
-	case cmdRetryVersion:
-		kbID = sm.versions[c.VersionID].KBID
 	case cmdMarkVersionFailedPermanent:
 		v, exists := sm.versions[c.VersionID]
-		if c.FailureSide == types.FailureSideIndex || !exists || v.DataStatus == types.DataStatusFailedPermanent {
+		if !exists || v.DataStatus == types.DataStatusFailedPermanent {
 			return false
 		}
 		m, ok := sm.directory.ActiveMigration(kbID)
@@ -140,16 +136,8 @@ func (sm *stateMachine) applyMigration(c command) error {
 			}
 			manifest = read
 		}
-		wasActivated := m.Phase == storage.MigrationActivated
 		if err := sm.directory.ActivateMigration(c.OperationID, *c.Activation, manifest); err != nil {
 			return err
-		}
-		if !wasActivated {
-			for _, id := range sm.versionsByKB[m.Request.KBID] {
-				v := sm.versions[id]
-				v.IndexReadyNodes = slices.DeleteFunc(slices.Clone(v.IndexReadyNodes), func(n int64) bool { return n == m.Request.FromID })
-				sm.versions[id] = v
-			}
 		}
 		return nil
 	case cmdRecordKBMigrationStage:

@@ -2,36 +2,33 @@ package types
 
 import "testing"
 
-// TestIndexStatus_String covers every defined IndexStatus plus an
-// out-of-range value, verifying the human-readable names used in logs and
-// system status output.
-func TestIndexStatus_String(t *testing.T) {
+// TestDataStatus_String covers every defined DataStatus plus out-of-range values.
+func TestDataStatus_String(t *testing.T) {
 	cases := []struct {
-		status IndexStatus
+		status DataStatus
 		want   string
 	}{
-		{IndexStatusPending, "PENDING"},
-		{IndexStatusReady, "READY"},
-		{IndexStatusFailed, "FAILED"},
-		{IndexStatus(42), "UNKNOWN"}, // out-of-range must not panic
-		{IndexStatus(-1), "UNKNOWN"},
+		{DataStatusPending, "DATA_PENDING"},
+		{DataStatusDurable, "DATA_DURABLE"},
+		{DataStatusFailedPermanent, "DATA_FAILED_PERMANENT"},
+		{DataStatus(42), "UNKNOWN"}, // out-of-range must not panic
+		{DataStatus(-1), "UNKNOWN"},
 	}
 	for _, tc := range cases {
 		if got := tc.status.String(); got != tc.want {
-			t.Errorf("IndexStatus(%d).String() = %q, want %q", tc.status, got, tc.want)
+			t.Errorf("DataStatus(%d).String() = %q, want %q", tc.status, got, tc.want)
 		}
 	}
 }
 
-// TestIndexStatus_Order verifies the iota ordering — PENDING is the zero
-// value (default for a freshly allocated version) and READY < FAILED.
-func TestIndexStatus_Order(t *testing.T) {
-	if IndexStatusPending != 0 {
-		t.Errorf("IndexStatusPending = %d, want 0 (default)", IndexStatusPending)
+// TestDataStatus_Order verifies the iota ordering — PENDING is the zero value.
+func TestDataStatus_Order(t *testing.T) {
+	if DataStatusPending != 0 {
+		t.Errorf("DataStatusPending = %d, want 0 (default)", DataStatusPending)
 	}
-	if !(IndexStatusPending < IndexStatusReady && IndexStatusReady < IndexStatusFailed) {
-		t.Errorf("expected PENDING < READY < FAILED, got %d < %d < %d",
-			IndexStatusPending, IndexStatusReady, IndexStatusFailed)
+	if !(DataStatusPending < DataStatusDurable && DataStatusDurable < DataStatusFailedPermanent) {
+		t.Errorf("expected PENDING < DURABLE < FAILED_PERMANENT, got %d < %d < %d",
+			DataStatusPending, DataStatusDurable, DataStatusFailedPermanent)
 	}
 }
 

@@ -49,9 +49,6 @@ func buildDeleteVersionFixture(t *testing.T) (*DeleteVersionCoordinatorImpl, *ra
 		t.Fatalf("commit v1: %v", err)
 	}
 	_ = rn.ProposeMarkVersionDataDurable(ctx, v1)
-	if err := rn.ProposeUpdateVersionStatus(ctx, v1, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("v1 READY: %v", err)
-	}
 	if err := rn.ProposeRollback(ctx, "kb-1", v1); err != nil {
 		t.Fatalf("rollback to v1: %v", err)
 	}
@@ -63,9 +60,6 @@ func buildDeleteVersionFixture(t *testing.T) (*DeleteVersionCoordinatorImpl, *ra
 		t.Fatalf("commit v2: %v", err)
 	}
 	_ = rn.ProposeMarkVersionDataDurable(ctx, v2)
-	if err := rn.ProposeUpdateVersionStatus(ctx, v2, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("v2 READY: %v", err)
-	}
 	v3, err := rn.ProposeCreateVersion(ctx, "kb-1", v2)
 	if err != nil {
 		t.Fatalf("create v3: %v", err)
@@ -74,9 +68,6 @@ func buildDeleteVersionFixture(t *testing.T) (*DeleteVersionCoordinatorImpl, *ra
 		t.Fatalf("commit v3: %v", err)
 	}
 	_ = rn.ProposeMarkVersionDataDurable(ctx, v3)
-	if err := rn.ProposeUpdateVersionStatus(ctx, v3, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("v3 READY: %v", err)
-	}
 
 	// Storage data for all three versions.
 	mustWriteDoc(t, ds, "kb-1", "doc-a", v1, "a-v1")
@@ -262,9 +253,6 @@ func TestDeleteVersionCoordinator_KeepsRecordsSurvivorReads(t *testing.T) {
 		t.Fatalf("commit v1: %v", err)
 	}
 	_ = rn.ProposeMarkVersionDataDurable(ctx, v1)
-	if err := rn.ProposeUpdateVersionStatus(ctx, v1, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("v1 READY: %v", err)
-	}
 	v2, err := rn.ProposeCreateVersion(ctx, "kb-1", v1)
 	if err != nil {
 		t.Fatalf("create v2: %v", err)
@@ -273,9 +261,6 @@ func TestDeleteVersionCoordinator_KeepsRecordsSurvivorReads(t *testing.T) {
 		t.Fatalf("commit v2: %v", err)
 	}
 	_ = rn.ProposeMarkVersionDataDurable(ctx, v2)
-	if err := rn.ProposeUpdateVersionStatus(ctx, v2, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("v2 READY: %v", err)
-	}
 	v3, err := rn.ProposeCreateVersion(ctx, "kb-1", v2)
 	if err != nil {
 		t.Fatalf("create v3: %v", err)
@@ -284,9 +269,6 @@ func TestDeleteVersionCoordinator_KeepsRecordsSurvivorReads(t *testing.T) {
 		t.Fatalf("commit v3: %v", err)
 	}
 	_ = rn.ProposeMarkVersionDataDurable(ctx, v3)
-	if err := rn.ProposeUpdateVersionStatus(ctx, v3, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("v3 READY: %v", err)
-	}
 	if err := rn.ProposeRollback(ctx, "kb-1", v3); err != nil {
 		t.Fatalf("rollback to v3: %v", err)
 	}
@@ -377,9 +359,6 @@ func TestDeleteVersionCoordinator_KeepsRecordsForLinearDeletion(t *testing.T) {
 			t.Fatalf("commit v%d: %v", id, err)
 		}
 		_ = rn.ProposeMarkVersionDataDurable(ctx, id)
-		if err := rn.ProposeUpdateVersionStatus(ctx, id, types.IndexStatusReady, 0); err != nil {
-			t.Fatalf("v%d READY: %v", id, err)
-		}
 		return id
 	}
 	v1 := create(0)
@@ -470,9 +449,6 @@ func TestDeleteVersionCoordinator_DeletesVersionViewFiles(t *testing.T) {
 			t.Fatalf("commit v%d: %v", id, err)
 		}
 		_ = rn.ProposeMarkVersionDataDurable(ctx, id)
-		if err := rn.ProposeUpdateVersionStatus(ctx, id, types.IndexStatusReady, 0); err != nil {
-			t.Fatalf("v%d READY: %v", id, err)
-		}
 		return id
 	}
 	v1 := create(0)
@@ -552,12 +528,9 @@ func TestDeleteVersionCoordinator_CompletesWhenTheReclaimFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create version: %v", err)
 	}
-	// DeleteVersion admits only a version whose write settled: DURABLE data and a READY
-	// index, which is the state a real deletion always starts from.
+	// DeleteVersion admits only a version whose write settled: DURABLE data,
+	// which is the state a real deletion always starts from.
 	_ = rn.ProposeMarkVersionDataDurable(ctx, versionID)
-	if err := rn.ProposeUpdateVersionStatus(ctx, versionID, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("version READY: %v", err)
-	}
 	if _, err := rn.ProposeMarkVersionDeleting(ctx, kbID, versionID, types.VersionDeleteSubtree); err != nil {
 		t.Fatalf("mark deleting: %v", err)
 	}

@@ -523,10 +523,10 @@ func TestStorageDirectorySurvivesControlLeaderFailover(t *testing.T) {
 func TestStorageSnapshotRecoveryDoesNotConfusePendingIndexWithMissingData(t *testing.T) {
 	sm := newStateMachine()
 	sm.versions = map[int64]types.VersionMeta{
-		1: {VersionID: 1, IndexStatus: types.IndexStatusPending, DataStatus: types.DataStatusDurable},
-		2: {VersionID: 2, IndexStatus: types.IndexStatusPending, DataStatus: types.DataStatusPending},
-		3: {VersionID: 3, IndexStatus: types.IndexStatusReady, DataStatus: types.DataStatusFailedPermanent},
-		4: {VersionID: 4, IndexStatus: types.IndexStatusReady, DataStatus: types.DataStatusDurable, Deleting: true},
+		1: {VersionID: 1, DataStatus: types.DataStatusDurable},
+		2: {VersionID: 2, DataStatus: types.DataStatusPending},
+		3: {VersionID: 3, DataStatus: types.DataStatusFailedPermanent},
+		4: {VersionID: 4, DataStatus: types.DataStatusDurable, Deleting: true},
 	}
 	got := map[int64]bool{}
 	for _, v := range sm.listAllVersions() {

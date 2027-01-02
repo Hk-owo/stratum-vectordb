@@ -10,61 +10,38 @@ import (
 	"stratum/internal/types"
 )
 
-// TestStateMachine_Apply_MarkVersionFailedPermanent pins the terminal verdict of
-// docs/参考/历史/Stratum_设计文档v13.md §10.1: the control layer records that ONE SIDE of a
-// version will not be retried automatically, together with the cause chain an
-// operator needs.
-//
-// The two sides land in different fields on purpose (§10.1b): a verdict that
-// settles the data must leave the index's state alone, and vice versa. That
-// separation is the whole point of the field split — one shared status could not
-// say "the data will never arrive" without also claiming the index had failed.
+// TestStateMachine_Apply_MarkVersionFailedPermanent pins the terminal verdict:
+// the control layer records that a version's data write will not be retried
+// automatically, together with the cause chain an operator needs.
 func TestStateMachine_Apply_MarkVersionFailedPermanent(t *testing.T) {
-	cases := []struct {
-		name      string
-		side      types.FailureSide
-		wantData  types.DataStatus
-		wantIndex types.IndexStatus
-	}{
-		{"data side", types.FailureSideData, types.DataStatusFailedPermanent, types.IndexStatusPending},
-		{"index side", types.FailureSideIndex, types.DataStatusPending, types.IndexStatusFailedPermanent},
+	sm, w := newTestSM(t)
+	ctx := proposeCtx(t)
+	sm.apply(ctx, command{Type: cmdCreateKB, KB: kbPtr(testKB("kb-1"))}, w, zap.NewNop())
+	v := sm.apply(ctx, command{Type: cmdCreateVersion, KBID: "kb-1"}, w, zap.NewNop())
+	if v.Err != nil {
+		t.Fatalf("create version: %v", v.Err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			sm, w := newTestSM(t)
-			ctx := proposeCtx(t)
-			sm.apply(ctx, command{Type: cmdCreateKB, KB: kbPtr(testKB("kb-1"))}, w, zap.NewNop())
-			v := sm.apply(ctx, command{Type: cmdCreateVersion, KBID: "kb-1"}, w, zap.NewNop())
-			if v.Err != nil {
-				t.Fatalf("create version: %v", v.Err)
-			}
 
-			res := sm.apply(ctx, command{
-				Type:          cmdMarkVersionFailedPermanent,
-				KBID:          "kb-1",
-				VersionID:     v.VersionID,
-				FailureSide:   tc.side,
-				FailureReason: "data unavailable on every replica",
-				FailureCount:  4,
-			}, w, zap.NewNop())
-			if res.Err != nil {
-				t.Fatalf("MarkVersionFailedPermanent: %v", res.Err)
-			}
+	res := sm.apply(ctx, command{
+		Type:          cmdMarkVersionFailedPermanent,
+		KBID:          "kb-1",
+		VersionID:     v.VersionID,
+		FailureReason: "data unavailable on every replica",
+		FailureCount:  4,
+	}, w, zap.NewNop())
+	if res.Err != nil {
+		t.Fatalf("MarkVersionFailedPermanent: %v", res.Err)
+	}
 
-			got := sm.versions[v.VersionID]
-			if got.DataStatus != tc.wantData {
-				t.Errorf("data status = %v, want %v", got.DataStatus, tc.wantData)
-			}
-			if got.IndexStatus != tc.wantIndex {
-				t.Errorf("index status = %v, want %v: the other side must be untouched", got.IndexStatus, tc.wantIndex)
-			}
-			if got.FailureReason != "data unavailable on every replica" {
-				t.Errorf("reason = %q, want the recorded cause", got.FailureReason)
-			}
-			if got.FailureCount != 4 {
-				t.Errorf("count = %d, want 4", got.FailureCount)
-			}
-		})
+	got := sm.versions[v.VersionID]
+	if got.DataStatus != types.DataStatusFailedPermanent {
+		t.Errorf("data status = %v, want DATA_FAILED_PERMANENT", got.DataStatus)
+	}
+	if got.FailureReason != "data unavailable on every replica" {
+		t.Errorf("reason = %q, want the recorded cause", got.FailureReason)
+	}
+	if got.FailureCount != 4 {
+		t.Errorf("count = %d, want 4", got.FailureCount)
 	}
 }
 
@@ -127,7 +104,7 @@ func TestStateMachine_FailedPermanentSurvivesSnapshot(t *testing.T) {
 	v := sm.apply(ctx, command{Type: cmdCreateVersion, KBID: "kb-1"}, w, zap.NewNop())
 	sm.apply(ctx, command{
 		Type: cmdMarkVersionFailedPermanent, KBID: "kb-1", VersionID: v.VersionID,
-		FailureSide: types.FailureSideData, FailureReason: "quota rejected", FailureCount: 7,
+		FailureReason: "quota rejected", FailureCount: 7,
 	}, w, zap.NewNop())
 
 	data, err := sm.serialize()

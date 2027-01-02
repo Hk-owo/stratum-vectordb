@@ -72,7 +72,8 @@ type MockIndexManager struct {
 	// interested records every version RecordInterest was called for, in order,
 	// so a test can assert that an explicit operator request (RebuildIndex /
 	// WarmupVersion) registered the version for retention protection.
-	interested []int64
+	interested  []int64
+	onBuildDone func(kbID string, versionID int64)
 
 	pingErr error // injectable for tests exercising HealthCheck DEGRADED/UNHEALTHY paths
 }
@@ -136,17 +137,8 @@ func (m *MockIndexManager) TriggerBuild(ctx context.Context, kbID string, versio
 
 		m.mu.Lock()
 		delete(m.loading, key)
-		status := types.IndexStatusReady
-		if buildErr != nil {
-			status = types.IndexStatusFailed
-		} else {
+		if buildErr == nil {
 			idx.lastAccess = time.Now()
-			// Per the design doc ("索引管理器" 内存换入换出): make room
-			// BEFORE inserting the newly built index, evicting from the
-			// existing loaded set only. Evicting after insertion would let
-			// the brand-new entry itself (refCount 0, since nothing has
-			// acquired it yet) be picked as the LRU eviction candidate
-			// ahead of genuinely older entries, which is backwards.
 			m.makeRoomLocked()
 			m.loaded[key] = idx
 		}
@@ -154,8 +146,13 @@ func (m *MockIndexManager) TriggerBuild(ctx context.Context, kbID string, versio
 		m.cond.Broadcast() // wake any Search calls waiting on this key
 		m.mu.Unlock()
 
-		for _, cb := range callbacks {
-			_ = cb(kbID, versionID, status) // mock: callback retry/backoff is the real implementation's concern (see doc comment on IndexManager)
+		if buildErr == nil {
+			for _, cb := range callbacks {
+				_ = cb(kbID, versionID)
+			}
+		}
+		if hook := m.onBuildDone; hook != nil {
+			hook(kbID, versionID)
 		}
 	}()
 
@@ -540,3 +537,14 @@ var _ IndexManager = (*MockIndexManager)(nil)
 func (m *MockIndexManager) TriggerBuildBackfill(ctx context.Context, kbID string, versionID int64) error {
 	return m.TriggerBuild(ctx, kbID, versionID)
 }
+
+// BuildCircuitOpen implements IndexManager.
+func (m *MockIndexManager) BuildCircuitOpen(string, int64) (BuildFailureSnapshot, bool) {
+	return BuildFailureSnapshot{}, false
+}
+
+// ClearBuildFailure implements IndexManager.
+func (m *MockIndexManager) ClearBuildFailure(string, int64) {}
+
+// FailedBuilds implements IndexManager.
+func (m *MockIndexManager) FailedBuilds() []BuildFailureSnapshot { return nil }

@@ -26,9 +26,4 @@ func TestCreateVersion_WithChangesStartsPending(t *testing.T) {
 	if got := sm.versions[v.VersionID]; got.DataStatus != types.DataStatusPending {
 		t.Errorf("data status = %v, want DATA_PENDING for a version carrying changes", got.DataStatus)
 	}
-	// The index side always starts PENDING: an index has to be built before the
-	// version can be served.
-	if got := sm.versions[v.VersionID]; got.IndexStatus != types.IndexStatusPending {
-		t.Errorf("index status = %v, want PENDING (an index still has to be built)", got.IndexStatus)
-	}
 }

@@ -1,22 +1,25 @@
 #!/usr/bin/env bash
 # kb-rebuild.sh — 重建指定版本的索引（异步）。
 #
-# 适用场景：status.sh 显示某版本 index_status 为 FAILED（索引构建失败），
-# 修复了原因（如 embed 服务恢复、vecstore 恢复）后重新触发构建。
+# 适用场景：status.sh 显示某版本索引构建失败（本地熔断），修复了原因
+# （如 embed 服务恢复、vecstore 恢复）后清除熔断并重新触发构建。
 #
 # 用法：
-#   scripts/ops/kb-rebuild.sh <知识库ID> <版本号>
+#   scripts/ops/kb-rebuild.sh <知识库ID> <版本号> [--target-node-id <节点ID>]
 #   scripts/ops/kb-rebuild.sh kb-xxx 3
+#   scripts/ops/kb-rebuild.sh kb-xxx 3 --target-node-id 11
 #
-# 接口异步返回，构建在后台进行；可用 kb-versions.sh 观察状态变为 READY。
+# 接口异步返回，构建在后台进行；可用 status.sh 观察熔断状态。
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 KB_ID=""
 VERSION=""
+TARGET_NODE_ID=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -h|--help) echo "用法: $0 <知识库ID> <版本号> [--api URL]"; exit 0 ;;
+    --target-node-id) TARGET_NODE_ID="$2"; shift 2 ;;
+    -h|--help) echo "用法: $0 <知识库ID> <版本号> [--target-node-id <节点ID>] [--api URL]"; exit 0 ;;
     -a|--api) STRATUM_API="http://${2#http://}"; STRATUM_API="${STRATUM_API%/}"; shift 2 ;;
     *)
       if [[ -z "$KB_ID" ]]; then KB_ID="$1"; else VERSION="$1"; fi
@@ -25,11 +28,15 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$KB_ID" || -z "$VERSION" ]]; then
-  echo "错误：用法 $0 <知识库ID> <版本号>" >&2
+  echo "错误：用法 $0 <知识库ID> <版本号> [--target-node-id <节点ID>]" >&2
   exit 1
 fi
 
-body=$(jq -n --argjson v "$VERSION" '{version_id: $v}')
+if [[ -n "$TARGET_NODE_ID" ]]; then
+  body=$(jq -n --argjson v "$VERSION" --argjson n "$TARGET_NODE_ID" '{version_id: $v, target_node_id: $n}')
+else
+  body=$(jq -n --argjson v "$VERSION" '{version_id: $v}')
+fi
 resp=$(curl -sS -w $'\n%{http_code}' -X POST \
   "$STRATUM_API/api/knowledge-bases/$(jq -rn --arg v "$KB_ID" '$v|@uri')/rebuild" \
   -H 'Content-Type: application/json' --data "$body") || {

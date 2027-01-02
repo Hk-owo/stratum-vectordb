@@ -372,13 +372,6 @@ func (g *gateway) registerRoutes(mux *http.ServeMux) {
 		}
 		writeJSON(w, resp)
 	})
-	mux.HandleFunc("POST /api/knowledge-bases/{id}/force-retry-version", handleWithID(
-		func() *pb.ForceRetryVersionRequest { return &pb.ForceRetryVersionRequest{} },
-		func(r *pb.ForceRetryVersionRequest, id string) { r.KnowledgeBaseId = id },
-		func(ctx context.Context, r *pb.ForceRetryVersionRequest) (*pb.ForceRetryVersionResponse, error) {
-			return g.admin.ForceRetryVersion(ctx, r)
-		},
-	))
 	mux.HandleFunc("POST /api/knowledge-bases/{id}/force-abandon-version", handleWithID(
 		func() *pb.ForceAbandonVersionRequest { return &pb.ForceAbandonVersionRequest{} },
 		func(r *pb.ForceAbandonVersionRequest, id string) { r.KnowledgeBaseId = id },

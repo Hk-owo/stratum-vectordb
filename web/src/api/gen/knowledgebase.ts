@@ -26,52 +26,17 @@ export const protobufPackage = "stratum";
  * information through AwaitVersion below (docs/已实施/await-version-plan.md §7).
  */
 
-/** IndexStatus mirrors internal/types.IndexStatus. */
-export enum IndexStatus {
-  /**
-   * INDEX_STATUS_PENDING - The index has not been built and reported READY yet. That covers BOTH halves
-   * of a write — "the storage-layer write is in progress" and "the data is
-   * durable, the index is a read-side product nobody has built" — so it does not
-   * by itself mean "not queryable": a version is queryable once its DATA is
-   * durable (DATA_STATUS), because a small one is answered by scanning its chunks
-   * until a build catches up (§8.6(b)).
-   */
-  INDEX_STATUS_PENDING = "INDEX_STATUS_PENDING",
-  /** INDEX_STATUS_READY - index build complete; queryable */
-  INDEX_STATUS_READY = "INDEX_STATUS_READY",
-  /** INDEX_STATUS_FAILED - build failed; RebuildIndex can re-trigger */
-  INDEX_STATUS_FAILED = "INDEX_STATUS_FAILED",
-  /** INDEX_STATUS_FAILED_PERMANENT - retry budget spent or unrecoverable; only an operator can retry or abandon it */
-  INDEX_STATUS_FAILED_PERMANENT = "INDEX_STATUS_FAILED_PERMANENT",
-  UNRECOGNIZED = "UNRECOGNIZED",
-}
-
 /**
- * DataStatus mirrors internal/types.DataStatus: a version's DATA-side state,
- * kept separate from IndexStatus because the two fail apart — a version whose
- * data is durable may still have no working index, and an index that never built
- * says nothing about whether the data landed (docs/参考/历史/Stratum_设计文档v13.md §10.1b).
+ * DataStatus mirrors internal/types.DataStatus: the version's authoritative
+ * lifecycle state in the control plane.
  */
 export enum DataStatus {
   /** DATA_STATUS_PENDING - metadata allocated, storage-layer write in flight */
   DATA_STATUS_PENDING = "DATA_STATUS_PENDING",
   /** DATA_STATUS_DURABLE - a quorum of replicas confirmed the data durable */
   DATA_STATUS_DURABLE = "DATA_STATUS_DURABLE",
-  /** DATA_STATUS_FAILED_PERMANENT - the data will never arrive; only an operator can retry or abandon it */
+  /** DATA_STATUS_FAILED_PERMANENT - the data will never arrive; only an operator can abandon it */
   DATA_STATUS_FAILED_PERMANENT = "DATA_STATUS_FAILED_PERMANENT",
-  UNRECOGNIZED = "UNRECOGNIZED",
-}
-
-/**
- * FailureSide mirrors internal/types.FailureSide: which half of a version a
- * failure verdict settles (§10.1b). It is what lets a report say "the data will
- * never arrive" without also claiming the index failed.
- */
-export enum FailureSide {
-  /** FAILURE_SIDE_DATA - the default: the data side */
-  FAILURE_SIDE_DATA = "FAILURE_SIDE_DATA",
-  /** FAILURE_SIDE_INDEX - the index side */
-  FAILURE_SIDE_INDEX = "FAILURE_SIDE_INDEX",
   UNRECOGNIZED = "UNRECOGNIZED",
 }
 
@@ -183,45 +148,16 @@ export interface VersionInfo {
   parent_version_id: string;
   /** Unix timestamp, leader's local clock at apply time */
   created_at: string;
-  index_status: IndexStatus;
   /** true while an asynchronous DeleteVersion cleanup is in progress */
   deleting: boolean;
-  /**
-   * data_status is the same version's DATA-side state (§10.1b). It is reported
-   * alongside index_status rather than folded into it: a version can be
-   * queryable while its data is still being written, and it can have durable
-   * data with no index at all.
-   */
   data_status: DataStatus;
   /**
    * doc_id_set_hash is the version's document-set digest (§7.9): the canonical
    * SHA-256 of the version's sorted document IDs, and the digest of the EMPTY set
-   * for a version that has no documents. It travels because the storage layer
-   * cannot otherwise tell an empty version from one whose digest was never
-   * committed — and that distinction decides whether a node may step its cursor
-   * over the version (see wire.VersionFromInfo).
-   *
-   * An empty string means "no digest has been committed", which is NOT the same as
-   * the empty set's digest.
+   * for a version that has no documents. An empty string means "no digest has
+   * been committed", which is NOT the same as the empty set's digest.
    */
   doc_id_set_hash: string;
-  /**
-   * index_ready_nodes names the nodes that have reported this version's index
-   * built and serviceable — sorted and deduplicated, mirroring
-   * types.VersionMeta.IndexReadyNodes.
-   *
-   * It travels because the side that ASKS is the storage layer: the rolling
-   * cleanup (§8.6(d)) runs on a storage node and must learn "how many OTHER
-   * replicas still serve this version?" before taking itself out of service,
-   * while only the control layer aggregates those reports. Dropping it from the
-   * wire left every storage node reading an empty list — the count was always 0,
-   * so collection could never start. Measured on the 3+3 cluster, on a version
-   * all three replicas were serving:
-   *
-   * 	index: gc: skipping collection — too few replicas would remain serving
-   * 	  others_serving=0 minimum_required=2
-   */
-  index_ready_nodes: string[];
 }
 
 /**

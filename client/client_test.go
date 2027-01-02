@@ -5,15 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
 	pb "stratum/api/proto/stratum"
@@ -306,7 +303,7 @@ func TestDecision_FollowsTheServersStage(t *testing.T) {
 	}
 
 	fake.mu.Lock()
-	fake.awaitStage, fake.dataMissing = "INDEX_READY", false
+	fake.awaitStage, fake.dataMissing = "DATA_DURABLE", false
 	fake.mu.Unlock()
 	if got, _, err := c.Decision(ctx, w.ID); err != nil || got != DecisionDone {
 		t.Errorf("Decision = %v (err %v), want DONE", got, err)
@@ -342,11 +339,9 @@ type fakeAdmin struct {
 
 	mu          sync.Mutex
 	lastList    *pb.ListFailedVersionsRequest
-	lastRetry   *pb.ForceRetryVersionRequest
 	lastAbandon *pb.ForceAbandonVersionRequest
 	failed      []*pb.FailedVersion
 	deleted     []int64
-	retryErr    error
 }
 
 func newFakeAdmin() *fakeAdmin { return &fakeAdmin{} }
@@ -358,16 +353,6 @@ func (f *fakeAdmin) ListFailedVersions(_ context.Context, req *pb.ListFailedVers
 	return &pb.ListFailedVersionsResponse{Versions: f.failed}, nil
 }
 
-func (f *fakeAdmin) ForceRetryVersion(_ context.Context, req *pb.ForceRetryVersionRequest) (*pb.ForceRetryVersionResponse, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.lastRetry = req
-	if f.retryErr != nil {
-		return nil, f.retryErr
-	}
-	return &pb.ForceRetryVersionResponse{Success: true, Side: pb.FailureSide_FAILURE_SIDE_INDEX}, nil
-}
-
 func (f *fakeAdmin) ForceAbandonVersion(_ context.Context, req *pb.ForceAbandonVersionRequest) (*pb.ForceAbandonVersionResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -375,40 +360,25 @@ func (f *fakeAdmin) ForceAbandonVersion(_ context.Context, req *pb.ForceAbandonV
 	return &pb.ForceAbandonVersionResponse{Success: true, DeletedVersionIds: f.deleted}, nil
 }
 
-// TestClient_FailedVersionQueueAndTheTwoAnswers: the library carries the operator's
-// three calls like any other RPC and decides nothing itself. The load-bearing
-// assertion is the middle one — a data-side retry is refused by the server, and the
-// refusal (which names ForceAbandonVersion) must reach the caller rather than being
-// flattened into a generic error or, worse, swallowed.
-func TestClient_FailedVersionQueueAndTheTwoAnswers(t *testing.T) {
+func TestClient_FailedVersionQueueAndAbandon(t *testing.T) {
 	admin := newFakeAdmin()
 	c := newTestClientWithAdmin(t, newFakeCluster(), admin)
 	ctx := context.Background()
 
 	admin.failed = []*pb.FailedVersion{{
 		KbId: "kb-1", VersionId: 7, Reason: "data unavailable on every replica",
-		FailureCount: 5, Side: pb.FailureSide_FAILURE_SIDE_DATA,
+		FailureCount: 5,
 	}}
 
 	got, err := c.ListFailedVersions(ctx, "kb-1")
 	if err != nil {
 		t.Fatalf("ListFailedVersions: %v", err)
 	}
-	if len(got) != 1 || got[0].GetVersionId() != 7 || got[0].GetSide() != pb.FailureSide_FAILURE_SIDE_DATA {
-		t.Fatalf("queue = %v, want kb-1 v7 on the data side", got)
+	if len(got) != 1 || got[0].GetVersionId() != 7 {
+		t.Fatalf("queue = %v, want kb-1 v7", got)
 	}
 	if admin.lastList.GetKnowledgeBaseId() != "kb-1" {
 		t.Errorf("asked about %q, want kb-1", admin.lastList.GetKnowledgeBaseId())
-	}
-
-	// A data-side verdict: the server refuses, and the operator has to see why.
-	admin.retryErr = status.Error(codes.FailedPrecondition,
-		"version 7's data side is FAILED_PERMANENT: its data will never arrive, "+
-			"so its index cannot be rebuilt — abandon the version instead (ForceAbandonVersion)")
-	if err := c.ForceRetryVersion(ctx, "kb-1", 7); err == nil {
-		t.Fatal("a refused retry must surface as an error, not as a silent success")
-	} else if !strings.Contains(err.Error(), "ForceAbandonVersion") {
-		t.Errorf("err = %v, want the server's explanation carried through", err)
 	}
 
 	admin.deleted = []int64{7}

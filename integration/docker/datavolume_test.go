@@ -176,7 +176,7 @@ func awaitDataDurable(t *testing.T, ctx context.Context, addr, kbID string, vers
 		}
 		lastStage, dataMissing = resp.GetStage(), resp.GetDataMissing()
 		switch resp.GetStage() {
-		case service.StageDataDurable, service.StageIndexReady:
+		case service.StageDataDurable:
 			return
 		case service.StageDataFailedPermanent, service.StageDeleting:
 			t.Fatalf("version %d entered terminal stage %s before reaching DATA_DURABLE", versionID, resp.GetStage())
@@ -189,90 +189,26 @@ func awaitDataDurable(t *testing.T, ctx context.Context, addr, kbID string, vers
 	}
 }
 
-// waitVersionStatus polls ListVersions until the version reaches the wanted
-// index status (or deadline passes).
-func waitVersionStatus(t *testing.T, ctx context.Context, addr, kbID string, versionID int64, want pb.IndexStatus, timeout time.Duration) {
+// waitVersionReady waits until the version's data is durable and a query
+// against it succeeds (triggering on-demand index build on the storage tier).
+func waitVersionReady(t *testing.T, ctx context.Context, addr, kbID string, versionID int64, timeout time.Duration) {
 	t.Helper()
-	// §8.6(b): a version is built when something asks for it, not when it is
-	// written. Only the ACTIVE version is built eagerly, and every caller of this
-	// helper is waiting for a version a test just created — i.e. not the active
-	// one. So the ask belongs here, in the ONE place all fourteen call sites
-	// funnel through, rather than repeated at each of them: this is the same class
-	// of change as the build trigger itself, and it is worth keeping in one spot.
-	//
-	// It is not a test-only concession. WarmupVersion is the real request an
-	// operator makes ("keep this version ready"), and a query needing the version
-	// makes the same thing happen implicitly.
-	//
-	// It goes to a STORAGE node rather than to `addr`, which is often a control
-	// node: the ask is implemented by the index manager, and a control node has
-	// none (its AdminService answers only the cluster questions it can). Any
-	// storage node will do — the request names the version, and the node that
-	// holds its data builds it.
-	if want == pb.IndexStatus_INDEX_STATUS_READY {
-		// Wait for the DATA first, and this ordering is not cosmetic: a build
-		// triggered before the version's records land builds an EMPTY index
-		// (measured: size_bytes=0, 18 s before DATA_PRESENT), and nothing rebuilds
-		// it afterwards — the version then reports READY with an artifact that
-		// cannot answer a query, and every artifact assertion below fails.
-		//
-		// AwaitVersion is exactly the right wait here: it settles on durable data,
-		// which is the precondition a build needs.
-		awaitDataDurable(t, ctx, addr, kbID, versionID, timeout)
-	}
+	waitVersionReadyWithVec(t, ctx, addr, kbID, versionID, queryVector(768), timeout)
+}
+
+func waitVersionReadyWithVec(t *testing.T, ctx context.Context, addr, kbID string, versionID int64, vec []float32, timeout time.Duration) {
+	t.Helper()
+	awaitDataDurable(t, ctx, addr, kbID, versionID, timeout)
 	deadline := time.Now().Add(timeout)
+	var lastErr error
 	for {
-		if want == pb.IndexStatus_INDEX_STATUS_READY {
-			// ASK on every round, not once up front, and ask by QUERYING.
-			//
-			// A query goes through the station, which routes it to the version's
-			// index owners (internal/router, docs/已实施/index-owner-sharding-plan.md §5);
-			// that node builds the index and the replicated metadata turns READY.
-			//
-			// Repeated because ONE query is not a guarantee: the router narrows to
-			// owner ∩ holders, and a round where neither the owner set nor the
-			// routing table has caught up answers from an empty candidate list
-			// without ever reaching a node that would build (measured: a version sat
-			// DATA_PRESENT on all three replicas while every query returned
-			// "candidates: 0"). Asking again next round is what makes it converge;
-			// triggerBuild de-duplicates, so the extra asks are cheap.
-			//
-			// Warming a specific node up instead was wrong twice over: it built an
-			// EMPTY index on a node that did not hold the version's data, and on a
-			// degraded storage group it failed outright ("all nodes unavailable").
-			// The error is ignored on purpose — the query is the request, and its
-			// answer is not what this helper waits for.
-			_, _ = serveFrom(ctx, addr, kbID, versionID)
-		}
-		_, _, _, conn, err := dialNode(addr)
+		_, err := serveVector(ctx, addr, kbID, versionID, vec, 5)
 		if err == nil {
-			kb := pb.NewKnowledgeBaseServiceClient(conn)
-			// Bounded like the metadata reads in the other helpers: ListVersions
-			// answers from replicated state, so a call that does not return soon
-			// means the node is wedged rather than slow — and the loop's own
-			// deadline must stay the thing that decides the outcome. (The query
-			// above deliberately keeps the caller's budget: a first query may
-			// legitimately wait for a build.)
-			readCtx, readCancel := context.WithTimeout(ctx, 10*time.Second)
-			resp, err := kb.ListVersions(readCtx, &pb.ListVersionsRequest{KnowledgeBaseId: kbID})
-			readCancel()
-			conn.Close()
-			if err == nil {
-				for _, v := range resp.Versions {
-					if v.VersionId == versionID {
-						if v.IndexStatus == want {
-							return
-						}
-						if v.IndexStatus == pb.IndexStatus_INDEX_STATUS_FAILED {
-							t.Fatalf("version %d index build FAILED", versionID)
-						}
-						break
-					}
-				}
-			}
+			return
 		}
+		lastErr = err
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for version %d to reach %s", versionID, want)
+			t.Fatalf("timed out waiting for version %d to become queryable (last err: %v)", versionID, lastErr)
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
@@ -339,7 +275,7 @@ func TestT4_DataVolume(t *testing.T) {
 		// The build is asked for inside waitVersionStatus (§8.6b); what is measured
 		// here is how long it takes once asked.
 		b1 := time.Now()
-		waitVersionStatus(t, ctx, leaderAddr, kbID, lastVersionID, pb.IndexStatus_INDEX_STATUS_READY, indexBuildTimeout())
+		waitVersionReady(t, ctx, leaderAddr, kbID, lastVersionID, indexBuildTimeout())
 		buildDur += time.Since(b1)
 	}
 	writeTotal := time.Since(writeStart)

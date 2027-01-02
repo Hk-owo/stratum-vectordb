@@ -346,25 +346,7 @@ func (c *Client) ListFailedVersions(ctx context.Context, knowledgeBaseID string)
 	return resp.GetVersions(), nil
 }
 
-// ForceRetryVersion revokes an INDEX-side FAILED_PERMANENT verdict and asks for
-// another build (§10.1).
-//
-// The data side is not retryable, and the server says so instead of accepting the
-// call: that verdict means the version's data will never arrive, so there is nothing
-// to rebuild from. The error is passed through unaltered — it names
-// ForceAbandonVersion as the operation that does apply, and re-wording it here would
-// throw away the one part an operator can act on.
-func (c *Client) ForceRetryVersion(ctx context.Context, knowledgeBaseID string, versionID int64) error {
-	if _, err := c.admin.ForceRetryVersion(ctx, &pb.ForceRetryVersionRequest{
-		KnowledgeBaseId: knowledgeBaseID,
-		VersionId:       versionID,
-	}); err != nil {
-		return fmt.Errorf("client: force retry version %d: %w", versionID, err)
-	}
-	return nil
-}
-
-// ForceAbandonVersion abandons a FAILED_PERMANENT version: it leaves the chain under
+// ForceAbandonVersion abandons a DATA_FAILED_PERMANENT version: it leaves the chain under
 // DeleteVersion's SINGLE semantics (any child is spliced onto its parent), and the
 // physical cleanup runs asynchronously. Returns the versions marked for deletion.
 //

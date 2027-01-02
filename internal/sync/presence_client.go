@@ -172,3 +172,22 @@ func (c *PresenceChecker) HasVersion(ctx context.Context, addr, kbID string, ver
 	}
 	return resp.GetPresent(), nil
 }
+
+// HasIndex reports whether the replica at addr holds a serviceable index
+// artifact for (kbID, versionID), along with the answering node's reported ID.
+func (c *PresenceChecker) HasIndex(ctx context.Context, addr, kbID string, versionID int64) (bool, int64, error) {
+	conn, release, err := rpcpool.Acquire(ctx, c.pool, c.dial, nil, addr)
+	if err != nil {
+		return false, 0, fmt.Errorf("sync: dial replica %s: %w", addr, err)
+	}
+	defer release()
+
+	resp, err := pb.NewDataSyncServiceClient(conn).IndexPresence(ctx, &pb.IndexPresenceRequest{
+		KnowledgeBaseId: kbID,
+		VersionId:       versionID,
+	})
+	if err != nil {
+		return false, 0, fmt.Errorf("sync: IndexPresence(%s v%d) at %s: %w", kbID, versionID, addr, err)
+	}
+	return resp.GetPresent(), resp.GetNodeId(), nil
+}

@@ -15,14 +15,11 @@ import (
 	"stratum/internal/types"
 )
 
-// BuildCompleteCallback is invoked once an asynchronous index build for
-// (kbID, versionID) finishes, with status set to types.IndexStatusReady on
-// success or types.IndexStatusFailed on failure. Callback implementations
-// are expected to propose the corresponding status update via
-// RaftNode.ProposeUpdateVersionStatus; IndexManager itself does not depend
-// on RaftNode directly (kept decoupled so IndexManager's own tests don't
-// need a real or mock RaftNode).
-type BuildCompleteCallback func(kbID string, versionID int64, status types.IndexStatus) error
+// BuildCompleteCallback is invoked once an asynchronous index build or install
+// for (kbID, versionID) succeeds, e.g. to enforce disk retention or trigger
+// standby distribution. Failures are tracked locally by the build circuit
+// breaker rather than reported to Raft.
+type BuildCompleteCallback func(kbID string, versionID int64) error
 
 // BuildStateRecorder is the slice of the node state machine the index manager
 // reports to (docs/已实施/storage-node-state-machine-plan.md §7, item 4).
@@ -222,4 +219,16 @@ type IndexManager interface {
 	// LoadedCount returns how many version indexes are currently held in
 	// memory. Used by GetSystemStatus's resource-usage snapshot.
 	LoadedCount() int
+
+	// BuildCircuitOpen reports whether (kbID, versionID)'s local build circuit
+	// is currently open (inside its failure cooldown window).
+	BuildCircuitOpen(kbID string, versionID int64) (BuildFailureSnapshot, bool)
+
+	// ClearBuildFailure resets the local build circuit breaker for
+	// (kbID, versionID) so an explicit RebuildIndex can proceed immediately.
+	ClearBuildFailure(kbID string, versionID int64)
+
+	// FailedBuilds returns a sorted snapshot of local index build failures
+	// currently tracked on this node for GetSystemStatus.
+	FailedBuilds() []BuildFailureSnapshot
 }

@@ -86,8 +86,8 @@ func newTestCluster(t testing.TB) *testCluster {
 		},
 	}, 16, 5*time.Second)
 
-	im.RegisterBuildCallback(func(kbID string, versionID int64, status types.IndexStatus) error {
-		return rn.ProposeUpdateVersionStatus(context.Background(), versionID, status, 0)
+	im.RegisterBuildCallback(func(kbID string, versionID int64) error {
+		return nil
 	})
 
 	splitterInstance := &splitter.SlidingWindowSplitter{}
@@ -224,6 +224,12 @@ func TestIntegration_CreateKB_CreateVersion_Query(t *testing.T) {
 		t.Fatalf("CreateVersion failed: %v", err)
 	}
 	_ = createVerResp.VersionId
+
+	// The mock cluster does not run a storage write quorum, so state DATA_DURABLE
+	// directly before asking WarmupVersion to build its index.
+	if err := cluster.RaftNode.ProposeMarkVersionDataDurable(ctx, createVerResp.VersionId); err != nil {
+		t.Fatalf("ProposeMarkVersionDataDurable: %v", err)
+	}
 
 	// Step 3: ask for the version's index.
 	//
@@ -435,9 +441,8 @@ func TestIntegration_DeleteVersion(t *testing.T) {
 	v2 := v2Resp.VersionId
 	// Data durable first: the parent gate reads the DATA side (see applyCreateVersion).
 	// The mock cluster does not run a storage write path, so the test states the fact
-	// directly, exactly as it already states the index side.
+	// directly.
 	cluster.RaftNode.ProposeMarkVersionDataDurable(ctx, v2)
-	cluster.RaftNode.ProposeUpdateVersionStatus(ctx, v2, types.IndexStatusReady, 0)
 
 	v3Resp, err := cluster.KBClient.CreateVersion(ctx, &pb.CreateVersionRequest{
 		KnowledgeBaseId: kbID,
@@ -451,7 +456,6 @@ func TestIntegration_DeleteVersion(t *testing.T) {
 	}
 	v3 := v3Resp.VersionId
 	cluster.RaftNode.ProposeMarkVersionDataDurable(ctx, v3)
-	cluster.RaftNode.ProposeUpdateVersionStatus(ctx, v3, types.IndexStatusReady, 0)
 
 	// Deleting the active version is rejected.
 	_, err = cluster.KBClient.DeleteVersion(ctx, &pb.DeleteVersionRequest{
@@ -839,9 +843,6 @@ func TestIntegration_RebuildIndex(t *testing.T) {
 	// comes with one (docs/已实施/cursor-persistence-plan.md §5).
 	v1 := seedRootVersion(t, cluster.RaftNode, ctx, createResp.KnowledgeBaseId)
 
-	// Mark it FAILED.
-	cluster.RaftNode.ProposeUpdateVersionStatus(ctx, v1, types.IndexStatusFailed, 0)
-
 	// Trigger rebuild.
 	resp, err := cluster.AdminClient.RebuildIndex(ctx, &pb.RebuildIndexRequest{
 		KnowledgeBaseId: createResp.KnowledgeBaseId,
@@ -885,10 +886,9 @@ func TestIntegration_StuckVersionsInSystemStatus(t *testing.T) {
 type rootVersionProposer interface {
 	ProposeCreateVersion(ctx context.Context, kbID string, parentVersionID int64, opts ...raft.ProposeOption) (int64, error)
 	ProposeMarkVersionDataDurable(ctx context.Context, versionID int64) error
-	ProposeUpdateVersionStatus(ctx context.Context, versionID int64, status types.IndexStatus, nodeID int64) error
 }
 
-// seedRootVersion creates kbID's ROOT version and leaves it READY, returning the
+// seedRootVersion creates kbID's ROOT version and leaves it DATA_DURABLE, returning the
 // version id.
 //
 // A knowledge base no longer comes with a version (docs/已实施/cursor-persistence-plan.md
@@ -903,14 +903,10 @@ func seedRootVersion(t testing.TB, rn rootVersionProposer, ctx context.Context, 
 	if err != nil {
 		t.Fatalf("create the root version of %s: %v", kbID, err)
 	}
-	// Data durable first: the parent gate reads the DATA side (a new version inherits
-	// its parent's document set), so a root that is only "index READY" cannot be
-	// built on. Production reaches these in this order too.
+	// Data durable: the parent gate reads the DATA side (a new version inherits
+	// its parent's document set).
 	if err := rn.ProposeMarkVersionDataDurable(ctx, v); err != nil {
 		t.Fatalf("mark v%d of %s data durable: %v", v, kbID, err)
-	}
-	if err := rn.ProposeUpdateVersionStatus(ctx, v, types.IndexStatusReady, 0); err != nil {
-		t.Fatalf("mark v%d of %s READY: %v", v, kbID, err)
 	}
 	return v
 }

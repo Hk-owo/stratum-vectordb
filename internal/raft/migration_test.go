@@ -52,12 +52,6 @@ func TestMigrationRaftAdmissionDrainsDataNotIndexState(t *testing.T) {
 	if err := r.ProposeFenceKBMigration(ctx, req.OperationID); !errors.Is(err, serrors.ErrMigrationBusy) {
 		t.Fatal("pending data bypassed drain:", err)
 	}
-	if err := r.ProposeUpdateVersionStatus(ctx, v, types.IndexStatusReady, 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.ProposeFenceKBMigration(ctx, req.OperationID); !errors.Is(err, serrors.ErrMigrationBusy) {
-		t.Fatal("index READY was treated as durable data:", err)
-	}
 	if err := r.ProposeMarkVersionDataDurable(ctx, v); err != nil {
 		t.Fatal(err)
 	}

@@ -62,7 +62,7 @@ func TestIntegration_FailureBudgetDeclaresVersionFailedPermanent(t *testing.T) {
 
 	// Inside the budget nothing is declared: the version is still retryable.
 	for i := 0; i < 2; i++ {
-		terminal, err := control.ReportVersionFailure(ctx, kbID, verResp.VersionId, types.FailureSideData, types.FailureTransient, cause)
+		terminal, err := control.ReportVersionFailure(ctx, kbID, verResp.VersionId, types.FailureTransient, cause)
 		if err != nil {
 			t.Fatalf("report %d: %v", i+1, err)
 		}
@@ -75,7 +75,7 @@ func TestIntegration_FailureBudgetDeclaresVersionFailedPermanent(t *testing.T) {
 	}
 
 	// The budget is now spent.
-	terminal, err := control.ReportVersionFailure(ctx, kbID, verResp.VersionId, types.FailureSideData, types.FailureTransient, cause)
+	terminal, err := control.ReportVersionFailure(ctx, kbID, verResp.VersionId, types.FailureTransient, cause)
 	if err != nil {
 		t.Fatalf("report 3: %v", err)
 	}
