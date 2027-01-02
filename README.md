@@ -121,7 +121,7 @@ Stratum 只做 RAG 管线的**存储与检索层**；聊天历史、会话与 pr
 - 建库省略 `quantizer` 时使用 **FP16**。需要压缩索引向量时可显式选择 **SQ8**。编码在建库后固定，独立于 FLAT、HNSW 和 IVF-HNSW。Faiss 单阶段检索直接返回候选和分数，小库直接扫描和重建索引仍会读取持久化向量。
 - vecstore 将输入舍入为 FP16。RocksDB 和副本推送、拉取、KB 迁移共用 `SF16 | LE32 维度 | binary16 小端数组 | LE32 CRC-32C`。1024 维记录占 2060 字节。构建和扫描时展开为 FP32，舍入丢失的精度无法恢复。
 - **部署要求** 使用支持 IEEE `_Float16` 的 C++17 编译器。全组更新节点、vecstore、网关及客户端，使用全新的数据与索引目录。协议和索引不支持混部或原地升级。
-- HTTP 建库只接受枚举名 `QUANTIZER_FP16`、`QUANTIZER_SQ8` 或对应数字 0、1，未知字段或非法枚举会被拒绝。运维脚本可用 `scripts/ops/kb-create.sh --name 手册 --quantizer SQ8`。
+- HTTP 建库只接受枚举名 `QUANTIZER_FP16`、`QUANTIZER_SQ8` 或对应数字 0、1，未知字段或非法枚举会被拒绝。CLI 可用 `stratumctl kb create --name 手册 --quantizer SQ8`。
 - 客户端可保存原始问题，用 `top_k=50` 获取候选文档，再用自选模型选出 5 篇。注意控制全文传输量和模型输入长度。模型只能对已返回的候选排序。
 
 ### 9. 服务站与网关分成两层，安全边界只有一处
@@ -263,7 +263,6 @@ STRATUM_PERF=1 STRATUM_TOPO_LIFECYCLE=1 scripts/t4-integration.sh -s 5 -r '^Test
 | `make test-integration` | 多节点收敛、重启、追赶和检索 | 独立运行，超时 600 秒 |
 | `make test-web-contract` | Web API 和运维契约，会建库、写版本和删库 | 设置 `STRATUM_GATEWAY` 指向独占测试网关，`STRATUM_TEST_EMBED_URL` 指向网关和存储节点都可访问的嵌入服务（默认 `http://localhost:8080`） |
 | `make test-cpp` | vecstore 的 CTest 用例 | 先用 CMake 构建 `build/` |
-| `make test-rust` | Tauri 本地存储、损坏恢复和原子写入 | Rust 工具链与 Tauri 系统依赖 |
 | `make test-docker` | T4 跨进程测试 | 已启动独占集群，设置 `STRATUM_T4_STATION_NETWORK` 或 `STRATUM_T4_STATION_ADDR` |
 | `make arch-test` | Go 依赖和 C++ 头文件边界 | Go 和 Python 3 |
 

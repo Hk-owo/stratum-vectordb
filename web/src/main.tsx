@@ -3,8 +3,6 @@ import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 
 import App from './App.tsx'
-import { setApiBase } from './api/client'
-import { desktop, isDesktop } from './desktop/tauri'
 import './index.css'
 
 const rootEl = document.getElementById('root')
@@ -41,19 +39,4 @@ function render() {
   )
 }
 
-/**
- * 启动前的一步：桌面壳里 WebView 不是同源的（`tauri://localhost`），必须先拿到
- * gateway 的绝对地址再渲染——否则第一个请求会打到应用自己身上，表现为一串
- * 莫名其妙的 404。
- *
- * 读设置失败**不阻塞启动**：退回默认地址，界面会显示"网关不可达"。
- */
-async function bootstrap() {
-  if (isDesktop()) {
-    const settings = await desktop.loadSettings().catch(() => null)
-    setApiBase(settings?.gateway_url ?? 'http://127.0.0.1:8081')
-  }
-  render()
-}
-
-void bootstrap()
+render()

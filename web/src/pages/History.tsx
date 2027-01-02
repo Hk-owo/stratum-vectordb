@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react'
 
-import { isDesktop } from '../desktop/tauri'
 import { HISTORY_LIMIT, loadHistory, type HistoryEntry } from '../history/store'
 
 const KIND_LABEL: Readonly<Record<string, { label: string; cls: string }>> = {
@@ -40,10 +39,7 @@ export function History() {
     <div className="page">
       <div className="toolbar">
         <p className="muted small" style={{ margin: 0 }}>
-          最近 {HISTORY_LIMIT} 条本机操作记录（存在
-          {isDesktop() ? '本机数据目录 ' : '浏览器 IndexedDB '}
-          {isDesktop() ? <code>history.jsonl</code> : null}
-          ，不同步到其他设备）。
+          最近 {HISTORY_LIMIT} 条本机操作记录（存在浏览器 IndexedDB，不同步到其他设备）。
         </p>
         <div className="toolbar-group">
           <select value={kindFilter} onChange={(e) => setKindFilter(e.target.value)}>

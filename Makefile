@@ -2,7 +2,6 @@ GOLANGCI_LINT ?= $(shell command -v golangci-lint 2>/dev/null || echo $(shell go
 CLANG_FORMAT   ?= $(shell command -v clang-format 2>/dev/null || echo $(HOME)/.local/bin/clang-format)
 CLANG_TIDY     ?= $(shell command -v clang-tidy 2>/dev/null || echo $(HOME)/.local/bin/clang-tidy)
 SHELLCHECK     ?= $(shell command -v shellcheck 2>/dev/null || echo $(HOME)/.local/bin/shellcheck)
-CARGO          ?= $(shell command -v cargo 2>/dev/null || echo $(HOME)/.cargo/bin/cargo)
 CLANG_BUILTIN_INC ?= $(shell \
 	if command -v clang >/dev/null 2>&1; then \
 		echo "$$(clang -print-resource-dir)/include"; \
@@ -14,11 +13,14 @@ CLANG_BUILTIN_INC ?= $(shell \
 
 CPP_FILES := vecstore/include/*.h vecstore/src/*.h vecstore/src/*.cpp vecstore/cmd/*.cpp vecstore/test/*.cpp
 CPP_SRCS  := vecstore/src/*.cpp vecstore/cmd/*.cpp
-SH_FILES  := scripts/*.sh scripts/ops/*.sh integration/docker/entrypoint-storage.sh
+SH_FILES  := scripts/*.sh integration/docker/entrypoint-storage.sh
 
-.PHONY: lint lint-go lint-web lint-rust lint-sh lint-cpp arch-test fmt test
+.PHONY: lint lint-go lint-web lint-sh lint-cpp arch-test fmt test build-cli
 
-lint: lint-go lint-web lint-rust lint-sh lint-cpp
+lint: lint-go lint-web lint-sh lint-cpp
+
+build-cli:
+	go build -o run/bin/stratumctl ./cmd/stratumctl/
 
 arch-test:
 	go test -v ./archtest -count=1
@@ -40,14 +42,6 @@ lint-go:
 
 lint-web:
 	cd web && npm run lint
-
-lint-rust:
-	@if [ ! -x "$(CARGO)" ]; then \
-		echo "cargo 未安装"; \
-		exit 1; \
-	fi
-	PATH="$(HOME)/.cargo/bin:$$PATH" "$(CARGO)" fmt --manifest-path web/src-tauri/Cargo.toml --check
-	PATH="$(HOME)/.cargo/bin:$$PATH" "$(CARGO)" clippy --manifest-path web/src-tauri/Cargo.toml --all-targets -- -D warnings
 
 lint-sh:
 	@if [ ! -x "$(SHELLCHECK)" ]; then \
@@ -74,10 +68,9 @@ lint-cpp:
 
 fmt:
 	gofmt -w .
-	@if [ -x "$(CARGO)" ]; then PATH="$(HOME)/.cargo/bin:$$PATH" "$(CARGO)" fmt --manifest-path web/src-tauri/Cargo.toml; fi
 	@if [ -x "$(CLANG_FORMAT)" ]; then "$(CLANG_FORMAT)" -i $(CPP_FILES); fi
 
-.PHONY: test-go test-web test-web-contract test-race test-integration test-docker test-cpp test-rust
+.PHONY: test-go test-web test-web-contract test-race test-integration test-docker test-cpp
 
 test: test-go test-web
 
@@ -100,9 +93,6 @@ test-integration:
 
 test-docker:
 	go test ./integration/docker/... -tags=docker -v -timeout 900s -count=1 $(GO_TEST_FLAGS)
-
-test-rust:
-	PATH="$(HOME)/.cargo/bin:$$PATH" "$(CARGO)" test --locked --manifest-path web/src-tauri/Cargo.toml
 
 test-cpp:
 	ctest --test-dir build --output-on-failure --no-tests=error
