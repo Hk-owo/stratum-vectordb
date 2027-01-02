@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"stratum/internal/chunkdoc"
+	"stratum/internal/docstore"
 	"stratum/internal/gcbarrier"
 	"stratum/internal/raft"
 	"stratum/internal/types"
@@ -888,5 +889,67 @@ func TestTriColorGC_BatchDeleter_ReducesRPCCountAndRespectsResurrection(t *testi
 	}
 	if got := h.barrier.Phase(h.kbID); got != gcbarrier.PhaseIdle {
 		t.Fatalf("barrier phase after DeleteBatch error = %v, want idle", got)
+	}
+}
+
+// TestTriColorGC_Stage3b_PrunesInvisibleMVCCDocRecords verifies end-to-end
+// integration of PebbleDocStore.PruneInvisibleMVCC in Stage 3b: overwritten
+// historical records and dead leading tombstones are reclaimed, live version
+// reads and masking tombstones stay exact, and metrics track reclaimed records.
+func TestTriColorGC_Stage3b_PrunesInvisibleMVCCDocRecords(t *testing.T) {
+	ctx := context.Background()
+	pds, err := docstore.NewPebbleDocStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewPebbleDocStore: %v", err)
+	}
+	defer pds.Close()
+
+	h := newTriColorHarness(t, "kb-mvcc-gc", true, nil)
+	h.gc.cfg.DocStore = pds
+
+	// Live versions: v2 and v5.
+	h.rn.mu.Lock()
+	h.rn.versions[h.kbID] = []types.VersionMeta{
+		{VersionID: 2, KBID: h.kbID},
+		{VersionID: 5, KBID: h.kbID},
+	}
+	h.rn.mu.Unlock()
+
+	// Seed MVCC history in PebbleDocStore:
+	// - doc-a: v1 (invisible, pruned), v2 (live@2, kept), v5 (live@5, kept)
+	// - doc-b: v1 (invisible, pruned), v2 (leading dead tombstone -> pruned!)
+	// - doc-c: v2 (live@2, kept), v4 (tombstone masking v2 at v5 -> kept!)
+	_ = pds.Write(ctx, h.kbID, "doc-a", 1, []byte("a-v1"))
+	_ = pds.Write(ctx, h.kbID, "doc-a", 2, []byte("a-v2"))
+	_ = pds.Write(ctx, h.kbID, "doc-a", 5, []byte("a-v5"))
+	_ = pds.Write(ctx, h.kbID, "doc-b", 1, []byte("b-v1"))
+	_ = pds.Write(ctx, h.kbID, "doc-b", 2, nil)
+	_ = pds.Write(ctx, h.kbID, "doc-c", 2, []byte("c-v2"))
+	_ = pds.Write(ctx, h.kbID, "doc-c", 4, nil)
+	_ = h.vd.WriteMany(ctx, h.kbID, 2, []string{"doc-a", "doc-c"})
+	_ = h.vd.WriteMany(ctx, h.kbID, 5, []string{"doc-a"})
+
+	stats, err := h.gc.RunCycle(ctx, h.kbID)
+	if err != nil {
+		t.Fatalf("RunCycle: %v", err)
+	}
+	if stats.ReclaimedDocRecords != 3 {
+		t.Fatalf("ReclaimedDocRecords = %d, want 3 (doc-a@1, doc-b@1, doc-b@2)", stats.ReclaimedDocRecords)
+	}
+	if snap := h.gc.MetricsSnapshot(); snap.ReclaimedDocRecordsTotal != 3 {
+		t.Fatalf("MetricsSnapshot.ReclaimedDocRecordsTotal = %d, want 3", snap.ReclaimedDocRecordsTotal)
+	}
+
+	if got, err := pds.ReadAt(ctx, h.kbID, "doc-a", 2); err != nil || string(got) != "a-v2" {
+		t.Fatalf("doc-a@2 = (%q, %v), want a-v2", got, err)
+	}
+	if got, err := pds.ReadAt(ctx, h.kbID, "doc-a", 5); err != nil || string(got) != "a-v5" {
+		t.Fatalf("doc-a@5 = (%q, %v), want a-v5", got, err)
+	}
+	if got, err := pds.ReadAt(ctx, h.kbID, "doc-c", 2); err != nil || string(got) != "c-v2" {
+		t.Fatalf("doc-c@2 = (%q, %v), want c-v2", got, err)
+	}
+	if _, err := pds.ReadAt(ctx, h.kbID, "doc-c", 5); err == nil {
+		t.Fatal("doc-c@5 must remain tombstoned")
 	}
 }
