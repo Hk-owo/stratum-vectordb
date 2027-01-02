@@ -52,6 +52,21 @@ func (im *IndexManagerImpl) TriggerBuildReplaceable(ctx context.Context, kbID st
 	return im.triggerBuild(kbID, versionID, im.coldShapeFor(ctx, kbID, versionID), BuildPriorityInteractive, true)
 }
 
+// PromoteBuild upgrades an in-flight or queued replaceable build for
+// (kbID, versionID) to non-replaceable so a pinned historical query or explicit
+// warmup protects it from being superseded by newer versions. Returns true if
+// an active non-superseded build existed and is now pinned.
+func (im *IndexManagerImpl) PromoteBuild(kbID string, versionID int64) bool {
+	key := indexKey{kbID, versionID}
+	im.mu.Lock()
+	defer im.mu.Unlock()
+	if ab, ok := im.activeBuilds[key]; ok && !ab.superseded {
+		ab.replaceable = false
+		return true
+	}
+	return false
+}
+
 // TriggerBuildBackfill schedules a build nobody is waiting for yet — a head start,
 // typically reconcile restoring what it can after a restart.
 //

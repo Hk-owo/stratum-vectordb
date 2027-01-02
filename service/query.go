@@ -185,8 +185,20 @@ type replaceableBuildTrigger interface {
 	TriggerBuildReplaceable(ctx context.Context, kbID string, versionID int64) error
 }
 
+type buildPromoter interface {
+	PromoteBuild(kbID string, versionID int64) bool
+}
+
 func (s *QueryServiceImpl) warmIndexInBackground(kbID string, versionID int64, replaceable bool) {
-	if s.indexManager == nil || s.indexManager.Resident(kbID, versionID) {
+	if s.indexManager == nil {
+		return
+	}
+	if !replaceable {
+		if promoter, ok := s.indexManager.(buildPromoter); ok && promoter.PromoteBuild(kbID, versionID) {
+			return
+		}
+	}
+	if s.indexManager.Resident(kbID, versionID) {
 		return
 	}
 	go func() {

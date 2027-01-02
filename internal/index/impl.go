@@ -287,6 +287,12 @@ type IndexManagerConfig struct {
 	// versionID (typically backed by VersionView.LookupChunk). When nil,
 	// Base+Delta falls back to listing versionID's chunk set.
 	TargetChunkAlive func(ctx context.Context, kbID string, versionID int64, candidates []string) (map[string]struct{}, error)
+
+	// LocalDataCursor optionally reports this replica's contiguous durable data
+	// version for kbID (e.g. nodestate.Machine.Cursor). When set, Base+Delta
+	// refuses to serve or cache diffs for versions above the cursor so partial
+	// catch-up state can never poison deltaCache.
+	LocalDataCursor func(kbID string) int64
 }
 
 // DefaultIndexServingReplicaMin is the default for IndexServingReplicaMin (§8.6(d)):

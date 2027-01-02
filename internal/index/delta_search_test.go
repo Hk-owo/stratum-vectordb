@@ -505,6 +505,80 @@ func TestTrySearchWithWarmHint_FiltersHistoricalHNSWTombstonesFromBase(t *testin
 	}
 }
 
+// Regression test for PR #23 Major finding: a lagging replica whose local
+// contiguous cursor has not yet reached target versionID must NOT serve
+// Base+Delta or cache a partial diff in deltaCache; once the cursor catches up,
+// Base+Delta must serve the full newly landed chunks.
+func TestTrySearchWithWarmHint_SkipsBaseDeltaAndCacheWhenLocalCursorBehind(t *testing.T) {
+	ds := newDocSource()
+	ds.addDoc(1, "d1", []string{"c1"}, map[string][]float32{"c1": {0.1, 0.99}})
+	// Simulate partial catch-up: d1 is visible in v2, but d2's chunk hasn't landed yet.
+	ds.addDoc(2, "d1", []string{"c1"}, map[string][]float32{"c1": {0.1, 0.99}})
+
+	var (
+		cursorMu sync.Mutex
+		cursor   int64 = 1
+	)
+	vc := newMockVectorIndexClient()
+	wrapped := &interceptingMockVecClient{
+		mockVectorIndexClient: vc,
+		onSearch: func(_ context.Context, _ *vecstorepb.SearchIndexRequest) (*vecstorepb.SearchIndexResponse, error) {
+			return &vecstorepb.SearchIndexResponse{
+				Results: []*vecstorepb.SearchResultProto{{ChunkId: "c1", Score: 0.1}},
+			}, nil
+		},
+	}
+
+	im := newTestManager(t, vc, ds, IndexManagerConfig{
+		LRUCapacity:               4,
+		LoadWaitTimeout:           5 * time.Second,
+		IndexDataDir:              t.TempDir(),
+		BruteForceMaxChunks:       0, // allow default; test checks Base+Delta & cache directly
+		DeltaSearchMaxChunks:      10,
+		MaterializeMinDeltaChunks: 5,
+		LocalDataCursor: func(string) int64 {
+			cursorMu.Lock()
+			defer cursorMu.Unlock()
+			return cursor
+		},
+	}, WithVersionParentGetter(func(_ context.Context, _ string, v int64) (int64, error) {
+		if v == 2 {
+			return 1, nil
+		}
+		return 0, nil
+	}))
+	im.vectorIndexClient = wrapped
+	defer func() { _ = im.Close() }()
+
+	if err := im.TriggerBuild(context.Background(), "kb-1", 1); err != nil {
+		t.Fatalf("TriggerBuild v1: %v", err)
+	}
+	waitIndexLoaded(t, im, "kb-1", 1)
+
+	// Query while local cursor is still 1 (< 2): Base+Delta must decline and leave deltaCache empty.
+	_, answered, _, err := im.tryBaseDeltaSearch(context.Background(), "kb-1", 2, []float32{1.0, 0.0}, 2)
+	if err != nil || answered {
+		t.Fatalf("while lagging: answered=%v err=%v, want answered=false err=nil", answered, err)
+	}
+	if _, cached := im.getDeltaCache(deltaCacheKey{kbID: "kb-1", baseVersionID: 1, targetVersionID: 2}); cached {
+		t.Fatalf("lagging replica must not poison deltaCache before cursor reaches v2")
+	}
+
+	// Now v2's remaining doc lands and the contiguous cursor advances to 2.
+	ds.addDoc(2, "d2", []string{"c2"}, map[string][]float32{"c2": {1.0, 0.0}})
+	cursorMu.Lock()
+	cursor = 2
+	cursorMu.Unlock()
+
+	results, answered, shouldWarm, err := im.tryBaseDeltaSearch(context.Background(), "kb-1", 2, []float32{1.0, 0.0}, 2)
+	if err != nil || !answered || shouldWarm {
+		t.Fatalf("after catch-up: answered=%v shouldWarm=%v err=%v, want true/false/nil", answered, shouldWarm, err)
+	}
+	if len(results) != 2 || results[0].ChunkID != "c2" {
+		t.Fatalf("expected caught-up Base+Delta to return newly landed c2 first, got %+v", results)
+	}
+}
+
 // Regression test for PR #23 chained replacement finding (A -> B -> C):
 // if A is still running Drop cleanup, B is queued (waiting on A.done) and
 // superseded before starting, C must inherit A.done so C never races A's Drop.

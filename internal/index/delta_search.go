@@ -348,6 +348,13 @@ func (im *IndexManagerImpl) tryBaseDeltaSearch(
 	if deleted {
 		return nil, true, false, stratumerrors.ErrIndexNotReady
 	}
+	// Never compute or cache a version diff before this replica's contiguous
+	// data cursor has reached versionID: an in-progress follower catch-up can
+	// expose a partial document/chunk subset that would otherwise poison
+	// deltaCache permanently.
+	if im.cfg.LocalDataCursor != nil && im.cfg.LocalDataCursor(kbID) < versionID {
+		return nil, false, false, nil
+	}
 
 	baseID, hops, inMem, found := im.findDeltaBase(ctx, kbID, versionID, im.deltaSearchMaxVersionSpan())
 	if !found {

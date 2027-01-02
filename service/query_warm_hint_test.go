@@ -15,13 +15,27 @@ type warmHintMockIndexManager struct {
 	*index.MockIndexManager
 	mu                sync.Mutex
 	shouldWarm        bool
+	resident          bool
 	regularBuilds     []int64
 	replaceableBuilds []int64
+	promotedBuilds    []int64
 	buildCalledCh     chan struct{}
 }
 
 func (m *warmHintMockIndexManager) Resident(string, int64) bool {
-	return false
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.resident
+}
+
+func (m *warmHintMockIndexManager) PromoteBuild(_ string, versionID int64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.resident {
+		return false
+	}
+	m.promotedBuilds = append(m.promotedBuilds, versionID)
+	return true
 }
 
 func (m *warmHintMockIndexManager) IndexExists(context.Context, string, int64) (bool, error) {
@@ -120,11 +134,29 @@ func TestQueryService_WarmHintSkipsBuildAndUsesReplaceableForActive(t *testing.T
 	}
 
 	mockIM.mu.Lock()
-	defer mockIM.mu.Unlock()
 	if len(mockIM.replaceableBuilds) != 1 || mockIM.replaceableBuilds[0] != v1 {
+		mockIM.mu.Unlock()
 		t.Fatalf("replaceableBuilds = %v, want [%d]", mockIM.replaceableBuilds, v1)
 	}
 	if len(mockIM.regularBuilds) != 1 || mockIM.regularBuilds[0] != v1 {
+		mockIM.mu.Unlock()
 		t.Fatalf("regularBuilds = %v, want [%d]", mockIM.regularBuilds, v1)
+	}
+	// 4. Pinned query while a replaceable build is already in flight (Resident=true)
+	// must still promote it to non-replaceable synchronously.
+	mockIM.resident = true
+	mockIM.mu.Unlock()
+	if _, err := h.svc.Query(ctx, &pb.QueryRequest{
+		KnowledgeBaseId: kbID,
+		VersionId:       &pinned,
+		Vector:          []float32{1, 0},
+		TopK:            1,
+	}); err != nil {
+		t.Fatalf("Query(pinned, resident): %v", err)
+	}
+	mockIM.mu.Lock()
+	defer mockIM.mu.Unlock()
+	if len(mockIM.promotedBuilds) != 1 || mockIM.promotedBuilds[0] != v1 {
+		t.Fatalf("promotedBuilds = %v, want [%d]", mockIM.promotedBuilds, v1)
 	}
 }

@@ -185,6 +185,10 @@ func buildStorageStack(
 	// (docs/已实施/content-defined-chunking-plan.md §3.8).
 	stack.ChunkSplitter = splitter.NewDefault()
 
+	var localDataCursor func(kbID string) int64
+	if cr, ok := buildState.(interface{ Cursor(string) int64 }); ok {
+		localDataCursor = cr.Cursor
+	}
 	indexMgr := index.NewIndexManager(index.IndexManagerConfig{
 		LRUCapacity:                cfg.IndexLRUCapacity,
 		LoadWaitTimeout:            cfg.IndexLoadWaitTimeout,
@@ -247,6 +251,7 @@ func buildStorageStack(
 			}
 			return alive, nil
 		},
+		LocalDataCursor: localDataCursor,
 	},
 		index.WithVecstoreConn(vecstoreConn),
 		index.WithLogger(logger.Named("index")),
