@@ -8,6 +8,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"stratum/internal/chunkstore"
 	"stratum/internal/gcbarrier"
 )
 
@@ -21,8 +22,9 @@ const (
 	// many versions have been deleted on a knowledge base.
 	DefaultGCDirtyVersionThreshold = 5
 
-	markDocBatchSize = 1000
-	sweepFlushBatch  = 256
+	markDocBatchSize     = 1000
+	sweepDeleteBatchSize = 64
+	sweepFlushBatch      = 256
 )
 
 // kbPacerState tracks per-KB dirty counters for GOGC-style scheduling.
@@ -374,60 +376,127 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 		return stats, fmt.Errorf("chunk-gc: phase3 ListChunkIDs(%s): %w", kbID, err)
 	}
 
-	deletedSinceFlush := 0
+	whiteCandidates := make([]string, 0)
 	for _, chunkID := range allChunks {
-		if err := ctx.Err(); err != nil {
-			return stats, err
+		if _, alive := blackChunks[gcbarrier.ParseChunkKey(chunkID)]; !alive {
+			whiteCandidates = append(whiteCandidates, chunkID)
 		}
-		key := gcbarrier.ParseChunkKey(chunkID)
-		if _, alive := blackChunks[key]; alive {
-			continue
-		}
+	}
 
-		if g.cfg.CycleHooks != nil && g.cfg.CycleHooks.OnBeforeSweepChunk != nil {
-			g.cfg.CycleHooks.OnBeforeSweepChunk(kbID, chunkID)
-		}
-
-		var reclaimed, resurrected bool
-		err := g.cfg.Barrier.WithChunkDeleteGuard(kbID, chunkID, func(isResurrected bool) error {
-			if isResurrected {
-				resurrected = true
-				return nil
+	deletedSinceFlush := 0
+	if batchDeleter, ok := g.cfg.ChunkStore.(chunkstore.BatchDeleter); ok {
+		for start := 0; start < len(whiteCandidates); start += sweepDeleteBatchSize {
+			if err := ctx.Err(); err != nil {
+				return stats, err
 			}
-			docIDs, err := g.cfg.ChunkDocMapper.ListDocIDs(ctx, kbID, chunkID)
+			end := start + sweepDeleteBatchSize
+			if end > len(whiteCandidates) {
+				end = len(whiteCandidates)
+			}
+			batch := whiteCandidates[start:end]
+			if g.cfg.CycleHooks != nil && g.cfg.CycleHooks.OnBeforeSweepChunk != nil {
+				for _, cid := range batch {
+					g.cfg.CycleHooks.OnBeforeSweepChunk(kbID, cid)
+				}
+			}
+
+			var batchReclaimed, batchResurrected int
+			err := g.cfg.Barrier.WithChunkBatchDeleteGuard(kbID, batch, func(toDelete []string, resurrected int) error {
+				batchResurrected = resurrected
+				if len(toDelete) == 0 {
+					return nil
+				}
+				mappedDeleted := make([]string, 0, len(toDelete))
+				for _, cid := range toDelete {
+					docIDs, err := g.cfg.ChunkDocMapper.ListDocIDs(ctx, kbID, cid)
+					if err != nil {
+						return fmt.Errorf("chunk-gc: phase3 ListDocIDs(%s,%s): %w", kbID, cid, err)
+					}
+					if len(docIDs) == 0 {
+						continue
+					}
+					// Crash-safe order: remove mappings first, vectors second.
+					for _, docID := range docIDs {
+						if err := g.cfg.ChunkDocMapper.DeleteMapping(ctx, kbID, cid, docID); err != nil {
+							return fmt.Errorf("chunk-gc: phase3 DeleteMapping(%s,%s,%s): %w", kbID, cid, docID, err)
+						}
+					}
+					mappedDeleted = append(mappedDeleted, cid)
+				}
+				if len(mappedDeleted) == 0 {
+					return nil
+				}
+				if err := batchDeleter.DeleteBatch(ctx, kbID, mappedDeleted); err != nil {
+					return fmt.Errorf("chunk-gc: phase3 DeleteBatch(%s, n=%d): %w", kbID, len(mappedDeleted), err)
+				}
+				batchReclaimed = len(mappedDeleted)
+				return nil
+			})
 			if err != nil {
-				return fmt.Errorf("chunk-gc: phase3 ListDocIDs(%s,%s): %w", kbID, chunkID, err)
+				return stats, err
 			}
-			if len(docIDs) == 0 {
+			stats.ResurrectedChunks += batchResurrected
+			if batchReclaimed > 0 {
+				stats.ReclaimedChunks += batchReclaimed
+				deletedSinceFlush += batchReclaimed
+				if deletedSinceFlush >= sweepFlushBatch {
+					if err := g.cfg.ChunkStore.FlushWAL(ctx); err != nil {
+						return stats, fmt.Errorf("chunk-gc: phase3 FlushWAL(%s): %w", kbID, err)
+					}
+					deletedSinceFlush = 0
+				}
+			}
+		}
+	} else {
+		for _, chunkID := range whiteCandidates {
+			if err := ctx.Err(); err != nil {
+				return stats, err
+			}
+			if g.cfg.CycleHooks != nil && g.cfg.CycleHooks.OnBeforeSweepChunk != nil {
+				g.cfg.CycleHooks.OnBeforeSweepChunk(kbID, chunkID)
+			}
+
+			var reclaimed, resurrected bool
+			err := g.cfg.Barrier.WithChunkDeleteGuard(kbID, chunkID, func(isResurrected bool) error {
+				if isResurrected {
+					resurrected = true
+					return nil
+				}
+				docIDs, err := g.cfg.ChunkDocMapper.ListDocIDs(ctx, kbID, chunkID)
+				if err != nil {
+					return fmt.Errorf("chunk-gc: phase3 ListDocIDs(%s,%s): %w", kbID, chunkID, err)
+				}
+				if len(docIDs) == 0 {
+					return nil
+				}
+				// Crash-safe order: remove mappings first, vector second.
+				for _, docID := range docIDs {
+					if err := g.cfg.ChunkDocMapper.DeleteMapping(ctx, kbID, chunkID, docID); err != nil {
+						return fmt.Errorf("chunk-gc: phase3 DeleteMapping(%s,%s,%s): %w", kbID, chunkID, docID, err)
+					}
+				}
+				if err := g.cfg.ChunkStore.Delete(ctx, kbID, chunkID); err != nil {
+					return fmt.Errorf("chunk-gc: phase3 ChunkStore.Delete(%s,%s): %w", kbID, chunkID, err)
+				}
+				reclaimed = true
 				return nil
+			})
+			if err != nil {
+				return stats, err
 			}
-			// Crash-safe order: remove mappings first, vector second.
-			for _, docID := range docIDs {
-				if err := g.cfg.ChunkDocMapper.DeleteMapping(ctx, kbID, chunkID, docID); err != nil {
-					return fmt.Errorf("chunk-gc: phase3 DeleteMapping(%s,%s,%s): %w", kbID, chunkID, docID, err)
+			if resurrected {
+				stats.ResurrectedChunks++
+				continue
+			}
+			if reclaimed {
+				stats.ReclaimedChunks++
+				deletedSinceFlush++
+				if deletedSinceFlush >= sweepFlushBatch {
+					if err := g.cfg.ChunkStore.FlushWAL(ctx); err != nil {
+						return stats, fmt.Errorf("chunk-gc: phase3 FlushWAL(%s): %w", kbID, err)
+					}
+					deletedSinceFlush = 0
 				}
-			}
-			if err := g.cfg.ChunkStore.Delete(ctx, kbID, chunkID); err != nil {
-				return fmt.Errorf("chunk-gc: phase3 ChunkStore.Delete(%s,%s): %w", kbID, chunkID, err)
-			}
-			reclaimed = true
-			return nil
-		})
-		if err != nil {
-			return stats, err
-		}
-		if resurrected {
-			stats.ResurrectedChunks++
-			continue
-		}
-		if reclaimed {
-			stats.ReclaimedChunks++
-			deletedSinceFlush++
-			if deletedSinceFlush >= sweepFlushBatch {
-				if err := g.cfg.ChunkStore.FlushWAL(ctx); err != nil {
-					return stats, fmt.Errorf("chunk-gc: phase3 FlushWAL(%s): %w", kbID, err)
-				}
-				deletedSinceFlush = 0
 			}
 		}
 	}

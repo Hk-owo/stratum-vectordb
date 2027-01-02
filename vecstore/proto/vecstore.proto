@@ -16,6 +16,7 @@ service ChunkStorageService {
   rpc Read(ReadChunkRequest) returns (ReadChunkResponse);
   rpc Exists(ExistsChunkRequest) returns (ExistsChunkResponse);
   rpc Delete(DeleteChunkRequest) returns (DeleteChunkResponse);
+  rpc DeleteBatch(DeleteBatchRequest) returns (DeleteBatchResponse);
   rpc DeleteByPrefix(DeleteByPrefixRequest) returns (DeleteByPrefixResponse);
   rpc DiskUsage(DiskUsageRequest) returns (DiskUsageResponse);
   // FlushWAL makes every Write/Delete acknowledged before this call durable on
@@ -101,6 +102,9 @@ message ExistsChunkResponse { bool exists = 1; }
 
 message DeleteChunkRequest { string key = 1; }
 message DeleteChunkResponse {}
+
+message DeleteBatchRequest { repeated string keys = 1; }
+message DeleteBatchResponse { uint64 deleted_count = 1; }
 
 message DeleteByPrefixRequest { string prefix = 1; }
 message DeleteByPrefixResponse {}

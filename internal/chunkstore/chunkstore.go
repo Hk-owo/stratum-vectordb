@@ -66,3 +66,11 @@ type ReplicaStore interface {
 	ChunkStore
 	WriteEncoded(ctx context.Context, kbID, chunkID string, value []byte) error
 }
+
+// BatchDeleter is an optional extension of ChunkStore that deletes multiple
+// chunk vectors in a single RocksDB WriteBatch RPC, reducing round-trip
+// latency during tri-color GC sweeps. Callers fall back to per-chunk Delete
+// when a ChunkStore implementation does not satisfy BatchDeleter.
+type BatchDeleter interface {
+	DeleteBatch(ctx context.Context, kbID string, chunkIDs []string) error
+}

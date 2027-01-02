@@ -803,3 +803,90 @@ func TestTriColorGC_Stage3a_GetKBErrorSkipsRetention(t *testing.T) {
 		t.Fatalf("EnforceDiskRetention was called %d times despite GetKB error, want 0", ret.calls)
 	}
 }
+
+type batchCountingChunkStore struct {
+	*faultableGCChunkStore
+	mu              sync.Mutex
+	deleteBatchCall int
+	batchErr        error
+}
+
+func (b *batchCountingChunkStore) DeleteBatch(ctx context.Context, kbID string, chunkIDs []string) error {
+	b.mu.Lock()
+	b.deleteBatchCall++
+	err := b.batchErr
+	b.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	for _, cid := range chunkIDs {
+		if err := b.faultableGCChunkStore.Delete(ctx, kbID, cid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// TestTriColorGC_BatchDeleter_ReducesRPCCountAndRespectsResurrection verifies
+// that when ChunkStore satisfies chunkstore.BatchDeleter:
+//  1. 150 white chunks are deleted in ceil(150/64)=3 DeleteBatch calls instead
+//     of 150 per-chunk Delete calls.
+//  2. Chunks resurrected via MarkChunk inside a batch are skipped while the
+//     remaining white chunks in the same batch are deleted.
+//  3. DeleteBatch errors propagate and reset the barrier to PhaseIdle.
+func TestTriColorGC_BatchDeleter_ReducesRPCCountAndRespectsResurrection(t *testing.T) {
+	ctx := context.Background()
+	var h *triColorHarness
+	resurrectTarget := "batch-dead-042"
+	hooks := &GCCycleHooks{
+		OnBeforeSweepChunk: func(kbID, chunkID string) {
+			if chunkID == resurrectTarget {
+				h.barrier.MarkChunk(kbID, chunkID)
+			}
+		},
+	}
+	h = newTriColorHarness(t, "kb-batch-sweep", true, hooks)
+	bcs := &batchCountingChunkStore{faultableGCChunkStore: h.cs}
+	h.gc.cfg.ChunkStore = bcs
+
+	h.seedVersion(t, 1, map[string][]string{"doc-live": {"chunk-live"}})
+	const totalDead = 150
+	for i := range totalDead {
+		cid := fmt.Sprintf("batch-dead-%03d", i)
+		_ = bcs.Write(ctx, h.kbID, cid, []float32{float32(i)})
+		_ = h.cdm.Write(ctx, h.kbID, cid, "doc-dead")
+	}
+
+	stats, err := h.gc.RunCycle(ctx, h.kbID)
+	if err != nil {
+		t.Fatalf("RunCycle: %v", err)
+	}
+	if stats.ResurrectedChunks != 1 || stats.ReclaimedChunks != totalDead-1 {
+		t.Fatalf("stats = %+v, want ResurrectedChunks=1 ReclaimedChunks=%d", stats, totalDead-1)
+	}
+	if bcs.deleteBatchCall != 3 {
+		t.Fatalf("DeleteBatch calls = %d, want 3 (ceil(150/64))", bcs.deleteBatchCall)
+	}
+	if ok, _ := bcs.Exists(ctx, h.kbID, resurrectTarget); !ok {
+		t.Fatal("resurrected chunk inside batch must survive")
+	}
+	if ok, _ := bcs.Exists(ctx, h.kbID, "batch-dead-000"); ok {
+		t.Fatal("batch-dead-000 should have been deleted")
+	}
+	if ok, _ := bcs.Exists(ctx, h.kbID, "chunk-live"); !ok {
+		t.Fatal("chunk-live must survive")
+	}
+
+	// Error propagation path: injected DeleteBatch error resets barrier to PhaseIdle.
+	_ = bcs.Write(ctx, h.kbID, "batch-err-chunk", []float32{1})
+	_ = h.cdm.Write(ctx, h.kbID, "batch-err-chunk", "doc-dead-2")
+	bcs.mu.Lock()
+	bcs.batchErr = errors.New("injected DeleteBatch failure")
+	bcs.mu.Unlock()
+	if _, err := h.gc.RunCycle(ctx, h.kbID); err == nil {
+		t.Fatal("expected injected DeleteBatch error")
+	}
+	if got := h.barrier.Phase(h.kbID); got != gcbarrier.PhaseIdle {
+		t.Fatalf("barrier phase after DeleteBatch error = %v, want idle", got)
+	}
+}

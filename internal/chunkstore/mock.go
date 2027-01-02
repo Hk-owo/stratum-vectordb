@@ -59,6 +59,15 @@ func (s *MockChunkStore) Delete(_ context.Context, kbID, chunkID string) error {
 	return nil
 }
 
+func (s *MockChunkStore) DeleteBatch(_ context.Context, kbID string, chunkIDs []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, cid := range chunkIDs {
+		delete(s.vectors[kbID], cid)
+	}
+	return nil
+}
+
 func (s *MockChunkStore) DeleteByKB(_ context.Context, kbID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

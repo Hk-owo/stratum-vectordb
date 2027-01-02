@@ -117,6 +117,27 @@ TEST_F(RocksDBChunkStorageTest, DeletingNonexistentKeyIsNotAnError) {
   EXPECT_TRUE(storage_->Delete("never-written").ok());
 }
 
+TEST_F(RocksDBChunkStorageTest, DeleteBatchRemovesTargetKeysAndRejectsEmptyKey) {
+  EXPECT_TRUE(storage_->DeleteBatch({}).ok());
+
+  ASSERT_TRUE(storage_->Write(EncodeKey("kb1", "c1"), {1.0f}).ok());
+  ASSERT_TRUE(storage_->Write(EncodeKey("kb1", "c2"), {2.0f}).ok());
+  ASSERT_TRUE(storage_->Write(EncodeKey("kb1", "c3"), {3.0f}).ok());
+
+  // Reject any batch containing an empty key without deleting anything.
+  EXPECT_FALSE(storage_->DeleteBatch({EncodeKey("kb1", "c1"), ""}).ok());
+  EXPECT_TRUE(storage_->Exists(EncodeKey("kb1", "c1")).value());
+
+  // Delete c1, c2, plus a nonexistent key; c3 must survive.
+  ASSERT_TRUE(storage_
+                  ->DeleteBatch(
+                      {EncodeKey("kb1", "c1"), EncodeKey("kb1", "c2"), EncodeKey("kb1", "missing")})
+                  .ok());
+  EXPECT_FALSE(storage_->Exists(EncodeKey("kb1", "c1")).value());
+  EXPECT_FALSE(storage_->Exists(EncodeKey("kb1", "c2")).value());
+  EXPECT_TRUE(storage_->Exists(EncodeKey("kb1", "c3")).value());
+}
+
 TEST_F(RocksDBChunkStorageTest, DeleteByPrefixClearsMatchingKeysOnly) {
   const std::string kb1 = EncodeKBPrefix("kb1");
   const std::string kb2 = EncodeKBPrefix("kb2");
