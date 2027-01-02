@@ -84,6 +84,12 @@ func TestAdminService_TriggerGC(t *testing.T) {
 		t.Fatalf("sweepCalls = %d, want 1", runner.sweepCalls)
 	}
 
+	// Concurrent cycle in progress maps to codes.Aborted instead of silent success.
+	runner.runErr = coordinator.ErrCycleInProgress
+	if _, err := svc.TriggerGC(ctx, &pb.TriggerGCRequest{KnowledgeBaseId: "kb-1"}); status.Code(err) != codes.Aborted {
+		t.Fatalf("busy TriggerGC code = %v, want Aborted", status.Code(err))
+	}
+
 	// Error propagation for both single-KB and full-node paths.
 	runner.runErr = errors.New("cycle boom")
 	if _, err := svc.TriggerGC(ctx, &pb.TriggerGCRequest{KnowledgeBaseId: "kb-1"}); err == nil {

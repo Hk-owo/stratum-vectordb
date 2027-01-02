@@ -327,9 +327,8 @@ func (s *PebbleDocStore) DeleteByVersionExceptVisibleFrom(ctx context.Context, k
 }
 
 type mvccEntry struct {
-	key         []byte
-	versionID   int64
-	isTombstone bool
+	key       []byte
+	versionID int64
 }
 
 // PruneInvisibleMVCC implements MVCCPruner in a single linear scan of kbID's
@@ -379,23 +378,17 @@ func (s *PebbleDocStore) PruneInvisibleMVCC(
 			}
 		}
 
-		hasKeptEarlier := false
 		for i, e := range entries {
 			if e.versionID > maxLive || (keepVersion != nil && keepVersion(e.versionID)) {
-				hasKeptEarlier = true
 				continue
 			}
 			if !needed[i] {
 				toDelete = append(toDelete, e.key)
 				continue
 			}
-			// A leading tombstone with no kept older record below it is
-			// redundant: deleting it preserves ErrVersionNotFound for ReadAt.
-			if e.isTombstone && !hasKeptEarlier {
-				toDelete = append(toDelete, e.key)
-				continue
-			}
-			hasKeptEarlier = true
+			// Keep leading tombstones: a follower replica may later backfill an
+			// older version with its original version number, and removing the
+			// tombstone would resurrect that older content on ReadAt.
 		}
 		entries = entries[:0]
 	}
@@ -414,8 +407,6 @@ func (s *PebbleDocStore) PruneInvisibleMVCC(
 		}
 		docID := string(docSeg[4:])
 		vid := int64(binary.BigEndian.Uint64(k[len(k)-8:]))
-		val := iter.Value()
-		isTomb := len(val) == 0 || val[0] == tagTombstone
 
 		if !hasDoc || docID != curDoc {
 			flushDoc()
@@ -423,9 +414,8 @@ func (s *PebbleDocStore) PruneInvisibleMVCC(
 			hasDoc = true
 		}
 		entries = append(entries, mvccEntry{
-			key:         append([]byte(nil), k...),
-			versionID:   vid,
-			isTombstone: isTomb,
+			key:       append([]byte(nil), k...),
+			versionID: vid,
 		})
 	}
 	if err := iter.Error(); err != nil {

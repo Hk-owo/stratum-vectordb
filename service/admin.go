@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -523,6 +524,9 @@ func (s *AdminServiceImpl) TriggerGC(ctx context.Context, req *pb.TriggerGCReque
 	}
 	st, err := s.gcRunner.RunCycle(ctx, kbID)
 	if err != nil {
+		if errors.Is(err, coordinator.ErrCycleInProgress) {
+			return nil, status.Errorf(codes.Aborted, "admin: TriggerGC(%s): %v", kbID, err)
+		}
 		return nil, stratumerrors.ToGRPCStatus(err)
 	}
 	return &pb.TriggerGCResponse{

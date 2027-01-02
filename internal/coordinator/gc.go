@@ -22,6 +22,10 @@ import (
 // concurrent tri-color mark pass and write barrier.
 var ErrCheckmarkViolation = errors.New("chunk-gc: checkmark violation: live chunk missing from mark set")
 
+// ErrCycleInProgress is returned by RunCycle when another tri-color GC cycle
+// is already active for the same knowledge base.
+var ErrCycleInProgress = errors.New("chunk-gc: cycle already in progress")
+
 // GCCycleHooks provides deterministic pause/observation points inside a
 // tri-color GC cycle for concurrency and crash-recovery tests. All fields are
 // optional; nil hooks are skipped.

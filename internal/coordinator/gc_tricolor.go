@@ -204,7 +204,7 @@ func (g *ChunkGarbageCollectorImpl) RunCycle(ctx context.Context, kbID string) (
 	if !g.useTriColor() {
 		return CycleStats{KBID: kbID}, g.sweepKB(ctx, kbID)
 	}
-	return g.runTriColorCycle(ctx, kbID, 0)
+	return g.runTriColorCycle(ctx, kbID, 0, false)
 }
 
 // runTriColorCycle runs the 4-phase tri-color mark-quiesce-sweep cycle for one
@@ -221,7 +221,7 @@ func (g *ChunkGarbageCollectorImpl) RunCycle(ctx context.Context, kbID string) (
 //   - Phase 3 (Phased Sweep): scan ChunkDocMapper, skip black chunks, and
 //     reclaim white chunks under 1/256 sharded WithChunkDeleteGuard (mappings
 //     first, vector second, batched FlushWAL).
-func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID string, exceptVersionID int64) (stats CycleStats, retErr error) {
+func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID string, exceptVersionID int64, waitIfBusy bool) (stats CycleStats, retErr error) {
 	stats = CycleStats{KBID: kbID}
 	defer func() {
 		if retErr != nil {
@@ -250,11 +250,12 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 	defer releaseBudget()
 
 	// Phase 0: Root Freeze & Barrier On.
-	// When reclaiming a specific deleted version (exceptVersionID > 0), wait
-	// for any overlapping background cycle to finish so we never silently skip
-	// reclamation before LocalVersionDropper removes VersionDocList.
+	// When reclaiming a specific deleted version (exceptVersionID > 0) or when
+	// waitIfBusy is requested (e.g. full Sweep), wait for any overlapping cycle
+	// to finish so we never silently skip reclamation. Otherwise return
+	// ErrCycleInProgress so synchronous callers know the KB is busy.
 	var epoch uint64
-	if exceptVersionID > 0 {
+	if exceptVersionID > 0 || waitIfBusy {
 		var waitErr error
 		epoch, waitErr = g.cfg.Barrier.BeginMarkWait(ctx, kbID)
 		if waitErr != nil {
@@ -264,8 +265,7 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 		var ok bool
 		epoch, ok = g.cfg.Barrier.BeginMark(kbID)
 		if !ok {
-			// Another cycle is already running on this KB.
-			return stats, nil
+			return stats, ErrCycleInProgress
 		}
 	}
 	defer g.cfg.Barrier.EndCycle(kbID)
@@ -382,8 +382,8 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 	stats.ReclaimedDerivedFiles = derivedReclaimed
 
 	// Stage 3b (MVCC DocStore): prune invisible historical document records
-	// and leading dead tombstones while preserving all entries > maxLive or
-	// shaded black by the write barrier.
+	// while preserving all entries > maxLive, shaded black by the write
+	// barrier, or serving as leading tombstones.
 	if pruner, ok := g.cfg.DocStore.(docstore.MVCCPruner); ok && len(blackVersions) > 0 {
 		liveSorted := make([]int64, 0, len(blackVersions))
 		for v := range blackVersions {
@@ -415,6 +415,68 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 
 	deletedSinceFlush := 0
 	if batchDeleter, ok := g.cfg.ChunkStore.(chunkstore.BatchDeleter); ok {
+		// Retry any vectors whose mappings were removed in an earlier cycle
+		// before a transient DeleteMapping/DeleteBatch failure prevented vector
+		// deletion. Guard every retry under WithChunkBatchDeleteGuard +
+		// ListDocIDs so a concurrently rewritten chunk is never deleted.
+		if retryCandidates := g.takePendingVecDeletes(kbID, blackChunks); len(retryCandidates) > 0 {
+			for start := 0; start < len(retryCandidates); start += sweepDeleteBatchSize {
+				if err := ctx.Err(); err != nil {
+					g.addPendingVecDeletes(kbID, retryCandidates[start:])
+					return stats, err
+				}
+				end := start + sweepDeleteBatchSize
+				if end > len(retryCandidates) {
+					end = len(retryCandidates)
+				}
+				batch := retryCandidates[start:end]
+				var batchReclaimed, batchResurrected int
+				err := g.cfg.Barrier.WithChunkBatchDeleteGuard(kbID, batch, func(toDelete []string, resurrected int) error {
+					batchResurrected = resurrected
+					if len(toDelete) == 0 {
+						return nil
+					}
+					stillOrphan := make([]string, 0, len(toDelete))
+					for _, cid := range toDelete {
+						docIDs, err := g.cfg.ChunkDocMapper.ListDocIDs(ctx, kbID, cid)
+						if err != nil {
+							g.addPendingVecDeletes(kbID, toDelete)
+							return fmt.Errorf("chunk-gc: phase3 retry ListDocIDs(%s,%s): %w", kbID, cid, err)
+						}
+						if len(docIDs) == 0 {
+							stillOrphan = append(stillOrphan, cid)
+						}
+					}
+					if len(stillOrphan) == 0 {
+						return nil
+					}
+					if err := batchDeleter.DeleteBatch(ctx, kbID, stillOrphan); err != nil {
+						g.addPendingVecDeletes(kbID, stillOrphan)
+						return fmt.Errorf("chunk-gc: phase3 retry DeleteBatch(%s, n=%d): %w", kbID, len(stillOrphan), err)
+					}
+					batchReclaimed = len(stillOrphan)
+					return nil
+				})
+				if err != nil {
+					if end < len(retryCandidates) {
+						g.addPendingVecDeletes(kbID, retryCandidates[end:])
+					}
+					return stats, err
+				}
+				stats.ResurrectedChunks += batchResurrected
+				if batchReclaimed > 0 {
+					stats.ReclaimedChunks += batchReclaimed
+					deletedSinceFlush += batchReclaimed
+					if deletedSinceFlush >= sweepFlushBatch {
+						if err := g.cfg.ChunkStore.FlushWAL(ctx); err != nil {
+							return stats, fmt.Errorf("chunk-gc: phase3 FlushWAL(%s): %w", kbID, err)
+						}
+						deletedSinceFlush = 0
+					}
+				}
+			}
+		}
+
 		for start := 0; start < len(whiteCandidates); start += sweepDeleteBatchSize {
 			if err := ctx.Err(); err != nil {
 				return stats, err
@@ -436,7 +498,13 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 				if len(toDelete) == 0 {
 					return nil
 				}
-				mappedDeleted := make([]string, 0, len(toDelete))
+				// Read all doc mappings first so a ListDocIDs error leaves zero
+				// partially unmapped chunks.
+				type chunkDocs struct {
+					cid    string
+					docIDs []string
+				}
+				planned := make([]chunkDocs, 0, len(toDelete))
 				for _, cid := range toDelete {
 					docIDs, err := g.cfg.ChunkDocMapper.ListDocIDs(ctx, kbID, cid)
 					if err != nil {
@@ -445,18 +513,27 @@ func (g *ChunkGarbageCollectorImpl) runTriColorCycle(ctx context.Context, kbID s
 					if len(docIDs) == 0 {
 						continue
 					}
-					// Crash-safe order: remove mappings first, vectors second.
-					for _, docID := range docIDs {
-						if err := g.cfg.ChunkDocMapper.DeleteMapping(ctx, kbID, cid, docID); err != nil {
-							return fmt.Errorf("chunk-gc: phase3 DeleteMapping(%s,%s,%s): %w", kbID, cid, docID, err)
-						}
-					}
-					mappedDeleted = append(mappedDeleted, cid)
+					planned = append(planned, chunkDocs{cid: cid, docIDs: docIDs})
 				}
-				if len(mappedDeleted) == 0 {
+				if len(planned) == 0 {
 					return nil
 				}
+				// Crash-safe order: remove mappings first, vectors second.
+				// Any chunk whose mappings are removed before a subsequent
+				// DeleteMapping or DeleteBatch error is recorded in
+				// pendingVecDeletes so the next GC cycle retries DeleteBatch.
+				mappedDeleted := make([]string, 0, len(planned))
+				for _, item := range planned {
+					for _, docID := range item.docIDs {
+						if err := g.cfg.ChunkDocMapper.DeleteMapping(ctx, kbID, item.cid, docID); err != nil {
+							g.addPendingVecDeletes(kbID, mappedDeleted)
+							return fmt.Errorf("chunk-gc: phase3 DeleteMapping(%s,%s,%s): %w", kbID, item.cid, docID, err)
+						}
+					}
+					mappedDeleted = append(mappedDeleted, item.cid)
+				}
 				if err := batchDeleter.DeleteBatch(ctx, kbID, mappedDeleted); err != nil {
+					g.addPendingVecDeletes(kbID, mappedDeleted)
 					return fmt.Errorf("chunk-gc: phase3 DeleteBatch(%s, n=%d): %w", kbID, len(mappedDeleted), err)
 				}
 				batchReclaimed = len(mappedDeleted)
@@ -734,4 +811,49 @@ func (g *ChunkGarbageCollectorImpl) verifyCheckmark(
 		}
 	}
 	return nil
+}
+
+// addPendingVecDeletes records chunk IDs whose chunk-doc mappings were already
+// removed before a subsequent DeleteMapping or DeleteBatch error prevented
+// vector deletion, so the next GC cycle can retry DeleteBatch safely.
+func (g *ChunkGarbageCollectorImpl) addPendingVecDeletes(kbID string, chunkIDs []string) {
+	if len(chunkIDs) == 0 {
+		return
+	}
+	g.pendingMu.Lock()
+	defer g.pendingMu.Unlock()
+	if g.pendingVecDeletes == nil {
+		g.pendingVecDeletes = make(map[string]map[string]struct{})
+	}
+	set := g.pendingVecDeletes[kbID]
+	if set == nil {
+		set = make(map[string]struct{}, len(chunkIDs))
+		g.pendingVecDeletes[kbID] = set
+	}
+	for _, cid := range chunkIDs {
+		set[cid] = struct{}{}
+	}
+}
+
+// takePendingVecDeletes drains pending vector-delete retries for kbID,
+// dropping any chunk that is now shaded black in blackChunks.
+func (g *ChunkGarbageCollectorImpl) takePendingVecDeletes(kbID string, blackChunks map[gcbarrier.ChunkKey]struct{}) []string {
+	g.pendingMu.Lock()
+	set := g.pendingVecDeletes[kbID]
+	if len(set) == 0 {
+		g.pendingMu.Unlock()
+		return nil
+	}
+	delete(g.pendingVecDeletes, kbID)
+	g.pendingMu.Unlock()
+
+	out := make([]string, 0, len(set))
+	for cid := range set {
+		if _, alive := blackChunks[gcbarrier.ParseChunkKey(cid)]; alive {
+			continue
+		}
+		out = append(out, cid)
+	}
+	sort.Strings(out)
+	return out
 }

@@ -154,6 +154,26 @@ func (im *IndexManagerImpl) compactCandidates(ctx context.Context, candidates []
 		if budgetErr != nil {
 			return
 		}
+		// Waiting on MaintenanceBudget can span an entire GC cycle, during which
+		// peer replicas may have entered maintenance. Re-check serviceable replica
+		// count while holding the budget slot before taking this replica offline.
+		if im.cfg.MaintenanceBudget != nil {
+			othersAfter, recheckErr := counter.IndexReadyReplicaCount(ctx, c.KBID, c.VersionID, im.cfg.NodeID)
+			if recheckErr != nil {
+				releaseBudget()
+				im.logger.Warn("index: gc: could not re-check replica count after budget acquire; leaving it alone",
+					zap.String("kb_id", c.KBID), zap.Int64("version_id", c.VersionID), zap.Error(recheckErr))
+				continue
+			}
+			if othersAfter < minimum {
+				releaseBudget()
+				im.logger.Info("index: gc: skipping collection after budget acquire — too few replicas would remain serving",
+					zap.String("kb_id", c.KBID), zap.Int64("version_id", c.VersionID),
+					zap.Int("others_serving", othersAfter), zap.Int("minimum_required", minimum))
+				im.noteCompactBlocked(indexKey{c.KBID, c.VersionID}, c.DeadShare, othersAfter, minimum)
+				continue
+			}
+		}
 		if removable {
 			err = im.collectRemovable(ctx, c.KBID, c.VersionID, dead)
 		} else {

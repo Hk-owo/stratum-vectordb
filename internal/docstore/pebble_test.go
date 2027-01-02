@@ -79,8 +79,8 @@ func TestPebbleDocStore_PruneInvisibleMVCC(t *testing.T) {
 	mustWrite(t, s, "kb1", "doc-overwrite", 6, "c")
 
 	// doc-leading-tomb: v1("old"), v3(tombstone) -> with live=[5, 8], v1 is
-	// invisible (pruned), and v3 is a leading tombstone with no kept older
-	// entry below it (also pruned!).
+	// invisible (pruned), while v3 tombstone MUST BE KEPT so a later follower
+	// backfill of an older version cannot resurrect deleted content on ReadAt.
 	mustWrite(t, s, "kb1", "doc-leading-tomb", 1, "old")
 	if err := s.Write(ctx, "kb1", "doc-leading-tomb", 3, nil); err != nil {
 		t.Fatal(err)
@@ -112,10 +112,10 @@ func TestPebbleDocStore_PruneInvisibleMVCC(t *testing.T) {
 	}
 	// Expected pruned in kb1:
 	// - doc-overwrite v1 (1)
-	// - doc-leading-tomb v1 + v3 (2)
+	// - doc-leading-tomb v1 (1; v3 tombstone is kept against follower backfill)
 	// - doc-barrier v1 (1)
-	if pruned != 4 {
-		t.Fatalf("pruned = %d, want 4", pruned)
+	if pruned != 3 {
+		t.Fatalf("pruned = %d, want 3", pruned)
 	}
 
 	// Verify exact MVCC visibility semantics after pruning:

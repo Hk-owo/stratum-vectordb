@@ -45,6 +45,7 @@ var writeMethods = map[string]bool{
 	pb.AdminService_RebuildIndex_FullMethodName:                true,
 	pb.AdminService_WarmupVersion_FullMethodName:               true,
 	pb.AdminService_ForceAbandonVersion_FullMethodName:         true,
+	pb.AdminService_TriggerGC_FullMethodName:                   true,
 }
 
 // isWriteMethod reports whether fullMethod (e.g.

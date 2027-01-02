@@ -890,6 +890,41 @@ func TestTriColorGC_BatchDeleter_ReducesRPCCountAndRespectsResurrection(t *testi
 	if got := h.barrier.Phase(h.kbID); got != gcbarrier.PhaseIdle {
 		t.Fatalf("barrier phase after DeleteBatch error = %v, want idle", got)
 	}
+	// Vector must still exist because DeleteBatch failed, and the next GC cycle
+	// must retry the pending vector delete and reclaim it once vecstore recovers.
+	if ok, _ := bcs.Exists(ctx, h.kbID, "batch-err-chunk"); !ok {
+		t.Fatal("batch-err-chunk should still exist while DeleteBatch is failing")
+	}
+	bcs.mu.Lock()
+	bcs.batchErr = nil
+	bcs.mu.Unlock()
+	retryStats, err := h.gc.RunCycle(ctx, h.kbID)
+	if err != nil {
+		t.Fatalf("retry RunCycle after DeleteBatch recovery: %v", err)
+	}
+	if retryStats.ReclaimedChunks != 1 {
+		t.Fatalf("retry ReclaimedChunks = %d, want 1", retryStats.ReclaimedChunks)
+	}
+	if ok, _ := bcs.Exists(ctx, h.kbID, "batch-err-chunk"); ok {
+		t.Fatal("batch-err-chunk must be deleted on the retry cycle")
+	}
+}
+
+// TestTriColorGC_RunCycleReturnsErrCycleInProgress verifies that a synchronous
+// RunCycle call returns ErrCycleInProgress instead of silently succeeding with
+// epoch=0 when another cycle is already active for the same KB.
+func TestTriColorGC_RunCycleReturnsErrCycleInProgress(t *testing.T) {
+	ctx := context.Background()
+	h := newTriColorHarness(t, "kb-busy", true, nil)
+
+	if _, ok := h.barrier.BeginMark(h.kbID); !ok {
+		t.Fatal("BeginMark failed")
+	}
+	defer h.barrier.EndCycle(h.kbID)
+
+	if _, err := h.gc.RunCycle(ctx, h.kbID); !errors.Is(err, ErrCycleInProgress) {
+		t.Fatalf("RunCycle while busy = %v, want ErrCycleInProgress", err)
+	}
 }
 
 // TestTriColorGC_Stage3b_PrunesInvisibleMVCCDocRecords verifies end-to-end
@@ -917,7 +952,7 @@ func TestTriColorGC_Stage3b_PrunesInvisibleMVCCDocRecords(t *testing.T) {
 
 	// Seed MVCC history in PebbleDocStore:
 	// - doc-a: v1 (invisible, pruned), v2 (live@2, kept), v5 (live@5, kept)
-	// - doc-b: v1 (invisible, pruned), v2 (leading dead tombstone -> pruned!)
+	// - doc-b: v1 (invisible, pruned), v2 (leading tombstone -> kept against follower backfill)
 	// - doc-c: v2 (live@2, kept), v4 (tombstone masking v2 at v5 -> kept!)
 	_ = pds.Write(ctx, h.kbID, "doc-a", 1, []byte("a-v1"))
 	_ = pds.Write(ctx, h.kbID, "doc-a", 2, []byte("a-v2"))
@@ -933,11 +968,11 @@ func TestTriColorGC_Stage3b_PrunesInvisibleMVCCDocRecords(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunCycle: %v", err)
 	}
-	if stats.ReclaimedDocRecords != 3 {
-		t.Fatalf("ReclaimedDocRecords = %d, want 3 (doc-a@1, doc-b@1, doc-b@2)", stats.ReclaimedDocRecords)
+	if stats.ReclaimedDocRecords != 2 {
+		t.Fatalf("ReclaimedDocRecords = %d, want 2 (doc-a@1, doc-b@1)", stats.ReclaimedDocRecords)
 	}
-	if snap := h.gc.MetricsSnapshot(); snap.ReclaimedDocRecordsTotal != 3 {
-		t.Fatalf("MetricsSnapshot.ReclaimedDocRecordsTotal = %d, want 3", snap.ReclaimedDocRecordsTotal)
+	if snap := h.gc.MetricsSnapshot(); snap.ReclaimedDocRecordsTotal != 2 {
+		t.Fatalf("MetricsSnapshot.ReclaimedDocRecordsTotal = %d, want 2", snap.ReclaimedDocRecordsTotal)
 	}
 
 	if got, err := pds.ReadAt(ctx, h.kbID, "doc-a", 2); err != nil || string(got) != "a-v2" {

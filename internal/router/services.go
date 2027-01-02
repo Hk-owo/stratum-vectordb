@@ -321,6 +321,15 @@ func (s *AdminServer) ForceAbandonVersion(ctx context.Context, req *pb.ForceAban
 	}))
 }
 
+// TriggerGC proxies an operator's synchronous GC trigger to the storage layer.
+// When knowledge_base_id is set, Forward routes to a replica holding that KB;
+// when empty, Forward picks a healthy storage node for a full-node sweep.
+func (s *AdminServer) TriggerGC(ctx context.Context, req *pb.TriggerGCRequest) (*pb.TriggerGCResponse, error) {
+	return forwarded(Forward(s.r, ctx, pb.AdminService_TriggerGC_FullMethodName, req.GetKnowledgeBaseId(), func(idx int, ctx context.Context) (*pb.TriggerGCResponse, error) {
+		return s.r.adminClient(ctx, idx).TriggerGC(ctx, req)
+	}))
+}
+
 // forwarded keeps a forwarded call's error identity on the wire.
 //
 // gRPC maps a PLAIN error to codes.Unknown, and that erased exactly the distinction this
